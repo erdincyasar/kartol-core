@@ -43,13 +43,17 @@ src/
 └── runtime/
     ├── event_queue.rs            # 3-class EventQueue (4-ary Min-Heap, 50 ms telemetry coalescing)
     └── mod.rs                    # GpuWorkerController trait, GpuJob, GpuStatus (Phase 3/4 boundary)
-└── sensory/                      # Phase 2 (Implemented): Linux OS sensory & /proc feeds
+└── sensory/                      # Phase 2–3 (Implemented): Linux OS sensory, /proc & dynamic NVML
     ├── proc_observer.rs          # Zero-alloc /proc/stat & /proc/meminfo -> HardwareGovernor
-    └── inotify_transducer.rs     # Raw libc inotify -> FNV-1a sensory neurons (Telemetry, 50 ms coalescing)
-└── persistence/                  # Phase 3 Part 1 (Implemented): Atomic binary checkpoint & crash recovery
+    ├── inotify_transducer.rs     # Raw libc inotify -> FNV-1a sensory neurons (Telemetry, 50 ms coalescing)
+    └── nvml_observer.rs          # Dynamic dlopen NVML GPU VRAM/temp -> HardwareGovernor (zero-alloc sample)
+└── persistence/                  # Phase 3.1 (Implemented): Atomic binary checkpoint & crash recovery
     └── checkpoint.rs             # KRTLCHK1 little-endian format, FNV-1a checksum, .tmp + sync_all + rename
+└── regime/                       # Phase 3.2 (Implemented): Regime A <-> B child-process VRAM isolation
+    └── mod.rs                    # RegimeManager, RegimeState, RegimeError (SIGTERM + wait + VRAM gate)
 └── bin/
-    └── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, SIGINT/SIGTERM, JSONL, --checkpoint/--resume
+    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, SIGINT/SIGTERM, JSONL (+GPU), --checkpoint/--resume
+    └── kartol-gpu-worker.rs      # Isolated Regime A child worker: --probe-cuda, --checkpoint, --hold-until-signal
 ```
 
 ### Region Identifiers (`src/arena/neuron_arena.rs`)

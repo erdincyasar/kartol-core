@@ -28,7 +28,7 @@ use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
 use kartol_core::persistence::{load_checkpoint, save_checkpoint_atomic, CheckpointState};
 use kartol_core::plasticity::stdp_three_factor::{apply_multiplicative_scaling, ThreeFactorStdp};
 use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
-use kartol_core::sensory::{InotifyTransducer, ProcObserver};
+use kartol_core::sensory::{GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -135,6 +135,8 @@ fn main() -> io::Result<()> {
     }
     let mut proc_obs = ProcObserver::new();
     let mut metrics = proc_obs.sample().unwrap_or_default();
+    let nvml_obs = NvmlObserver::new();
+    let mut gpu_metrics: Option<GpuMetrics> = nvml_obs.as_ref().and_then(|n| n.sample());
 
     // Pre-allocated cognitive core topology (zero heap in hot loop).
     let mut arena = NeuronArena::new(512);
@@ -284,11 +286,26 @@ fn main() -> io::Result<()> {
             burst_evidence = (burst_evidence + pstats.enqueued as f32 * 0.06).min(1.8);
         }
 
-        // 3) Every 1000 ms: /proc -> HardwareGovernor (decoupled from serotonin).
+        // 3) Every 1000 ms: /proc + optional NVML -> HardwareGovernor (decoupled from serotonin).
         if now_us >= next_proc_us {
             if let Ok(m) = proc_obs.sample() {
                 metrics = m;
-                throttle = metrics.apply_to_governor(&mut governor, 0.0);
+                let gpu_util = gpu_metrics
+                    .map(|g| {
+                        if g.total_bytes > 0 {
+                            (g.used_bytes as f32 / g.total_bytes as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                throttle = metrics.apply_to_governor(&mut governor, gpu_util);
+            }
+            if let Some(ref nvml) = nvml_obs {
+                if let Some(gm) = nvml.sample() {
+                    gpu_metrics = Some(gm);
+                    throttle = governor.update_gpu(gm);
+                }
             }
             next_proc_us = now_us + proc_period_us;
         }
@@ -420,9 +437,9 @@ fn main() -> io::Result<()> {
             }
             let mean_weight = if w_cnt > 0 { w_sum / w_cnt as f32 } else { 0.0 };
 
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3}}}",
+                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"gpu_free_mb\":",
                 now_us / 1_000,
                 governor.state,
                 throttle,
@@ -437,6 +454,14 @@ fn main() -> io::Result<()> {
                 arena.active_count(),
                 mean_weight
             );
+            match gpu_metrics {
+                Some(g) => {
+                    let _ = writeln!(out, "{},\"gpu_temp_c\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c);
+                }
+                None => {
+                    let _ = writeln!(out, "null,\"gpu_temp_c\":null}}");
+                }
+            }
             let _ = out.flush();
 
             window_spikes = 0;

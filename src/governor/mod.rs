@@ -2,6 +2,8 @@
 //! `metabolic_throttle` in `0.1..=1.0` from CPU/RAM/GPU limits. Fully
 //! independent of serotonin and takes priority over every modulator path.
 
+use crate::sensory::nvml_observer::GpuMetrics;
+
 /// Deterministic safety state machine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SafetyMachine {
@@ -22,6 +24,12 @@ pub struct HardwareGovernor {
     pub warn_band: f32,
     /// Throttle recovery increment per update while Recovering.
     pub recovery_step: f32,
+    /// GPU temperature thresholds (Celsius).
+    pub gpu_temp_warn_c: u32,
+    pub gpu_temp_brake_c: u32,
+    /// Latest observed GPU free VRAM and temperature (if NVML is active).
+    pub last_gpu_free_bytes: Option<u64>,
+    pub last_gpu_temp_c: Option<u32>,
 }
 
 impl Default for HardwareGovernor {
@@ -34,6 +42,10 @@ impl Default for HardwareGovernor {
             gpu_limit: 0.90,
             warn_band: 0.75,
             recovery_step: 0.05,
+            gpu_temp_warn_c: 85,
+            gpu_temp_brake_c: 92,
+            last_gpu_free_bytes: None,
+            last_gpu_temp_c: None,
         }
     }
 }
@@ -74,5 +86,47 @@ impl HardwareGovernor {
             }
         }
         self.metabolic_throttle.clamp(0.1, 1.0)
+    }
+
+    /// Update GPU telemetry from NVML (Boundary 1: never touches serotonin).
+    pub fn update_gpu(&mut self, metrics: GpuMetrics) -> f32 {
+        self.last_gpu_free_bytes = Some(metrics.free_bytes);
+        self.last_gpu_temp_c = Some(metrics.temp_c);
+        let gpu_util = if metrics.total_bytes > 0 {
+            (metrics.used_bytes as f32 / metrics.total_bytes as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        if metrics.temp_c >= self.gpu_temp_brake_c || gpu_util > self.gpu_limit {
+            self.state = SafetyMachine::Braked;
+            self.metabolic_throttle = 0.1;
+        } else if metrics.temp_c >= self.gpu_temp_warn_c || gpu_util > self.gpu_limit * self.warn_band {
+            if self.state != SafetyMachine::Braked {
+                self.state = SafetyMachine::Warning;
+                self.metabolic_throttle = self.metabolic_throttle.min(0.7);
+            }
+        }
+        self.metabolic_throttle.clamp(0.1, 1.0)
+    }
+
+    /// Regime B admission gate: requires non-Braked governor, safe GPU
+    /// temperature, and at least `min_free_vram_bytes` available (when GPU
+    /// telemetry is present).
+    pub fn can_enter_regime_b(&self, min_free_vram_bytes: u64) -> bool {
+        if self.state == SafetyMachine::Braked {
+            return false;
+        }
+        if let Some(temp) = self.last_gpu_temp_c {
+            if temp >= self.gpu_temp_brake_c {
+                return false;
+            }
+        }
+        if let Some(free) = self.last_gpu_free_bytes {
+            if free < min_free_vram_bytes {
+                return false;
+            }
+        }
+        true
     }
 }
