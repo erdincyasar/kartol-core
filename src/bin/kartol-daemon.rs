@@ -144,13 +144,20 @@ fn main() -> io::Result<()> {
     }
     let total_neurons: u32 = 384;
 
-    // Sparse random initial synapses (cold setup).
+    // Sparse random initial synapses (cold setup): pacemaker -> assoc -> homeostatic/action.
     let mut rng = StdRng::seed_from_u64(42);
-    for _ in 0..512 {
+    for _ in 0..768 {
         let src = rng.gen_range(0..320u32);
         let dst = rng.gen_range(64..total_neurons);
         if src != dst {
-            let _ = slabs.rewire_synapses(src, dst, rng.gen_range(0.5..2.5), 1_000);
+            let _ = slabs.rewire_synapses(src, dst, rng.gen_range(1.5..4.0), 2_500);
+        }
+    }
+    // Ensure each pacemaker seed drives a small fan-out into associative neurons.
+    for p in 64..(64 + SEED_COUNT as u32) {
+        for k in 0..4u32 {
+            let dst = 80 + ((p - 64) * 14 + k * 3) % 240;
+            let _ = slabs.rewire_synapses(p, dst, 4.5, 2_500);
         }
     }
 
@@ -175,6 +182,7 @@ fn main() -> io::Result<()> {
     let mut last_action = ActionCore::N_OBSERVE;
     let mut throttle = 1.0f32;
     let mut tick_count = 0u64;
+    let mut burst_evidence = 0.0f32;
 
     // -------------------- HOT EVENT LOOP (ZERO HEAP) --------------------
     while !SHUTDOWN.load(Ordering::Relaxed) {
@@ -217,6 +225,9 @@ fn main() -> io::Result<()> {
         raw_inotify_acc += pstats.raw_events;
         coalesced_acc += pstats.coalesced;
         overflows_acc += pstats.kernel_overflows;
+        if pstats.enqueued > 0 {
+            burst_evidence = (burst_evidence + pstats.enqueued as f32 * 0.06).min(1.8);
+        }
 
         // 3) Every 1000 ms: /proc -> HardwareGovernor (decoupled from serotonin).
         if now_us >= next_proc_us {
@@ -254,13 +265,39 @@ fn main() -> io::Result<()> {
             let ev = queue.pop().unwrap();
             processed += 1;
 
-            let drive = gate.filter(ev.drive);
-            if let Some(_release) = alif.on_event(&mut arena, ev.neuron, ev.t_us, drive) {
+            let raw_drive = if ev.source == EventSource::External {
+                ev.drive * 14.0
+            } else {
+                ev.drive
+            };
+            let drive = gate.filter(raw_drive);
+            if let Some(release) = alif.on_event(&mut arena, ev.neuron, ev.t_us, drive) {
                 window_spikes += 1;
                 bus.hawkes_event(ev.t_us);
                 let z = bus.surprise_zscore(drive);
-                if bus.prefilter(z, 1.5) {
-                    bus.dopamine = (bus.dopamine + 0.05).min(1.0);
+                if bus.prefilter(z, 1.2) || ev.source == EventSource::External {
+                    bus.dopamine = (bus.dopamine + 0.08).min(1.0);
+                }
+                // Propagate spike through outgoing synapses (capped to prevent runaway).
+                let mut fan = 0usize;
+                for s in 0..slabs.capacity {
+                    if slabs.alive[s] && slabs.sources[s] == ev.neuron {
+                        let post_drive = release * slabs.weights[s] * 10.0;
+                        let _ = queue.push(Event {
+                            t_us: ev.t_us + slabs.delays_us[s] as u64,
+                            class: EventClass::Control,
+                            source: EventSource::Internal,
+                            neuron: slabs.targets[s],
+                            drive: post_drive,
+                        });
+                        if bus.dopamine > 0.15 {
+                            stdp.apply(&mut slabs, s as u32, 20.0, bus.dopamine, bus.noradrenaline, 2.0);
+                        }
+                        fan += 1;
+                        if fan >= 4 {
+                            break;
+                        }
+                    }
                 }
                 // Record sparse episodic trace for DMN.
                 if window_spikes % 16 == 0 {
@@ -283,11 +320,12 @@ fn main() -> io::Result<()> {
             let _n_links = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
 
             let evidence = [
-                0.5,
-                (pstats.enqueued as f32 * 0.05).min(1.0),
+                0.55,
+                burst_evidence,
                 if bus.dopamine < 0.2 { 0.4 } else { 0.1 },
                 0.05,
             ];
+            burst_evidence *= 0.88;
             last_action = action_sel.select(evidence, bus.dopamine);
             match last_action {
                 ActionCore::N_CONSOLIDATE => {
