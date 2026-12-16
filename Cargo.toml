@@ -1,0 +1,21 @@
+[package]
+name = "kartol-core"
+version = "2.4.0"
+edition = "2021"
+description = "KARTOL-CC v2.4: Evolvable Artificial Cognitive Core (Phase 1A pure-Rust CPU/AVX2 neural engine)"
+
+[dependencies]
+rand = "0.8"
+rand_chacha = "0.3"
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "core_bench"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

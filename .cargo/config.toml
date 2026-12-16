@@ -1,0 +1,5 @@
+# Hardware targeting: AMD Ryzen 7 7735HS (AVX2 only, NO AVX-512).
+# `target-cpu` is not a valid [profile.release] key in Cargo.toml, so the
+# spec's `target-cpu = "native"` intent is applied here instead.
+[build]
+rustflags = ["-C", "target-cpu=native"]

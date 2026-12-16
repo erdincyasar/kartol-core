@@ -1,0 +1,32 @@
+//! KARTOL-CC v2.4 — Evolvable Artificial Cognitive Core (Phase 1A).
+//!
+//! Pure-Rust CPU/AVX2 neural engine. No GPU/CUDA dependency in Phase 1A;
+//! the [`runtime::GpuWorkerController`] trait defines the child-process
+//! isolation boundary for future GPU workers.
+//!
+//! Zero heap allocation during the simulation loop: all neuron and synapse
+//! pools are pre-allocated at construction time.
+
+pub mod arena;
+pub mod neuron;
+pub mod gate;
+pub mod pacemaker;
+pub mod plasticity;
+pub mod modulator;
+pub mod governor;
+pub mod dmn;
+pub mod action;
+pub mod runtime;
+
+pub use arena::neuron_arena::NeuronArena;
+pub use arena::synapse_slab::SynapseSlabAllocator;
+pub use neuron::ed_alif::EventDrivenAlif;
+pub use gate::dentate_gate::DentateGate;
+pub use pacemaker::endogenous::EndogenousPacemaker;
+pub use plasticity::stdp_three_factor::ThreeFactorStdp;
+pub use modulator::bus::NeuromodulatorBus;
+pub use governor::HardwareGovernor;
+pub use dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};
+pub use action::basal_ganglia::{ActionSelection, ActionCore};
+pub use runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
+pub use runtime::GpuWorkerController;

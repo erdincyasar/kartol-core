@@ -1,0 +1,92 @@
+//! Neuromodulator bus: ONLY cognitive signals (dopamine, noradrenaline,
+//! acetylcholine, serotonin) plus an O(1) incremental Hawkes intensity and
+//! a Surprise z-score pre-filter. Hardware metrics are NOT bound here (that
+//! is the exclusive job of `crate::governor::HardwareGovernor`).
+
+/// Welford-style incremental surprise statistics (O(1), no allocation).
+pub struct NeuromodulatorBus {
+    pub dopamine: f32,
+    pub noradrenaline: f32,
+    pub acetylcholine: f32,
+    pub serotonin: f32,
+
+    // O(1) incremental Hawkes density: lambda = base + beta * accum,
+    // accum decays exponentially between events.
+    pub hawkes_base: f32,
+    pub hawkes_alpha: f32,
+    pub hawkes_beta: f32,
+    pub hawkes_lambda: f32,
+    accum: f32,
+    last_event_us: u64,
+
+    // Surprise z-score (Welford).
+    s_count: f64,
+    s_mean: f64,
+    s_m2: f64,
+}
+
+impl Default for NeuromodulatorBus {
+    fn default() -> Self {
+        NeuromodulatorBus {
+            dopamine: 0.0,
+            noradrenaline: 0.0,
+            acetylcholine: 0.0,
+            serotonin: 0.0,
+            hawkes_base: 0.1,
+            hawkes_alpha: 0.01, // per ms
+            hawkes_beta: 0.5,
+            hawkes_lambda: 0.1,
+            accum: 0.0,
+            last_event_us: 0,
+            s_count: 0.0,
+            s_mean: 0.0,
+            s_m2: 0.0,
+        }
+    }
+}
+
+impl NeuromodulatorBus {
+    /// Exponential decay of all cognitive signals over `dt_ms`.
+    pub fn tick(&mut self, dt_ms: f32, tau_ms: f32) {
+        let k = (-(dt_ms / tau_ms)).exp();
+        self.dopamine *= k;
+        self.noradrenaline *= k;
+        self.acetylcholine *= k;
+        self.serotonin *= k;
+    }
+
+    /// O(1) incremental Hawkes density update at event time `t_us`.
+    pub fn hawkes_event(&mut self, t_us: u64) {
+        let dt_ms = t_us.saturating_sub(self.last_event_us) as f32 / 1000.0;
+        self.last_event_us = t_us;
+        self.accum *= (-(dt_ms * self.hawkes_alpha)).exp();
+        self.accum += 1.0;
+        self.hawkes_lambda = self.hawkes_base + self.hawkes_beta * self.accum;
+    }
+
+    /// Incremental surprise z-score (Welford); returns the z-score.
+    pub fn surprise_zscore(&mut self, x: f32) -> f32 {
+        self.s_count += 1.0;
+        let d = x as f64 - self.s_mean;
+        self.s_mean += d / self.s_count;
+        self.s_m2 += d * (x as f64 - self.s_mean);
+        let var = if self.s_count > 1.0 {
+            self.s_m2 / (self.s_count - 1.0)
+        } else {
+            0.0
+        };
+        let std = var.sqrt();
+        if std < 1e-9 {
+            0.0
+        } else {
+            ((x as f64 - self.s_mean) / std) as f32
+        }
+    }
+
+    /// Pre-filter: only surprises beyond `z_thresh` pass into the cognitive
+    /// pipeline.
+    #[inline]
+    pub fn prefilter(&self, z: f32, z_thresh: f32) -> bool {
+        z > z_thresh
+    }
+}
