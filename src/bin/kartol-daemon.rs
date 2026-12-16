@@ -1,0 +1,347 @@
+//! KARTOL-CC v2.4 Faz 2 — Headless Linux Daemon (`kartol-daemon`).
+//!
+//! Runs the pure-Rust CPU/AVX2 cognitive core continuously in Regime A with:
+//! - `libc::poll` event loop over `InotifyTransducer` + `EventQueue` / `EndogenousPacemaker`
+//! - Zero-allocation `/proc` observation -> `HardwareGovernor` (strictly decoupled from serotonin)
+//! - Graceful `SIGINT`/`SIGTERM` shutdown via `AtomicBool` + `libc::sigaction`
+//! - Periodic JSONL telemetry heartbeats via `BufWriter`
+
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use kartol_core::action::{ActionCore, ActionSelection};
+use kartol_core::arena::neuron_arena::{
+    NeuronArena, REGION_ACTION, REGION_ASSOCIATIVE, REGION_HOMEOSTATIC, REGION_SENSORY,
+};
+use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
+use kartol_core::dmn::episodic_replay::{
+    run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace, MAX_LINKS,
+};
+use kartol_core::gate::dentate_gate::DentateGate;
+use kartol_core::governor::HardwareGovernor;
+use kartol_core::modulator::NeuromodulatorBus;
+use kartol_core::neuron::ed_alif::EventDrivenAlif;
+use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
+use kartol_core::plasticity::stdp_three_factor::{apply_multiplicative_scaling, ThreeFactorStdp};
+use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
+use kartol_core::sensory::{InotifyTransducer, ProcObserver};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = core::mem::zeroed();
+        sa.sa_sigaction = handle_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0; // Allow EINTR to wake libc::poll immediately
+        libc::sigaction(libc::SIGINT, &sa, core::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, core::ptr::null_mut());
+    }
+}
+
+struct Config {
+    watch_paths: Vec<PathBuf>,
+    duration_secs: Option<u64>,
+    report_ms: u64,
+    log_path: Option<PathBuf>,
+}
+
+fn parse_args() -> Config {
+    let mut cfg = Config {
+        watch_paths: Vec::new(),
+        duration_secs: None,
+        report_ms: 1_000,
+        log_path: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--watch" => {
+                if let Some(p) = args.next() {
+                    cfg.watch_paths.push(PathBuf::from(p));
+                }
+            }
+            "--duration-secs" => {
+                if let Some(v) = args.next() {
+                    cfg.duration_secs = v.parse::<u64>().ok();
+                }
+            }
+            "--report-ms" => {
+                if let Some(v) = args.next() {
+                    if let Ok(ms) = v.parse::<u64>() {
+                        cfg.report_ms = ms.max(50);
+                    }
+                }
+            }
+            "--log" => {
+                if let Some(p) = args.next() {
+                    cfg.log_path = Some(PathBuf::from(p));
+                }
+            }
+            _ => {}
+        }
+    }
+    if cfg.watch_paths.is_empty() {
+        cfg.watch_paths.push(PathBuf::from("."));
+    }
+    cfg
+}
+
+fn main() -> io::Result<()> {
+    install_signal_handlers();
+    let cfg = parse_args();
+
+    // Output sink: optional file or stdout (wrapped in BufWriter).
+    let mut out: BufWriter<Box<dyn Write>> = match &cfg.log_path {
+        Some(path) => BufWriter::new(Box::new(File::create(path)?)),
+        None => BufWriter::new(Box::new(io::stdout())),
+    };
+
+    // Sensory transducer & /proc observer (pre-allocated 4 KiB buffers).
+    let mut transducer = InotifyTransducer::new()?;
+    for p in &cfg.watch_paths {
+        transducer.watch_dir(p)?;
+    }
+    let mut proc_obs = ProcObserver::new();
+    let mut metrics = proc_obs.sample().unwrap_or_default();
+
+    // Pre-allocated cognitive core topology (zero heap in hot loop).
+    let mut arena = NeuronArena::new(512);
+    let mut slabs = SynapseSlabAllocator::new(2048);
+    let mut alif = EventDrivenAlif::default();
+    alif.tau_theta_ms = 2_000.0; // steady adaptation for continuous operation
+    let mut gate = DentateGate::default();
+    let mut pm = EndogenousPacemaker::new(2026);
+    let stdp = ThreeFactorStdp::default();
+    let mut bus = NeuromodulatorBus::default();
+    let mut governor = HardwareGovernor::default();
+    let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+    let mut action_sel = ActionSelection::default();
+    let mut queue = EventQueue::new(4096);
+
+    // Spawn live topology:
+    // 0..64 Sensory, 64..320 Associative/DMN (first 16 pacemaker), 320..352 Homeostatic, 352..384 Action
+    for _ in 0..64 {
+        arena.spawn_neuron(REGION_SENSORY, true, false);
+    }
+    for i in 0..256 {
+        arena.spawn_neuron(REGION_ASSOCIATIVE, true, i < SEED_COUNT);
+    }
+    for _ in 0..32 {
+        arena.spawn_neuron(REGION_HOMEOSTATIC, true, false);
+    }
+    for _ in 0..32 {
+        arena.spawn_neuron(REGION_ACTION, true, false);
+    }
+    let total_neurons: u32 = 384;
+
+    // Sparse random initial synapses (cold setup).
+    let mut rng = StdRng::seed_from_u64(42);
+    for _ in 0..512 {
+        let src = rng.gen_range(0..320u32);
+        let dst = rng.gen_range(64..total_neurons);
+        if src != dst {
+            let _ = slabs.rewire_synapses(src, dst, rng.gen_range(0.5..2.5), 1_000);
+        }
+    }
+
+    // Pre-allocated DMN replay scratch buffers (zero heap in loop).
+    let mut dmn_links = [AssocLink::default(); MAX_LINKS];
+    let mut dmn_hypo = [0.0f32; 512];
+
+    let start = Instant::now();
+    let duration_us = cfg.duration_secs.map(|s| s.saturating_mul(1_000_000));
+    let report_us = cfg.report_ms.saturating_mul(1_000);
+    let proc_period_us = 1_000_000u64;
+
+    let mut next_proc_us = proc_period_us;
+    let mut next_report_us = report_us;
+    let mut last_report_us = 0u64;
+
+    let mut window_spikes = 0u64;
+    let mut raw_inotify_acc = 0usize;
+    let mut coalesced_acc = 0usize;
+    let mut overflows_acc = 0usize;
+    let mut llm_summon_requests = 0u64;
+    let mut last_action = ActionCore::N_OBSERVE;
+    let mut throttle = 1.0f32;
+    let mut tick_count = 0u64;
+
+    // -------------------- HOT EVENT LOOP (ZERO HEAP) --------------------
+    while !SHUTDOWN.load(Ordering::Relaxed) {
+        let now_us = start.elapsed().as_micros() as u64;
+        if let Some(limit) = duration_us {
+            if now_us >= limit {
+                break;
+            }
+        }
+
+        // 1) Compute poll timeout in 1..=50 ms from next queue/pacemaker event.
+        let (pm_next, _) = pm.next_event();
+        let next_wake = match queue.peek() {
+            Some(ev) => ev.t_us.min(pm_next),
+            None => pm_next,
+        };
+        let wait_us = next_wake.saturating_sub(now_us);
+        let timeout_ms = ((wait_us / 1_000) as libc::c_int).clamp(1, 50);
+
+        let mut pfd = libc::pollfd {
+            fd: transducer.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                if SHUTDOWN.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        }
+
+        let now_us = start.elapsed().as_micros() as u64;
+        tick_count += 1;
+
+        // 2) Drain inotify events into EventQueue as Telemetry (50 ms coalescing).
+        let pstats = transducer.poll_into_queue(&mut queue, now_us.max(1), 0..64);
+        raw_inotify_acc += pstats.raw_events;
+        coalesced_acc += pstats.coalesced;
+        overflows_acc += pstats.kernel_overflows;
+
+        // 3) Every 1000 ms: /proc -> HardwareGovernor (decoupled from serotonin).
+        if now_us >= next_proc_us {
+            if let Ok(m) = proc_obs.sample() {
+                metrics = m;
+                throttle = metrics.apply_to_governor(&mut governor, 0.0);
+            }
+            next_proc_us = now_us + proc_period_us;
+        }
+
+        // 4) Endogenous pacemaker discrete Internal spikes (throttled by governor).
+        let (pm_t, _) = pm.next_event();
+        if pm_t <= now_us {
+            pm.advance(now_us);
+            let n_seeds = ((SEED_COUNT as f32 * throttle).round() as usize).clamp(1, SEED_COUNT);
+            for k in 0..n_seeds {
+                let _ = queue.push(Event {
+                    t_us: now_us,
+                    class: EventClass::Control,
+                    source: EventSource::Internal,
+                    neuron: 64 + k as u32,
+                    drive: 15.0,
+                });
+            }
+        }
+
+        // 5) Dispatch due events through ED-ALIF+STD, DentateGate, Modulator, STDP.
+        let max_events = ((256.0 * throttle) as usize).max(16);
+        let mut processed = 0usize;
+        while processed < max_events {
+            let Some(ev) = queue.peek() else { break };
+            if ev.t_us > now_us {
+                break;
+            }
+            let ev = queue.pop().unwrap();
+            processed += 1;
+
+            let drive = gate.filter(ev.drive);
+            if let Some(_release) = alif.on_event(&mut arena, ev.neuron, ev.t_us, drive) {
+                window_spikes += 1;
+                bus.hawkes_event(ev.t_us);
+                let z = bus.surprise_zscore(drive);
+                if bus.prefilter(z, 1.5) {
+                    bus.dopamine = (bus.dopamine + 0.05).min(1.0);
+                }
+                // Record sparse episodic trace for DMN.
+                if window_spikes % 16 == 0 {
+                    let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
+                    tr.push_node(ev.neuron);
+                    tr.push_node((ev.neuron + 1) % total_neurons);
+                    tr.push_node((ev.neuron + 2) % total_neurons);
+                    dmn.push(tr);
+                }
+            }
+        }
+
+        // Periodic cognitive cycle: STDP, DMN replay, D1/D2 action competition.
+        if tick_count % 8 == 0 {
+            bus.tick(20.0, 2_000.0);
+            let syn_idx = (tick_count as usize) % slabs.capacity;
+            if slabs.alive[syn_idx] {
+                stdp.apply(&mut slabs, syn_idx as u32, 20.0, bus.dopamine, bus.noradrenaline, 1.0);
+            }
+            let _n_links = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
+
+            let evidence = [
+                0.5,
+                (pstats.enqueued as f32 * 0.05).min(1.0),
+                if bus.dopamine < 0.2 { 0.4 } else { 0.1 },
+                0.05,
+            ];
+            last_action = action_sel.select(evidence, bus.dopamine);
+            match last_action {
+                ActionCore::N_CONSOLIDATE => {
+                    let _ = apply_multiplicative_scaling(&arena, &mut slabs, 16.0);
+                }
+                ActionCore::N_SUMMON_LLM => {
+                    llm_summon_requests += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // 6) Periodic JSONL telemetry heartbeat.
+        if now_us >= next_report_us {
+            let dt_s = (now_us.saturating_sub(last_report_us) as f32 / 1_000_000.0).max(1e-3);
+            let active = arena.active_count().max(1);
+            let firing_hz = window_spikes as f32 / (active as f32 * dt_s);
+            let _ = gate.update(firing_hz);
+
+            let mut w_sum = 0.0f32;
+            let mut w_cnt = 0usize;
+            for s in 0..slabs.capacity {
+                if slabs.alive[s] {
+                    w_sum += slabs.weights[s];
+                    w_cnt += 1;
+                }
+            }
+            let mean_weight = if w_cnt > 0 { w_sum / w_cnt as f32 } else { 0.0 };
+
+            let _ = writeln!(
+                out,
+                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3}}}",
+                now_us / 1_000,
+                governor.state,
+                throttle,
+                metrics.cpu_util,
+                metrics.ram_util,
+                firing_hz,
+                raw_inotify_acc,
+                coalesced_acc,
+                overflows_acc,
+                last_action,
+                llm_summon_requests,
+                arena.active_count(),
+                mean_weight
+            );
+            let _ = out.flush();
+
+            window_spikes = 0;
+            last_report_us = now_us;
+            next_report_us = now_us + report_us;
+        }
+    }
+
+    let _ = out.flush();
+    Ok(())
+}

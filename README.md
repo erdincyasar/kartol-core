@@ -82,11 +82,15 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 # Type-check core library
 cargo check
 
-# Run all 6 Phase 1A verification experiments
+# Run all 11 verification & integration tests (Phase 1A/1B + Phase 2)
 cargo test -- --nocapture
 
 # Run Criterion benchmarks (single-neuron ED-ALIF+STD & cache-partition sweep)
 cargo bench --bench core_bench
+
+# Build and run the headless Linux daemon (Regime A, JSONL telemetry)
+cargo build --release --bin kartol-daemon
+./target/release/kartol-daemon --watch . --report-ms 1000 --duration-secs 10
 ```
 
 ---
@@ -95,7 +99,7 @@ cargo bench --bench core_bench
 
 - **Phase 1A (Implemented — `commit f38a077`):** Pure-Rust CPU/AVX2 zero-heap neural engine, 10 core modules, 6 verification experiments, Criterion benchmarks.
 - **Phase 1B (Implemented):** Soft-bounded STDP (`w_max = 20.0`), zero-heap `apply_multiplicative_scaling` for `N_CONSOLIDATE`, and 10-minute stability verification (`Exp G`, 7/7 tests PASS, `36.05 ns` single-neuron latency).
-- **Phase 2 (Planned):** Linux host sensory/telemetry daemon (`inotify`, `/proc`), NVML hardware telemetry feed into `HardwareGovernor`.
+- **Phase 2 (Implemented — Linux Sensory & Headless Daemon):** Zero-alloc `/proc` observer (`ProcObserver`) feeding `HardwareGovernor`, raw `libc` `inotify` transducer (`InotifyTransducer`) with 50 ms telemetry coalescing, and `kartol-daemon` (`libc::poll` event loop, `SIGINT`/`SIGTERM` graceful shutdown, JSONL heartbeats; 11/11 tests PASS). NVML GPU telemetry feed remains planned for Phase 3.
 - **Phase 3 (Planned):** Isolated child-process `kartol-gpu-worker` implementing `GpuWorkerController`, Regime A/B VRAM handoff protocol.
 - **Phase 4 (Planned):** `llama.cpp` specialist bridge (`Qwen4-35B-A3B`) gated by `N_SUMMON_LLM`, BECCA feature/model integration, CLARION Rule Extraction & Refinement (RER).
 

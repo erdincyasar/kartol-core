@@ -53,6 +53,12 @@ impl InotifyTransducer {
         })
     }
 
+    /// Return the underlying inotify file descriptor for `libc::poll`.
+    #[inline]
+    pub fn raw_fd(&self) -> libc::c_int {
+        self.fd
+    }
+
     /// Add a directory watch (cold setup path).
     pub fn watch_dir(&mut self, path: &Path) -> io::Result<i32> {
         let c_path = CString::new(path.as_os_str().as_bytes())

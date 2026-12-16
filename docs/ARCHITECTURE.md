@@ -43,9 +43,11 @@ src/
 └── runtime/
     ├── event_queue.rs            # 3-class EventQueue (4-ary Min-Heap, 50 ms telemetry coalescing)
     └── mod.rs                    # GpuWorkerController trait, GpuJob, GpuStatus (Phase 3/4 boundary)
-└── sensory/                      # Phase 2 (Part 1 — Implemented): Linux OS sensory & /proc feeds
+└── sensory/                      # Phase 2 (Implemented): Linux OS sensory & /proc feeds
     ├── proc_observer.rs          # Zero-alloc /proc/stat & /proc/meminfo -> HardwareGovernor
     └── inotify_transducer.rs     # Raw libc inotify -> FNV-1a sensory neurons (Telemetry, 50 ms coalescing)
+└── bin/
+    └── kartol-daemon.rs          # Headless Regime A daemon: libc::poll loop, SIGINT/SIGTERM, JSONL telemetry
 ```
 
 ### Region Identifiers (`src/arena/neuron_arena.rs`)
