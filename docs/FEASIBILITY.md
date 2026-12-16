@@ -79,8 +79,9 @@ An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both a
 | **P0** | 3-class `EventQueue` (4-ary Min-Heap): lossless `Control`/`Reward`, 50 ms coalesced `Telemetry` | **Implemented (1A)** | `src/runtime/event_queue.rs` |
 | **P0** | Zero heap allocation in simulation loops; pre-allocated SoA `NeuronArena` (65,536) & 32-slot `SynapseSlabAllocator` (`u32` targets) | **Implemented (1A)** | `src/arena/neuron_arena.rs`, `synapse_slab.rs` |
 | **P0** | Pure-Rust CPU/AVX2 core (no AVX-512, no Phase 1A GPU/CUDA deps); `GpuWorkerController` trait only | **Implemented (1A)** | `Cargo.toml`, `.cargo/config.toml`, `src/runtime/mod.rs` |
-| **P1** | Soft-bounded STDP weight calibration (`w_max` / multiplicative damping) | **Planned (1B)** | Extension to `src/plasticity/stdp_three_factor.rs` |
-| **P1** | Linux sensory/telemetry daemon (`inotify`, `/proc`) + NVML feed to `HardwareGovernor` | **Planned (2)** | — |
+| **P1** | Soft-bounded STDP weight calibration (`w_max = 20.0`) + zero-heap `apply_multiplicative_scaling` | **Implemented (1B)** | `src/plasticity/stdp_three_factor.rs` |
+| **P1** | Linux sensory/telemetry daemon (`inotify`, `/proc`, `kartol-daemon`) | **Implemented (2)** | `src/sensory/`, `src/bin/kartol-daemon.rs` |
+| **P1** | NVML GPU telemetry feed into `HardwareGovernor` | **Planned (3)** | — |
 | **P2** | Child-process `kartol-gpu-worker` + `llama.cpp` (`Qwen4-35B-A3B`) Regime A/B handoff | **Planned (3–4)** | Implements `GpuWorkerController` |
 | **P2** | BECCA feature/model integration & CLARION Rule Extraction & Refinement (RER) | **Planned (4)** | — |
 
@@ -91,8 +92,8 @@ An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both a
 | Gate | Entry | Required Exit Evidence | Status |
 |---|---|---|---|
 | **Gate 1A** | Core spec & P0 rules | `cargo check` clean; 6/6 experiments (`Exp A`–`F`) PASS; Criterion single-neuron & partition sweep recorded | **PASSED (`f38a077`)** |
-| **Gate 1B** | Gate 1A | Soft-bounded STDP prevents weight runaway in 100k-step closed-loop run; multi-region stability verified | Planned |
-| **Gate 2** | Gate 1B | Linux daemon feeds live `/proc` + `inotify` events; `HardwareGovernor` transitions `Healthy -> Warning -> Braked -> Recovering` under synthetic load | Planned |
+| **Gate 1B** | Gate 1A | Soft-bounded STDP (`w_max = 20.0`) + `apply_multiplicative_scaling` + 10-minute stability (`Exp G`, `6.72 Hz`, `mean_w = 5.053`, 0 reallocs) | **PASSED (`28aa61b`)** |
+| **Gate 2** | Gate 1B | Live `/proc` + `inotify` storm test (`1000 -> 32` coalesced, `20/20` Control & Reward lossless) + `kartol-daemon` JSONL & `SIGTERM` shutdown (11/11 PASS) | **PASSED (`8824d5c`)** |
 | **Gate 3** | Gate 2 | `kartol-gpu-worker` child-process spawn/exit reclaims VRAM to `< 50 MiB` residual on RTX 4060 | Planned |
 | **Gate 4** | Gate 3 | End-to-end Regime A $\leftrightarrow$ B summon of `Qwen4-35B-A3B` via `N_SUMMON_LLM` without SNN state loss; BECCA/CLARION RER prototype evaluated | Planned |
 
@@ -103,7 +104,7 @@ An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both a
 | Failure Mode | Impact | Mitigation | Residual Risk |
 |---|---|---|---|
 | **Runaway epileptic excitation** | Network saturation, loss of selectivity | Tsodyks-Markram STD (`u_se`, `x_resource`) + feed-forward `DentateGate` (`r_seizure = 80 Hz` cutoff) + regional $\sigma$ homeostasis | **Low** (verified in `Exp A`; multi-cluster recurrence to be stress-tested in 1B) |
-| **Unbounded STDP weight growth** | Synaptic saturation (`Exp B` observed `w = 50.0`) | Phase 1B soft-bounded STDP (`(w_max - w)` scaling) + `prune_weak_synapses` | **Medium** until Phase 1B calibration completes |
+| **Unbounded STDP weight growth** | Synaptic saturation (`Exp B` Phase 1A observed `w = 50.0`) | Phase 1B soft-bounded STDP (`w_max = 20.0`) + `apply_multiplicative_scaling` | **Low** (verified in `Exp B` `18.461` & `Exp G` `5.053`) |
 | **Metaplasticity lock (plasticity freeze)** | Inability to learn new tasks | Exponential `mu_ij` decay (`tau_mu_ms = 5_000.0`) + silent-synapse neurogenesis when `mean_mu > 0.75` | **Low** (verified in `Exp D`) |
 | **Noisy-TV curiosity trap** | Exploration wasted on irreducible random noise | $O(1)$ Hawkes + Welford surprise pre-filter + dopamine-gated learning progress | **Low–Medium** (verified in `Exp F`; real OS noise streams to be tested in Phase 2) |
 | **8 GB VRAM OOM / CUDA context leak** | Crash during Regime B LLM summon | Child-process `kartol-gpu-worker` `exit` before `llama.cpp` launch | **Medium** (analytical until Phase 3 hardware test on RTX 4060) |

@@ -112,4 +112,5 @@ cargo build --release --bin kartol-daemon
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, 8 architectural boundaries, 3-class event queue, Regime A/B lifecycle
 - [docs/MATHEMATICS.md](docs/MATHEMATICS.md) — Exact equations mapped to source variables
 - [docs/EXPERIMENTS_PHASE1A.md](docs/EXPERIMENTS_PHASE1A.md) — Phase 1A experimental protocol, results, and calibration findings
+- [docs/DAEMON_AND_SENSORY_PHASE2.md](docs/DAEMON_AND_SENSORY_PHASE2.md) — Phase 2 Linux `/proc` observer, `inotify` transducer, `kartol-daemon` usage, and storm test results
 - [LICENSE](LICENSE) — MIT License

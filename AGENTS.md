@@ -37,6 +37,8 @@ This document is the binding reference for all coding agents and human contribut
 | `dmn` | `src/dmn/episodic_replay.rs` | `EpisodicBuffer` (`RingBuffer<EpisodicTrace, 4096>`) + `run_dmn_replay_step` |
 | `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition over 4 `ActionCore`s |
 | `runtime` | `src/runtime/event_queue.rs`, `mod.rs` | 4-ary Min-Heap `EventQueue` + `GpuWorkerController` trait |
+| `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs` | Zero-alloc `/proc` observer (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
+| `bin` | `src/bin/kartol-daemon.rs` | Headless Regime A Linux daemon (`libc::poll`, `SIGINT`/`SIGTERM`, JSONL telemetry) |
 
 ## 5. Mandatory Verification Before Commit
 Every change must pass:
