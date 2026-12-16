@@ -81,7 +81,8 @@ An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both a
 | **P0** | Pure-Rust CPU/AVX2 core (no AVX-512, no Phase 1A GPU/CUDA deps); `GpuWorkerController` trait only | **Implemented (1A)** | `Cargo.toml`, `.cargo/config.toml`, `src/runtime/mod.rs` |
 | **P1** | Soft-bounded STDP weight calibration (`w_max = 20.0`) + zero-heap `apply_multiplicative_scaling` | **Implemented (1B)** | `src/plasticity/stdp_three_factor.rs` |
 | **P1** | Linux sensory/telemetry daemon (`inotify`, `/proc`, `kartol-daemon`) | **Implemented (2)** | `src/sensory/`, `src/bin/kartol-daemon.rs` |
-| **P1** | NVML GPU telemetry feed into `HardwareGovernor` | **Planned (3)** | — |
+| **P1** | Atomic binary checkpoint & crash recovery (`KRTLCHK1`, FNV-1a checksum, daemon `--resume`) | **Implemented (3.1)** | `src/persistence/checkpoint.rs`, `src/bin/kartol-daemon.rs` |
+| **P1** | NVML GPU telemetry feed into `HardwareGovernor` | **Planned (3.2)** | — |
 | **P2** | Child-process `kartol-gpu-worker` + `llama.cpp` (`Qwen4-35B-A3B`) Regime A/B handoff | **Planned (3–4)** | Implements `GpuWorkerController` |
 | **P2** | BECCA feature/model integration & CLARION Rule Extraction & Refinement (RER) | **Planned (4)** | — |
 
@@ -94,7 +95,8 @@ An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both a
 | **Gate 1A** | Core spec & P0 rules | `cargo check` clean; 6/6 experiments (`Exp A`–`F`) PASS; Criterion single-neuron & partition sweep recorded | **PASSED (`f38a077`)** |
 | **Gate 1B** | Gate 1A | Soft-bounded STDP (`w_max = 20.0`) + `apply_multiplicative_scaling` + 10-minute stability (`Exp G`, `6.72 Hz`, `mean_w = 5.053`, 0 reallocs) | **PASSED (`28aa61b`)** |
 | **Gate 2** | Gate 1B | Live `/proc` + `inotify` storm test (`1000 -> 32` coalesced, `20/20` Control & Reward lossless) + `kartol-daemon` JSONL & `SIGTERM` shutdown (11/11 PASS) | **PASSED (`8824d5c`)** |
-| **Gate 3** | Gate 2 | `kartol-gpu-worker` child-process spawn/exit reclaims VRAM to `< 50 MiB` residual on RTX 4060 | Planned |
+| **Gate 3.1** | Gate 2 | Atomic binary checkpoint (`< 1000 ms` load: measured `58 ms`), 1-byte corruption guard, daemon `--checkpoint`/`--resume` lifecycle (13/13 PASS) | **PASSED (`318eaa3`)** |
+| **Gate 3.2** | Gate 3.1 | NVML GPU telemetry + `kartol-gpu-worker` child-process spawn/exit reclaims VRAM to `< 50 MiB` residual on RTX 4060 | Planned |
 | **Gate 4** | Gate 3 | End-to-end Regime A $\leftrightarrow$ B summon of `Qwen4-35B-A3B` via `N_SUMMON_LLM` without SNN state loss; BECCA/CLARION RER prototype evaluated | Planned |
 
 ---

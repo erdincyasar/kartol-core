@@ -38,7 +38,8 @@ This document is the binding reference for all coding agents and human contribut
 | `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition over 4 `ActionCore`s |
 | `runtime` | `src/runtime/event_queue.rs`, `mod.rs` | 4-ary Min-Heap `EventQueue` + `GpuWorkerController` trait |
 | `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs` | Zero-alloc `/proc` observer (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
-| `bin` | `src/bin/kartol-daemon.rs` | Headless Regime A Linux daemon (`libc::poll`, `SIGINT`/`SIGTERM`, JSONL telemetry) |
+| `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
+| `bin` | `src/bin/kartol-daemon.rs` | Headless Regime A Linux daemon (`libc::poll`, `SIGINT`/`SIGTERM`, JSONL, `--checkpoint`/`--resume`) |
 
 ## 5. Mandatory Verification Before Commit
 Every change must pass:

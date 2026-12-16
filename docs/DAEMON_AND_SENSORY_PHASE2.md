@@ -29,10 +29,13 @@ This document specifies the Phase 2 Linux OS sensory layer (`src/sensory/`) and 
 ```bash
 cargo build --release --bin kartol-daemon
 ./target/release/kartol-daemon \
-  --watch /path/to/dir \        # repeatable; defaults to "."
-  --report-ms 1000 \            # JSONL heartbeat interval (default: 1000 ms)
-  --duration-secs 60 \          # optional; omit for 24/7 operation until SIGINT/SIGTERM
-  --log /path/to/telemetry.jsonl # optional; defaults to stdout
+  --watch /path/to/dir \           # repeatable; defaults to "."
+  --report-ms 1000 \               # JSONL heartbeat interval (default: 1000 ms)
+  --duration-secs 60 \             # optional; omit for 24/7 operation until SIGINT/SIGTERM
+  --log /path/to/telemetry.jsonl \ # optional; defaults to stdout
+  --checkpoint /tmp/kartol.chk \   # optional; atomic periodic + graceful-exit binary checkpoint (Phase 3.1)
+  --checkpoint-secs 60 \           # periodic checkpoint interval (default: 60 s)
+  --resume                         # restore core state from --checkpoint on startup if present
 ```
 
 ### Runtime Loop & Graceful Shutdown
