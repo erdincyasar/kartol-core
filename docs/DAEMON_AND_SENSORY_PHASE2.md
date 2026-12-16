@@ -45,9 +45,9 @@ cargo build --release --bin kartol-daemon
   4. Dispatch due events through `EventDrivenAlif`, `DentateGate`, `NeuromodulatorBus`, `ThreeFactorStdp`, `DMN` replay, and `ActionSelection` (`N_CONSOLIDATE` invokes `apply_multiplicative_scaling`; `N_SUMMON_LLM` increments `llm_summon_requests` until Phase 4).
 
 ### JSONL Heartbeat Schema
-Each line written via `BufWriter` contains:
+Each line written via `BufWriter` contains (sample from calibrated 12 s live burst test, `commit 7d6a478`):
 ```json
-{"t_ms":1050,"governor_state":"Healthy","throttle":1.00,"cpu":0.031,"ram":0.217,"firing_hz":0.45,"raw_inotify":100,"coalesced":48,"overflows":0,"action":"N_OBSERVE","llm_summon_requests":0,"active_neurons":384,"mean_weight":1.535}
+{"t_ms":3002,"governor_state":"Healthy","throttle":1.00,"cpu":0.039,"ram":0.222,"firing_hz":1.61,"raw_inotify":89,"coalesced":41,"overflows":0,"action":"N_EXPLORE","llm_summon_requests":0,"active_neurons":384,"mean_weight":3.012}
 ```
 
 ---
@@ -60,3 +60,4 @@ Each line written via `BufWriter` contains:
 | `tests/sensory_phase2.rs` :: `test_inotify_burst_storm_preserves_control_and_reward` | 500 file create+write burst + 20 `Control` + 20 `Reward` events | `raw = 1000` $\rightarrow$ `enqueued = 32` (`coalesced = 968`, `overflows = 0`); `Control` `20/20` & `Reward` `20/20` lossless | **PASS** |
 | `tests/daemon_phase2.rs` :: `test_kartol_daemon_live_smoke_and_graceful_exit` | 2 s live run (`--report-ms 500`) with 50 file mutations | Exit `0`; 3 JSONL heartbeats; `raw_inotify = 100`; `firing_hz = 0.45–0.77 Hz` | **PASS** |
 | `tests/daemon_phase2.rs` :: `test_kartol_daemon_sigterm_shutdown` | Unbounded run terminated via `libc::SIGTERM` after 500 ms | Clean exit `0` within `< 2 s` | **PASS** |
+| **Live 12 s Burst Calibration** (`commit 7d6a478`) | 150-file create wave (`t=3 s`) + delete wave (`t=7 s`), `--report-ms 1000` | `firing_hz = 1.43–6.50 Hz` (`1.0..=15.0 Hz`), `raw_inotify = 450`, `coalesced = 322`, `overflows = 0`, `N_EXPLORE` on burst, `mean_weight: 2.954 -> 3.236` | **PASS** |
