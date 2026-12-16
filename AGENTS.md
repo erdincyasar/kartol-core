@@ -1,0 +1,50 @@
+# AGENTS.md — Engineering Constitution for `kartol-core`
+
+This document is the binding reference for all coding agents and human contributors working in the `kartol-core` (KARTOL-CC v2.4) repository.
+
+## 1. Project Identity
+- **KARTOL-CC** is an event-driven, developmental Spiking Neural Network (SNN) cognitive core written in pure Rust (Phase 1A).
+- It is **not** an LLM orchestration framework, RAG pipeline, or prompt router.
+- `Qwen4-35B-A3B` (`llama.cpp`, *Planned — Phase 3/4*) is an external specialist organ invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia competition — never the central controller.
+- Do not claim subjective consciousness; the engineering goal is functional autonomy and continuous structural adaptation.
+
+## 2. Eight Invariant Architectural Boundaries
+1. **Hardware Safety ≠ Serotonin:** `HardwareGovernor` / `SafetyMachine` (`src/governor/mod.rs`) is strictly decoupled from `NeuromodulatorBus` (`src/modulator/bus.rs`) and always takes priority over every biological modulator path.
+2. **LLM Is Not Controller:** No control loop may depend on an external LLM to remain alive, regulate homeostasis, or select baseline actions.
+3. **Endogenous Autonomy (Regime A):** With external input at zero and any LLM offline, the core sustains discrete `EventSource::Internal` rhythm via `EndogenousPacemaker` (`SO = 1.5 Hz`, `Spindle = 12 Hz`, `SEED_COUNT = 16`), DMN replay, and local plasticity. Continuous current injection is forbidden.
+4. **Storage ≠ Learning:** Retaining episodic traces in `EpisodicBuffer` does not constitute learning; learning requires synaptic modification (`ThreeFactorStdp`) or structural adaptation (`rewire_synapses`, silent-synapse neurogenesis).
+5. **Gated Neurogenesis:** New neurons are spawned immature (`mature = false`) only when regional prediction error is high (`>= prediction_error_threshold`) AND mean metaplasticity `mean_mu > 0.75` (`MU_NEUROGENESIS_GATE`). Immature neurons emit no outgoing spikes (`EventDrivenAlif::on_event` returns `None`) and only accumulate eligibility until `evaluate_neurogenesis`.
+6. **Surprise ≠ Curiosity:** Novelty/surprise is pre-filtered via `NeuromodulatorBus` ($O(1)$ incremental Hawkes intensity + Welford surprise z-score) and learning-progress gating (*Noisy-TV* resistance).
+7. **No Central `if/else` Action Tree:** Action selection across `N_OBSERVE`, `N_EXPLORE`, `N_CONSOLIDATE`, `N_SUMMON_LLM` must use score-array D1/D2 competition (`ActionSelection::select`), never a central `if/else` decision tree.
+8. **Hardware & Dependency Hygiene:** Target CPU is AMD Ryzen 7 7735HS (Zen 3+, **AVX2 only — NO AVX-512**). Never add unverified crates or hardware-incompatible SIMD dependencies. Phase 1A has **no GPU/CUDA dependency**; `GpuWorkerController` (`src/runtime/mod.rs`) is a child-process isolation trait only.
+
+## 3. Hard Runtime Rules
+- **Zero Heap Allocation in Simulation Loops:** All neuron (`NEURON_CAPACITY = 65_536`) and synapse (`SLAB_SIZE = 32`) pools, `EventQueue`, and `EpisodicBuffer` (`4096`) are pre-allocated at construction. `malloc`/`free` or dynamic `Vec` growth inside hot simulation loops is forbidden.
+- **32-bit Synapse Addressing:** Synapse `sources` and `targets` in `SynapseSlabAllocator` must be `u32` (`u16` is forbidden).
+- **3-Class Event Queue:** `EventClass::Control` and `EventClass::Reward` are lossless; only `EventClass::Telemetry` is coalesced within `COALESCE_WINDOW_US = 50_000` (50 ms) per neuron.
+- **No Fixed `dt = 1 ms` Stepping:** `EventDrivenAlif::on_event` uses analytic exponential integration over event gaps.
+
+## 4. Module Map (`src/`)
+| Module | File(s) | Responsibility |
+|---|---|---|
+| `arena` | `src/arena/neuron_arena.rs`, `synapse_slab.rs` | Cache-aware SoA `NeuronArena` (default `partition_size = 512`), bitset lifecycle, 32-slot `SynapseSlabAllocator` |
+| `neuron` | `src/neuron/ed_alif.rs` | `EventDrivenAlif` + Tsodyks-Markram STD + regional $\sigma$ homeostasis |
+| `gate` | `src/gate/dentate_gate.rs` | Feed-forward `DentateGate` seizure barrier (decoupled from serotonin) |
+| `pacemaker` | `src/pacemaker/endogenous.rs` | `EndogenousPacemaker` (discrete `Internal` SO + spindle waves) |
+| `plasticity` | `src/plasticity/stdp_three_factor.rs` | `ThreeFactorStdp`, metaplasticity relaxation, silent-synapse neurogenesis |
+| `modulator` | `src/modulator/bus.rs` | `NeuromodulatorBus` (cognitive signals + $O(1)$ Hawkes + Welford surprise) |
+| `governor` | `src/governor/mod.rs` | `HardwareGovernor` / `SafetyMachine` (`metabolic_throttle` in `0.1..=1.0`) |
+| `dmn` | `src/dmn/episodic_replay.rs` | `EpisodicBuffer` (`RingBuffer<EpisodicTrace, 4096>`) + `run_dmn_replay_step` |
+| `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition over 4 `ActionCore`s |
+| `runtime` | `src/runtime/event_queue.rs`, `mod.rs` | 4-ary Min-Heap `EventQueue` + `GpuWorkerController` trait |
+
+## 5. Mandatory Verification Before Commit
+Every change must pass:
+```bash
+cargo check
+cargo test -- --nocapture
+```
+For performance-sensitive changes in `arena`, `neuron`, or `runtime`, also run:
+```bash
+cargo bench --bench core_bench
+```

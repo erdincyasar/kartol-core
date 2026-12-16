@@ -1,0 +1,92 @@
+# KARTOL-CC v2.4 — System Architecture (`kartol-core`)
+
+## 1. Core Architectural Philosophy
+
+`kartol-core` is a pure-Rust, event-driven Spiking Neural Network (SNN) cognitive core. It operates without a fixed `dt = 1 ms` global tick and without heap allocation inside simulation loops.
+
+### The 8 Invariant Architectural Boundaries
+1. **Hardware Safety ≠ Serotonin:** `HardwareGovernor` (`src/governor/mod.rs`) is strictly isolated from `NeuromodulatorBus` (`src/modulator/bus.rs`) and holds absolute priority.
+2. **`Qwen4` Is Not the Controller:** Any external LLM (*Planned — Phase 3/4*) is an optional specialist organ, never the executive loop.
+3. **Endogenous Autonomy (Regime A):** With external input at `0` and any LLM offline, `EndogenousPacemaker` sustains discrete `EventSource::Internal` waves (`SO = 1.5 Hz`, `Spindle = 12 Hz`, `SEED_COUNT = 16`, no continuous current injection) alongside `DMN` replay and local STDP.
+4. **Storage ≠ Learning:** Writing traces into `EpisodicBuffer` is memory storage; learning requires synaptic weight/structural updates (`ThreeFactorStdp`, `rewire_synapses`, neurogenesis).
+5. **Gated Silent-Synapse Neurogenesis:** Spawning immature neurons (`mature = false`) is gated by high prediction error AND mean metaplasticity `mean_mu > 0.75` (`MU_NEUROGENESIS_GATE`).
+6. **Surprise ≠ Curiosity:** Raw surprise is pre-filtered by $O(1)$ Hawkes intensity and Welford z-scores (`NeuromodulatorBus`) so irreducible noise (*Noisy-TV*) does not hijack `N_EXPLORE`.
+7. **Score-Array Basal Ganglia Competition:** Action selection across `N_OBSERVE`, `N_EXPLORE`, `N_CONSOLIDATE`, `N_SUMMON_LLM` uses D1/D2 score arithmetic (`ActionSelection::select`), never a central `if/else` decision tree.
+8. **Hardware & Dependency Hygiene:** Pure Rust + AVX2 (`AMD Ryzen 7 7735HS`, no AVX-512). No GPU/CUDA crate dependencies in Phase 1A.
+
+---
+
+## 2. Module Map (Exact Phase 1A Implementation)
+
+```
+src/
+├── lib.rs                        # Public module exports & top-level re-exports
+├── arena/
+│   ├── neuron_arena.rs           # NeuronArena (SoA, 65,536 cap, default partition_size=512), FreeList
+│   └── synapse_slab.rs           # SynapseSlabAllocator (SLAB_SIZE=32, u32 targets, add/prune/rewire)
+├── neuron/
+│   └── ed_alif.rs                # EventDrivenAlif + Tsodyks-Markram STD + regional sigma homeostasis
+├── gate/
+│   └── dentate_gate.rs           # DentateGate feed-forward seizure barrier (decoupled from 5-HT)
+├── pacemaker/
+│   └── endogenous.rs             # EndogenousPacemaker (SO 1.5 Hz + Spindle 12 Hz, SEED_COUNT=16)
+├── plasticity/
+│   └── stdp_three_factor.rs      # ThreeFactorStdp, metaplasticity relaxation, silent neurogenesis
+├── modulator/
+│   └── bus.rs                    # NeuromodulatorBus (DA/NA/ACh/5-HT, O(1) Hawkes, Welford surprise)
+├── governor/
+│   └── mod.rs                    # HardwareGovernor & SafetyMachine (Healthy/Warning/Braked/Recovering)
+├── dmn/
+│   └── episodic_replay.rs        # EpisodicBuffer (RingBuffer<EpisodicTrace, 4096>), run_dmn_replay_step
+├── action/
+│   └── basal_ganglia.rs          # ActionSelection & ActionCore (D1/D2 competition)
+└── runtime/
+    ├── event_queue.rs            # 3-class EventQueue (4-ary Min-Heap, 50 ms telemetry coalescing)
+    └── mod.rs                    # GpuWorkerController trait, GpuJob, GpuStatus (Phase 3/4 boundary)
+```
+
+### Region Identifiers (`src/arena/neuron_arena.rs`)
+- `REGION_SENSORY = 0` ($\sigma_{\text{target}} = 0.70$)
+- `REGION_ASSOCIATIVE = 1` — Associative / DMN ($\sigma_{\text{target}} = 0.98$)
+- `REGION_HOMEOSTATIC = 2` ($\sigma_{\text{target}} = 0.70$)
+- `REGION_ACTION = 3` ($\sigma_{\text{target}} = 0.70$)
+
+---
+
+## 3. Three-Class `EventQueue` Design (`src/runtime/event_queue.rs`)
+
+Time-ordered event dispatch uses a pre-allocated **4-ary Min-Heap** keyed on `t_us: u64` (microseconds), avoiding pointer chasing and heap allocations.
+
+| `EventClass` | Delivery Policy | Purpose |
+|---|---|---|
+| `Control` | **Lossless** (always enqueued while capacity permits) | Pacemaker waves, spikes, safety/control transitions |
+| `Reward` | **Lossless** (always enqueued while capacity permits) | Dopamine / reinforcement signals for 3-factor STDP |
+| `Telemetry` | **Selective coalescing** (`COALESCE_WINDOW_US = 50_000`, 50 ms per neuron) | High-rate monitoring events; redundant samples within 50 ms for the same neuron are dropped |
+
+Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so endogenous pacemaker activity is structurally distinguishable from external sensory input.
+
+---
+
+## 4. `HardwareGovernor` Isolation (`src/governor/mod.rs`)
+
+`HardwareGovernor` implements a deterministic 4-state `SafetyMachine`:
+- `Healthy` $\rightarrow$ `metabolic_throttle = 1.0`
+- `Warning` (any load $> \text{limit} \times \text{warn\_band}$, default `warn_band = 0.75`) $\rightarrow$ `metabolic_throttle = 0.7`
+- `Braked` (any load $> \text{limit}$; defaults `cpu_limit = 0.90`, `ram_limit = 0.85`, `gpu_limit = 0.90`) $\rightarrow$ `metabolic_throttle = 0.1`
+- `Recovering` (loads back below hard limits) $\rightarrow$ `metabolic_throttle` steps up by `recovery_step = 0.05` per update until `1.0` (`Healthy`).
+
+`NeuromodulatorBus` (`serotonin`, `dopamine`, `noradrenaline`, `acetylcholine`) is never read by `HardwareGovernor`.
+
+---
+
+## 5. Regime A / Regime B Lifecycle *(Planned — Phases 3–4)*
+
+1. **Regime A (Default Autonomous Operation):**
+   - `kartol-core` runs continuously on CPU/AVX2.
+   - Optional `kartol-gpu-worker` child process (via `GpuWorkerController`) accelerates heavy batch workloads when available.
+   - `EndogenousPacemaker`, `DentateGate`, `ThreeFactorStdp`, and `DMN` replay sustain autonomous cognition with `Qwen4-35B-A3B` offline.
+2. **Transition A $\rightarrow$ B (`ActionCore::N_SUMMON_LLM` wins D1/D2 competition):**
+   - Host invokes `GpuWorkerController::shutdown()` and waits for child-process `exit` so the OS/driver frees the full 8 GB VRAM.
+   - Host invokes `llama.cpp` (`Qwen4-35B-A3B`) with a bounded query context and receives structured output back as `EventSource::External` evidence.
+3. **Transition B $\rightarrow$ A:**
+   - `llama.cpp` releases VRAM; `kartol-core` integrates the returned evidence via `EventQueue` and resumes Regime A (spawning `kartol-gpu-worker` again only if needed).

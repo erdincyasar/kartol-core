@@ -1,0 +1,110 @@
+# KARTOL-CC v2.4 (`kartol-core`)
+
+**KARTOL-CC** (*Evolvable Artificial Cognitive Core*) is an event-driven, developmental Spiking Neural Network (SNN) cognitive core implemented in pure Rust (Phase 1A, CPU/AVX2).
+
+> **What KARTOL-CC is NOT:** It is not an LLM orchestration framework, RAG pipeline, or prompt router. External language models (`Qwen4-35B-A3B` via `llama.cpp`, *Planned — Phase 3/4*) are treated strictly as an external specialist organ invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia competition. No claim of subjective consciousness is made; the engineering target is functional autonomy and continuous structural adaptation.
+
+---
+
+## Architecture & Regime A / B Dataflow
+
+```mermaid
+flowchart LR
+    EXT["External Events (Sensory / OS)"] --> EQ["EventQueue (4-ary Min-Heap)<br/>Control & Reward: lossless<br/>Telemetry: 50 ms coalescing"]
+    PM["EndogenousPacemaker<br/>SO 1.5 Hz + Spindle 12 Hz<br/>(Discrete Internal Spikes)"] --> EQ
+    EQ --> ARENA["NeuronArena (SoA, 65,536)<br/>EventDrivenAlif + STD"]
+    ARENA <--> SLAB["SynapseSlabAllocator<br/>32-slot slabs, u32 targets"]
+    ARENA --> GATE["DentateGate<br/>Feed-forward seizure barrier"]
+    ARENA --> STDP["ThreeFactorStdp<br/>Metaplasticity + Silent Neurogenesis"]
+    MOD["NeuromodulatorBus<br/>DA / NA / ACh / 5-HT<br/>O(1) Hawkes + Surprise"] --> STDP
+    MOD --> BG["ActionSelection (D1/D2)<br/>N_OBSERVE | N_EXPLORE<br/>N_CONSOLIDATE | N_SUMMON_LLM"]
+    ARENA --> DMN["DMN EpisodicBuffer (4096)<br/>Associative Replay"]
+    DMN --> ARENA
+    GOV["HardwareGovernor (SafetyMachine)<br/>CPU / RAM / GPU -> metabolic_throttle<br/>(Independent of 5-HT, highest priority)"] -.-> ARENA
+
+    subgraph REGIME_A["Regime A — Autonomous Core (LLM Offline)"]
+        ARENA
+        DMN
+        GPUW["kartol-gpu-worker<br/>(Planned — Phase 3/4, child process)"]
+    end
+
+    subgraph REGIME_B["Regime B — Specialist Summon (Planned — Phase 3/4)"]
+        LLM["Qwen4-35B-A3B (llama.cpp)<br/>Full 8 GB VRAM after worker exit"]
+    end
+
+    BG -- "N_SUMMON_LLM wins<br/>(gpu-worker exits first)" --> LLM
+```
+
+---
+
+## Verified Phase 1A Results (`commit f38a077`)
+
+### Scientific Verification Experiments (`tests/experiments.rs`)
+
+| Experiment | Objective | Observed Result | Status |
+|---|---|---|---|
+| **Exp A** | Endogenous rhythm (`1.0..=15.0 Hz`, 0 external input, 60 s) vs. epilepsy without STD + `DentateGate` | Control: `8.42 Hz` (809 waves); Epilepsy: `100.0 Hz` (`> 80 Hz`) | **PASS** |
+| **Exp B** | Temporal sequence learning (`A -> B -> C`) with delayed dopamine | `w(A->B) = 50.000`, `w(B->C) = 50.000`; `A` predicts `B +1`, `C +1` | **PASS** |
+| **Exp C** | DMN associative replay (`A -> X`, `X -> B` $\Rightarrow$ `A -> B`, no external input) | `1` link (`A -> B`) synthesized; `hypo[X] > 0` | **PASS** |
+| **Exp D** | Silent-synapse neurogenesis vs. fixed topology on over-capacity task | Fixed error `0.50` $\rightarrow$ Neurogenesis error `0.00` | **PASS** |
+| **Exp E** | 20% lesion tolerance (`despawn_neuron`) & homeostatic + STDP recovery | Pre `1.00` $\rightarrow$ Post-lesion `0.00` $\rightarrow$ Recovery `1.00` | **PASS** |
+| **Exp F** | Noisy-TV resistance: learnable pattern vs. random noise channel | `w_pat = 1.00 > w_noisy = 0.00`; selection: `N_EXPLORE` | **PASS** |
+
+*Note on Exp B:* Unbounded additive weight growth (`w = 50.000`) is intentionally documented as the calibration driver for Phase 1B soft-bounded STDP (see [EXPERIMENTS_PHASE1A.md](docs/EXPERIMENTS_PHASE1A.md)).
+
+### Criterion Benchmarks (`benches/core_bench.rs`)
+
+Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `target-cpu = native`):
+
+| Benchmark | Parameter | Median Time | 95% CI |
+|---|---|---|---|
+| `ed_alif_std_single_neuron` | 1 neuron (`on_event`) | **36.15 ns** | `[36.054 ns, 36.249 ns]` |
+| `cache_aware_partition_10k_events` | `partition_size = 256` | `900.13 µs` | `[896.04 µs, 907.20 µs]` |
+| `cache_aware_partition_10k_events` | `partition_size = 512` *(default)* | **`885.97 µs`** | `[883.73 µs, 887.99 µs]` |
+| `cache_aware_partition_10k_events` | `partition_size = 1024` | `906.96 µs` | `[897.59 µs, 925.12 µs]` |
+| `cache_aware_partition_10k_events` | `partition_size = 2048` | `899.23 µs` | `[895.97 µs, 902.58 µs]` |
+
+---
+
+## Target Hardware Envelope
+
+- **CPU:** AMD Ryzen 7 7735HS (Zen 3+, 8C/16T, **AVX2 only — no AVX-512**, 512 KiB L2/core, 32 MiB L3)
+- **RAM:** 48 GB DDR5-4800
+- **GPU:** NVIDIA RTX 4060 Laptop (8 GB VRAM, 75 W) — *not used in Phase 1A; isolated child-process worker planned for Phase 3/4*
+- **OS:** Pop!_OS 22.04 LTS
+
+---
+
+## Build, Test & Benchmark
+
+```bash
+# Type-check core library
+cargo check
+
+# Run all 6 Phase 1A verification experiments
+cargo test -- --nocapture
+
+# Run Criterion benchmarks (single-neuron ED-ALIF+STD & cache-partition sweep)
+cargo bench --bench core_bench
+```
+
+---
+
+## Roadmap (Phases 1–4)
+
+- **Phase 1A (Implemented — `commit f38a077`):** Pure-Rust CPU/AVX2 zero-heap neural engine, 10 core modules, 6 verification experiments, Criterion benchmarks.
+- **Phase 1B (Planned):** Soft-bounded STDP weight calibration (`w_max` / multiplicative bounds), extended multi-region closed-loop stress tests, telemetry export.
+- **Phase 2 (Planned):** Linux host sensory/telemetry daemon (`inotify`, `/proc`), NVML hardware telemetry feed into `HardwareGovernor`.
+- **Phase 3 (Planned):** Isolated child-process `kartol-gpu-worker` implementing `GpuWorkerController`, Regime A/B VRAM handoff protocol.
+- **Phase 4 (Planned):** `llama.cpp` specialist bridge (`Qwen4-35B-A3B`) gated by `N_SUMMON_LLM`, BECCA feature/model integration, CLARION Rule Extraction & Refinement (RER).
+
+---
+
+## Documentation
+
+- [AGENTS.md](AGENTS.md) — Engineering constitution and invariant rules for contributors and coding agents
+- [docs/FEASIBILITY.md](docs/FEASIBILITY.md) — Full technical, scientific, and hardware feasibility study
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, 8 architectural boundaries, 3-class event queue, Regime A/B lifecycle
+- [docs/MATHEMATICS.md](docs/MATHEMATICS.md) — Exact equations mapped to source variables
+- [docs/EXPERIMENTS_PHASE1A.md](docs/EXPERIMENTS_PHASE1A.md) — Phase 1A experimental protocol, results, and calibration findings
+- [LICENSE](LICENSE) — MIT License
