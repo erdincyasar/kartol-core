@@ -50,6 +50,7 @@ flowchart LR
 | **Exp E** | 20% lesion tolerance (`despawn_neuron`) & homeostatic + STDP recovery | Pre `1.00` $\rightarrow$ Post-lesion `0.00` $\rightarrow$ Recovery `1.00` | **PASS** |
 | **Exp F** | Noisy-TV resistance: learnable pattern vs. random noise channel | `w_pat = 0.976 > w_noisy = 0.00`; selection: `N_EXPLORE` | **PASS** |
 | **Exp G** | Phase 1B 10-minute (600 s) stability, multiplicative scaling & zero reallocation | `6.72 Hz` (`1.0..=15.0 Hz`), `mean_w = 5.053 < 0.85 * w_max`, 32 consolidations, 0 reallocs | **PASS** |
+| **Exp H** | Phase 4.1 Inside-Out Contingency & social timing without labels or `if/else` | `Self=0.936`, `Obj=1.000`, `Social=0.745` (`vocal_c=0.75`); busy $\rightarrow$ `N_OBSERVE`, receptive $\rightarrow$ `N_SUMMON_LLM` | **PASS** |
 
 *Note on Exp B:* Unbounded additive weight growth (`w = 50.000`) is intentionally documented as the calibration driver for Phase 1B soft-bounded STDP (see [EXPERIMENTS_PHASE1A.md](docs/EXPERIMENTS_PHASE1A.md)).
 
@@ -82,7 +83,7 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 # Type-check core library
 cargo check
 
-# Run all 15 verification & integration tests (Phase 1A/1B + Phase 2 + Phase 3)
+# Run all 17 verification & integration tests (Phase 1A/1B + Phase 2 + Phase 3 + Phase 4.1)
 cargo test -- --nocapture
 
 # Run Criterion benchmarks (single-neuron ED-ALIF+STD & cache-partition sweep)
@@ -101,7 +102,7 @@ cargo build --release --bins
 - **Phase 1B (Implemented):** Soft-bounded STDP (`w_max = 20.0`), zero-heap `apply_multiplicative_scaling` for `N_CONSOLIDATE`, and 10-minute stability verification (`Exp G`, 7/7 tests PASS, `36.05 ns` single-neuron latency).
 - **Phase 2 (Implemented — Linux Sensory & Headless Daemon):** Zero-alloc `/proc` observer (`ProcObserver`) feeding `HardwareGovernor`, raw `libc` `inotify` transducer (`InotifyTransducer`) with 50 ms telemetry coalescing, and `kartol-daemon` (`libc::poll` event loop, `SIGINT`/`SIGTERM` graceful shutdown, JSONL heartbeats; 11/11 tests PASS). NVML GPU telemetry feed remains planned for Phase 3.
 - **Phase 3 (Implemented — Atomic Persistence, Dynamic NVML & Isolated GPU Worker):** Pure-Rust little-endian binary checkpointing (`KRTLCHK1`, FNV-1a checksum, `37–58 ms` load), dynamic `dlopen` `NvmlObserver` feeding `HardwareGovernor` (`can_enter_regime_b`), isolated child-process `kartol-gpu-worker` (`--probe-cuda` 32 MiB VRAM), and `RegimeManager` verified across **50 consecutive Regime A $\leftrightarrow$ B handovers on RTX 4060 with `0 MiB` VRAM delta** (`7805 MiB -> 7805 MiB`, 0 zombies; **15/15 tests PASS**).
-- **Phase 4 (Planned):** `llama.cpp` specialist bridge (`Qwen4-35B-A3B`) gated by `N_SUMMON_LLM`, BECCA feature/model integration, CLARION Rule Extraction & Refinement (RER).
+- **Phase 4 (Part 1 Implemented — Inside-Out Contingency & Epistemic Bridge):** Zero-heap `ContingencyTracker` + `SensoryLexicon`, plastic contextual D1/D2 matrices (`select_contextual`, `reinforce_context`), BECCA `FeatureChunker`, CLARION RER `RuleTable`, STC `SynapticTagRing`, and bounded epistemic JSON grounding verified via `Exp H` (**17/17 tests PASS**). Part 2 (`HostToolBroker`, non-blocking `LlmOrgan`, regime-aware `HardwareGovernor`, and Unix socket room) planned next.
 
 ---
 

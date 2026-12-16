@@ -35,8 +35,9 @@ This document is the binding reference for all coding agents and human contribut
 | `modulator` | `src/modulator/bus.rs` | `NeuromodulatorBus` (cognitive signals + $O(1)$ Hawkes + Welford surprise) |
 | `governor` | `src/governor/mod.rs` | `HardwareGovernor` / `SafetyMachine` (`metabolic_throttle` in `0.1..=1.0`) |
 | `dmn` | `src/dmn/episodic_replay.rs` | `EpisodicBuffer` (`RingBuffer<EpisodicTrace, 4096>`) + `run_dmn_replay_step` |
-| `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition over 4 `ActionCore`s |
+| `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition + plastic contextual `[context][core]` D1/D2 reinforcement |
 | `runtime` | `src/runtime/event_queue.rs`, `mod.rs` | 4-ary Min-Heap `EventQueue` + `GpuWorkerController` trait |
+| `cognition` | `src/cognition/contingency.rs`, `epistemic_bridge.rs` | Inside-Out `ContingencyTracker`, `SensoryLexicon`, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` |
 | `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs`, `nvml_observer.rs` | Zero-alloc `/proc` & dynamic `dlopen` NVML (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
 | `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
 | `regime` | `src/regime/mod.rs` | `RegimeManager` (`RegimeAOffline` $\leftrightarrow$ `RegimeBLlmActive`, zero-zombie worker shutdown, VRAM gate) |

@@ -20,6 +20,7 @@ pub mod runtime;
 pub mod sensory;
 pub mod persistence;
 pub mod regime;
+pub mod cognition;
 
 pub use arena::neuron_arena::NeuronArena;
 pub use arena::synapse_slab::SynapseSlabAllocator;
@@ -38,3 +39,8 @@ pub use persistence::{
     load_checkpoint, save_checkpoint_atomic, CheckpointError, CheckpointHeader, CheckpointState,
 };
 pub use regime::{RegimeError, RegimeManager, RegimeState};
+pub use cognition::{
+    format_epistemic_packet_json, ActionKind, ContingencyProfile, ContingencyTracker, FeatureChunk,
+    FeatureChunker, RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,
+    TransitionRule,
+};

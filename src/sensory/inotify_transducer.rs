@@ -78,6 +78,18 @@ impl InotifyTransducer {
         now_us: u64,
         sensory_neuron_range: Range<u32>,
     ) -> PollStats {
+        self.poll_into_queue_with_lexicon(queue, now_us, sensory_neuron_range, None)
+    }
+
+    /// Drain pending kernel inotify events into `queue` while optionally
+    /// binding grounded labels into a pre-allocated [`SensoryLexicon`] (zero heap).
+    pub fn poll_into_queue_with_lexicon(
+        &mut self,
+        queue: &mut EventQueue,
+        now_us: u64,
+        sensory_neuron_range: Range<u32>,
+        mut lexicon: Option<&mut crate::cognition::contingency::SensoryLexicon>,
+    ) -> PollStats {
         let mut stats = PollStats::default();
         let span = sensory_neuron_range.end.saturating_sub(sensory_neuron_range.start);
         if span == 0 {
@@ -127,7 +139,13 @@ impl InotifyTransducer {
                 } else {
                     stats.raw_events += 1;
                     let h = fnv1a_event_hash(ev.wd, ev.mask, name_bytes);
-                    let neuron = sensory_neuron_range.start + ((h as u32) % span);
+                    let rel = (h as u32) % span;
+                    let neuron = sensory_neuron_range.start + rel;
+                    if let Some(ref mut lex) = lexicon {
+                        let slot = (rel as usize)
+                            % crate::cognition::contingency::LEXICON_SLOTS;
+                        lex.bind(slot, name_bytes, ev.mask, now_us);
+                    }
                     let accepted = queue.push(Event {
                         t_us: now_us,
                         class: EventClass::Telemetry,

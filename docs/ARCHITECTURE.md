@@ -39,18 +39,21 @@ src/
 ├── dmn/
 │   └── episodic_replay.rs        # EpisodicBuffer (RingBuffer<EpisodicTrace, 4096>), run_dmn_replay_step
 ├── action/
-│   └── basal_ganglia.rs          # ActionSelection & ActionCore (D1/D2 competition)
+│   └── basal_ganglia.rs          # ActionSelection & ActionCore (D1/D2 + plastic contextual [context][core])
 └── runtime/
     ├── event_queue.rs            # 3-class EventQueue (4-ary Min-Heap, 50 ms telemetry coalescing)
     └── mod.rs                    # GpuWorkerController trait, GpuJob, GpuStatus (Phase 3/4 boundary)
 └── sensory/                      # Phase 2–3 (Implemented): Linux OS sensory, /proc & dynamic NVML
     ├── proc_observer.rs          # Zero-alloc /proc/stat & /proc/meminfo -> HardwareGovernor
-    ├── inotify_transducer.rs     # Raw libc inotify -> FNV-1a sensory neurons (Telemetry, 50 ms coalescing)
+    ├── inotify_transducer.rs     # Raw libc inotify -> FNV-1a sensory neurons (Telemetry, 50 ms coalescing + SensoryLexicon)
     └── nvml_observer.rs          # Dynamic dlopen NVML GPU VRAM/temp -> HardwareGovernor (zero-alloc sample)
 └── persistence/                  # Phase 3.1 (Implemented): Atomic binary checkpoint & crash recovery
     └── checkpoint.rs             # KRTLCHK1 little-endian format, FNV-1a checksum, .tmp + sync_all + rename
 └── regime/                       # Phase 3.2 (Implemented): Regime A <-> B child-process VRAM isolation
     └── mod.rs                    # RegimeManager, RegimeState, RegimeError (SIGTERM + wait + VRAM gate)
+└── cognition/                    # Phase 4.1 (Implemented): Inside-Out Contingency & Epistemic Bridge
+    ├── contingency.rs            # Corollary discharge ContingencyTracker (Self/Object/Social-Other) + SensoryLexicon
+    └── epistemic_bridge.rs       # BECCA FeatureChunker, CLARION RuleTable, STC SynapticTagRing, JSON briefing
 └── bin/
     ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, SIGINT/SIGTERM, JSONL (+GPU), --checkpoint/--resume
     └── kartol-gpu-worker.rs      # Isolated Regime A child worker: --probe-cuda, --checkpoint, --hold-until-signal
