@@ -23,7 +23,7 @@ pub use arena::synapse_slab::SynapseSlabAllocator;
 pub use neuron::ed_alif::EventDrivenAlif;
 pub use gate::dentate_gate::DentateGate;
 pub use pacemaker::endogenous::EndogenousPacemaker;
-pub use plasticity::stdp_three_factor::ThreeFactorStdp;
+pub use plasticity::stdp_three_factor::{apply_multiplicative_scaling, ThreeFactorStdp};
 pub use modulator::bus::NeuromodulatorBus;
 pub use governor::HardwareGovernor;
 pub use dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};

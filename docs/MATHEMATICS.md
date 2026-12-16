@@ -62,19 +62,21 @@ Filtered inter-cluster current: $I_{\text{filtered}} = I \cdot \text{gain}$.
 
 ## 4. Three-Factor STDP, Metaplasticity & Silent-Synapse Neurogenesis (`src/plasticity/stdp_three_factor.rs`)
 
-### 4.1 Phase 1A Three-Factor Update
-With `eta = 0.01`, `beta = 0.3`, `tau_mu_ms = 5_000.0`:
+### 4.1 Soft-Bounded Three-Factor STDP (Phase 1B — Implemented)
+With `eta = 0.01`, `beta = 0.3`, `w_max = 20.0`, `tau_mu_ms = 5_000.0`:
 
-$$M_{\text{eff}} = \text{dopamine} - \beta \cdot \text{noradrenaline}$$
+$$M_{\text{eff}} = \text{dopamine} - \beta \cdot \text{noradrenaline}, \qquad \Delta w_{\text{raw}} = \eta \cdot M_{\text{eff}} \cdot e_{ij} \cdot (1 - \mu_{ij})$$
 
-$$w_{ij} \leftarrow w_{ij} + \eta \cdot M_{\text{eff}} \cdot e_{ij} \cdot (1 - \mu_{ij})$$
+$$\Delta w_{ij} = \begin{cases} \Delta w_{\text{raw}} \cdot \max\!\left(0,\; 1 - \dfrac{w_{ij}}{w_{\max}}\right) & \text{if } \Delta w_{\text{raw}} \ge 0 \\ \Delta w_{\text{raw}} \cdot \max\!\left(0,\; \dfrac{w_{ij}}{w_{\max}}\right) & \text{if } \Delta w_{\text{raw}} < 0 \end{cases}$$
 
-$$\mu_{ij} \leftarrow \mu_{ij} \, e^{-\Delta t_{\text{ms}} / \tau_\mu}$$
+$$w_{ij} \leftarrow \max(0,\; w_{ij} + \Delta w_{ij}), \qquad \mu_{ij} \leftarrow \mu_{ij} \, e^{-\Delta t_{\text{ms}} / \tau_\mu}$$
 
-### 4.2 Soft-Bounded STDP Extension *(Planned — Phase 1B)*
-Motivated by `Exp B` unbounded additive growth (`w = 50.0`), Phase 1B introduces soft multiplicative bounds ($w \in [w_{\min}, w_{\max}]$):
+### 4.2 Multiplicative Synaptic Scaling (`apply_multiplicative_scaling`, Phase 1B — Implemented)
+During consolidation (`N_CONSOLIDATE`), for each active presynaptic neuron $i$ whose outgoing weight sum $S_i = \sum_{s:\,\text{source}(s)=i} w_s$ exceeds `target_sum`:
 
-$$\Delta w_{ij} = \begin{cases} \eta \, M_{\text{eff}} \, e_{ij} \, (1 - \mu_{ij}) \, (w_{\max} - w_{ij}) & \text{if } M_{\text{eff}} \cdot e_{ij} \ge 0 \\ \eta \, M_{\text{eff}} \, e_{ij} \, (1 - \mu_{ij}) \, (w_{ij} - w_{\min}) & \text{if } M_{\text{eff}} \cdot e_{ij} < 0 \end{cases}$$
+$$w_s \leftarrow w_s \cdot \frac{\text{target\_sum}}{S_i} \quad \forall\, s \text{ with } \text{source}(s) = i$$
+
+This preserves relative synaptic weight ratios while preventing long-horizon saturation (zero heap allocation).
 
 ### 4.3 Silent-Synapse Neurogenesis Gate
 - **Spawn condition (`maybe_spawn_neurogenesis`):** $\text{prediction\_error} \ge \text{prediction\_error\_threshold}\ (0.5)$ **AND** $\bar{\mu} > \text{MU\_NEUROGENESIS\_GATE}\ (0.75)$ $\implies$ `spawn_neuron(REGION_ASSOCIATIVE, mature = false, is_pacemaker = false)`.

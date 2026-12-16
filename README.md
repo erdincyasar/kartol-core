@@ -44,11 +44,12 @@ flowchart LR
 | Experiment | Objective | Observed Result | Status |
 |---|---|---|---|
 | **Exp A** | Endogenous rhythm (`1.0..=15.0 Hz`, 0 external input, 60 s) vs. epilepsy without STD + `DentateGate` | Control: `8.42 Hz` (809 waves); Epilepsy: `100.0 Hz` (`> 80 Hz`) | **PASS** |
-| **Exp B** | Temporal sequence learning (`A -> B -> C`) with delayed dopamine | `w(A->B) = 50.000`, `w(B->C) = 50.000`; `A` predicts `B +1`, `C +1` | **PASS** |
+| **Exp B** | Temporal sequence learning (`A -> B -> C`) with delayed dopamine & soft-bound STDP | `w(A->B) = 18.461`, `w(B->C) = 18.461` (`< 0.98 * w_max = 19.6`); `A` predicts `B +1`, `C +1` | **PASS** |
 | **Exp C** | DMN associative replay (`A -> X`, `X -> B` $\Rightarrow$ `A -> B`, no external input) | `1` link (`A -> B`) synthesized; `hypo[X] > 0` | **PASS** |
 | **Exp D** | Silent-synapse neurogenesis vs. fixed topology on over-capacity task | Fixed error `0.50` $\rightarrow$ Neurogenesis error `0.00` | **PASS** |
 | **Exp E** | 20% lesion tolerance (`despawn_neuron`) & homeostatic + STDP recovery | Pre `1.00` $\rightarrow$ Post-lesion `0.00` $\rightarrow$ Recovery `1.00` | **PASS** |
-| **Exp F** | Noisy-TV resistance: learnable pattern vs. random noise channel | `w_pat = 1.00 > w_noisy = 0.00`; selection: `N_EXPLORE` | **PASS** |
+| **Exp F** | Noisy-TV resistance: learnable pattern vs. random noise channel | `w_pat = 0.976 > w_noisy = 0.00`; selection: `N_EXPLORE` | **PASS** |
+| **Exp G** | Phase 1B 10-minute (600 s) stability, multiplicative scaling & zero reallocation | `6.72 Hz` (`1.0..=15.0 Hz`), `mean_w = 5.053 < 0.85 * w_max`, 32 consolidations, 0 reallocs | **PASS** |
 
 *Note on Exp B:* Unbounded additive weight growth (`w = 50.000`) is intentionally documented as the calibration driver for Phase 1B soft-bounded STDP (see [EXPERIMENTS_PHASE1A.md](docs/EXPERIMENTS_PHASE1A.md)).
 
@@ -93,7 +94,7 @@ cargo bench --bench core_bench
 ## Roadmap (Phases 1–4)
 
 - **Phase 1A (Implemented — `commit f38a077`):** Pure-Rust CPU/AVX2 zero-heap neural engine, 10 core modules, 6 verification experiments, Criterion benchmarks.
-- **Phase 1B (Planned):** Soft-bounded STDP weight calibration (`w_max` / multiplicative bounds), extended multi-region closed-loop stress tests, telemetry export.
+- **Phase 1B (Implemented):** Soft-bounded STDP (`w_max = 20.0`), zero-heap `apply_multiplicative_scaling` for `N_CONSOLIDATE`, and 10-minute stability verification (`Exp G`, 7/7 tests PASS, `36.05 ns` single-neuron latency).
 - **Phase 2 (Planned):** Linux host sensory/telemetry daemon (`inotify`, `/proc`), NVML hardware telemetry feed into `HardwareGovernor`.
 - **Phase 3 (Planned):** Isolated child-process `kartol-gpu-worker` implementing `GpuWorkerController`, Regime A/B VRAM handoff protocol.
 - **Phase 4 (Planned):** `llama.cpp` specialist bridge (`Qwen4-35B-A3B`) gated by `N_SUMMON_LLM`, BECCA feature/model integration, CLARION Rule Extraction & Refinement (RER).

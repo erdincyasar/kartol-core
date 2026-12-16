@@ -13,7 +13,7 @@ use kartol_core::dmn::episodic_replay::{run_dmn_replay_step, AssocLink, Episodic
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::EndogenousPacemaker;
-use kartol_core::plasticity::stdp_three_factor::ThreeFactorStdp;
+use kartol_core::plasticity::stdp_three_factor::{apply_multiplicative_scaling, ThreeFactorStdp};
 
 /// Ortak uyarım: tek atımda tetiklemeyi garanti eden sürüş genliği.
 const DRIVE: f32 = 15.0;
@@ -139,11 +139,21 @@ fn test_exp_b_temporal_sequence_learning() {
     }
 
     println!(
-        "[EXP-B] w(A->B) = {:.3}, w(B->C) = {:.3}",
-        slabs.weights[s_ab as usize], slabs.weights[s_bc as usize]
+        "[EXP-B] w(A->B) = {:.3}, w(B->C) = {:.3} (w_max = {:.1})",
+        slabs.weights[s_ab as usize], slabs.weights[s_bc as usize], stdp.w_max
     );
     assert!(slabs.weights[s_ab as usize] > 0.0, "A->B güçlenmedi");
     assert!(slabs.weights[s_bc as usize] > 0.0, "B->C güçlenmedi");
+    assert!(
+        slabs.weights[s_ab as usize] < stdp.w_max * 0.98,
+        "A->B ağırlığı yumuşak tavana kilitlendi: {:.3}",
+        slabs.weights[s_ab as usize]
+    );
+    assert!(
+        slabs.weights[s_bc as usize] < stdp.w_max * 0.98,
+        "B->C ağırlığı yumuşak tavana kilitlendi: {:.3}",
+        slabs.weights[s_bc as usize]
+    );
 
     // Tahmin: yalnızca A uyarılır → zincir B'yi, ardından C'yi ateşlemeli.
     arena.theta[b as usize] = alif.theta0;
@@ -415,4 +425,123 @@ fn test_exp_f_intrinsic_goal_noisy_tv() {
     let evidence_zero = [0.0, 0.0, 0.0, 0.0];
     let choice0 = sel0.select(evidence_zero, 1.0);
     assert_ne!(choice0, ActionCore::N_EXPLORE);
+}
+
+// ---------------------------------------------------------------------------
+// Deney G (Faz 1B): 10 dakikalık uzun süreli kararlılık + sıfır tahsis
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_exp_g_long_run_stability() {
+    let mut arena = NeuronArena::new(512);
+    let mut alif = EventDrivenAlif::default();
+    // 10 dakikalık uzun koşuda eşik adaptasyonunun 2 sn'de toparlanması.
+    alif.tau_theta_ms = 2_000.0;
+    let mut slabs = SynapseSlabAllocator::new(256);
+    let stdp = ThreeFactorStdp::default();
+    let mut pm = EndogenousPacemaker::new(2026);
+    let mut gate = DentateGate::default();
+
+    // 16 pacemaker nöronu + 16 ilişkili nöron (toplam 32 aktif nöron).
+    let mut pm_ids = [0u32; 16];
+    let mut assoc_ids = [0u32; 16];
+    for i in 0..16 {
+        pm_ids[i] = arena.spawn_neuron(REGION_SENSORY, true, true).unwrap();
+    }
+    for i in 0..16 {
+        assoc_ids[i] = arena.spawn_neuron(REGION_HOMEOSTATIC, true, false).unwrap();
+    }
+    // Her pacemaker'dan 2 ilişkili nörona sinaps (32 aktif sinaps).
+    let mut syn_ids = [0u32; 32];
+    for i in 0..16 {
+        syn_ids[2 * i] = slabs.add_synapse(pm_ids[i], assoc_ids[i], 2.0, 1_000).unwrap();
+        syn_ids[2 * i + 1] = slabs
+            .add_synapse(pm_ids[i], assoc_ids[(i + 1) % 16], 1.5, 1_000)
+            .unwrap();
+    }
+
+    // Sıfır heap tahsisi / yeniden tahsis kontrolü için başlangıç işaretçileri.
+    let arena_v_ptr0 = arena.v.as_ptr();
+    let arena_v_cap0 = arena.v.capacity();
+    let slabs_w_ptr0 = slabs.weights.as_ptr();
+    let slabs_w_cap0 = slabs.weights.capacity();
+
+    // 10 dakika = 600 saniye eşdeğeri hızlandırılmış simülasyon.
+    let duration_us = 600_000_000u64;
+    let mut t = 0u64;
+    let mut n_waves = 0usize;
+    let mut n_consolidations = 0usize;
+
+    while t < duration_us {
+        let (next_t, _is_so) = pm.next_event();
+        if next_t >= duration_us {
+            break;
+        }
+        t = next_t;
+        pm.advance(t);
+        n_waves += 1;
+
+        let _ = gate.update(8.5);
+        let _ = pm.seed_wave(&mut arena, &alif, t, DRIVE);
+
+        // Seyrek dış uyaran akışı (her 10 dalgada bir) + yumuşak sınırlı STDP.
+        if n_waves % 10 == 0 {
+            let idx = (n_waves / 10) % 16;
+            let _ = alif.on_event(&mut arena, assoc_ids[idx], t + 500, DRIVE);
+            let s0 = syn_ids[2 * idx];
+            let s1 = syn_ids[2 * idx + 1];
+            stdp.apply(&mut slabs, s0, 50.0, 0.9, 0.1, 20.0);
+            stdp.apply(&mut slabs, s1, 50.0, 0.6, 0.1, 15.0);
+        }
+
+        // Periyodik konsolidasyon (N_CONSOLIDATE): çarpımsal sinaptik ölçekleme.
+        if n_waves % 100 == 0 {
+            let scaled = apply_multiplicative_scaling(&arena, &mut slabs, 10.0);
+            if scaled > 0 {
+                n_consolidations += 1;
+            }
+        }
+    }
+
+    // 1) Ortalama ateşleme hızı 1.0..=15.0 Hz bandında kalmalı.
+    let seconds = duration_us as f32 / 1_000_000.0;
+    let mut total_spikes = 0u64;
+    for &id in pm_ids.iter().chain(assoc_ids.iter()) {
+        total_spikes += arena.spike_count[id as usize];
+    }
+    let mean_rate_hz = total_spikes as f32 / (32.0 * seconds);
+
+    // 2) Aktif sinapsların ortalama ağırlığı w_max tavanına kilitlenmemeli.
+    let mut w_sum = 0.0f32;
+    let mut w_cnt = 0usize;
+    for s in 0..slabs.capacity {
+        if slabs.alive[s] {
+            w_sum += slabs.weights[s];
+            w_cnt += 1;
+        }
+    }
+    let mean_w = w_sum / w_cnt as f32;
+
+    println!(
+        "[EXP-G] 600s ({} dalga, {} konsolidasyon): ort. hız = {:.2} Hz, ort. w = {:.3} / w_max = {:.1}",
+        n_waves, n_consolidations, mean_rate_hz, mean_w, stdp.w_max
+    );
+
+    assert!(
+        (1.0..=15.0).contains(&mean_rate_hz),
+        "10 dk ort. ateşleme hızı {:.2} Hz, 1.0..=15.0 Hz bandı dışında",
+        mean_rate_hz
+    );
+    assert!(
+        mean_w < 0.85 * stdp.w_max,
+        "ortalama ağırlık tavana kilitlendi: {:.3} >= {:.3}",
+        mean_w,
+        0.85 * stdp.w_max
+    );
+
+    // 3) Çalışma sırasında dinamik yeniden tahsis (reallocation) olmamalı.
+    assert_eq!(arena.v.as_ptr(), arena_v_ptr0, "NeuronArena yeniden tahsis edildi");
+    assert_eq!(arena.v.capacity(), arena_v_cap0, "NeuronArena kapasitesi değişti");
+    assert_eq!(slabs.weights.as_ptr(), slabs_w_ptr0, "SynapseSlabAllocator yeniden tahsis edildi");
+    assert_eq!(slabs.weights.capacity(), slabs_w_cap0, "SynapseSlabAllocator kapasitesi değişti");
 }
