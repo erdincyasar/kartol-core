@@ -50,6 +50,11 @@ impl FreeList {
     }
 
     #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -234,6 +239,21 @@ impl NeuronArena {
     #[inline]
     pub fn is_pacemaker(&self, id: u32) -> bool {
         Self::bit_get(&self.pacemaker_mask, id as usize)
+    }
+
+    /// Rebuild `free` list and `active_count` directly from `active_mask`
+    /// after checkpoint restore (zero heap allocation).
+    pub fn rebuild_free_list_and_count(&mut self) {
+        self.free.clear();
+        let mut active = 0usize;
+        for id in (0..NEURON_CAPACITY).rev() {
+            if Self::bit_get(&self.active_mask, id) {
+                active += 1;
+            } else {
+                self.free.push(id as u32);
+            }
+        }
+        self.active_count = active;
     }
 
     // ---- regional branching-rate (sigma) homeostasis ----

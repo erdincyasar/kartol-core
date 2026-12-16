@@ -25,6 +25,7 @@ use kartol_core::governor::HardwareGovernor;
 use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
+use kartol_core::persistence::{load_checkpoint, save_checkpoint_atomic, CheckpointState};
 use kartol_core::plasticity::stdp_three_factor::{apply_multiplicative_scaling, ThreeFactorStdp};
 use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 use kartol_core::sensory::{InotifyTransducer, ProcObserver};
@@ -53,6 +54,9 @@ struct Config {
     duration_secs: Option<u64>,
     report_ms: u64,
     log_path: Option<PathBuf>,
+    checkpoint_path: Option<PathBuf>,
+    checkpoint_secs: u64,
+    resume: bool,
 }
 
 fn parse_args() -> Config {
@@ -61,6 +65,9 @@ fn parse_args() -> Config {
         duration_secs: None,
         report_ms: 1_000,
         log_path: None,
+        checkpoint_path: None,
+        checkpoint_secs: 60,
+        resume: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -86,6 +93,21 @@ fn parse_args() -> Config {
                 if let Some(p) = args.next() {
                     cfg.log_path = Some(PathBuf::from(p));
                 }
+            }
+            "--checkpoint" => {
+                if let Some(p) = args.next() {
+                    cfg.checkpoint_path = Some(PathBuf::from(p));
+                }
+            }
+            "--checkpoint-secs" => {
+                if let Some(v) = args.next() {
+                    if let Ok(s) = v.parse::<u64>() {
+                        cfg.checkpoint_secs = s.max(1);
+                    }
+                }
+            }
+            "--resume" => {
+                cfg.resume = true;
             }
             _ => {}
         }
@@ -128,36 +150,64 @@ fn main() -> io::Result<()> {
     let mut action_sel = ActionSelection::default();
     let mut queue = EventQueue::new(4096);
 
-    // Spawn live topology:
-    // 0..64 Sensory, 64..320 Associative/DMN (first 16 pacemaker), 320..352 Homeostatic, 352..384 Action
-    for _ in 0..64 {
-        arena.spawn_neuron(REGION_SENSORY, true, false);
-    }
-    for i in 0..256 {
-        arena.spawn_neuron(REGION_ASSOCIATIVE, true, i < SEED_COUNT);
-    }
-    for _ in 0..32 {
-        arena.spawn_neuron(REGION_HOMEOSTATIC, true, false);
-    }
-    for _ in 0..32 {
-        arena.spawn_neuron(REGION_ACTION, true, false);
-    }
     let total_neurons: u32 = 384;
+    let mut t_offset_us = 0u64;
+    let mut resumed = false;
 
-    // Sparse random initial synapses (cold setup): pacemaker -> assoc -> homeostatic/action.
-    let mut rng = StdRng::seed_from_u64(42);
-    for _ in 0..768 {
-        let src = rng.gen_range(0..320u32);
-        let dst = rng.gen_range(64..total_neurons);
-        if src != dst {
-            let _ = slabs.rewire_synapses(src, dst, rng.gen_range(1.5..4.0), 2_500);
+    if cfg.resume {
+        if let Some(ref chk_path) = cfg.checkpoint_path {
+            if chk_path.exists() {
+                match load_checkpoint(chk_path, &mut arena, &mut slabs, &mut bus, &mut dmn) {
+                    Ok(saved_t_us) => {
+                        t_offset_us = saved_t_us;
+                        pm.advance(t_offset_us);
+                        resumed = true;
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to load checkpoint {}: {}", chk_path.display(), e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                eprintln!(
+                    "warn: --resume requested but checkpoint {} not found; starting fresh",
+                    chk_path.display()
+                );
+            }
         }
     }
-    // Ensure each pacemaker seed drives a small fan-out into associative neurons.
-    for p in 64..(64 + SEED_COUNT as u32) {
-        for k in 0..4u32 {
-            let dst = 80 + ((p - 64) * 14 + k * 3) % 240;
-            let _ = slabs.rewire_synapses(p, dst, 4.5, 2_500);
+
+    if !resumed {
+        // Spawn live topology:
+        // 0..64 Sensory, 64..320 Associative/DMN (first 16 pacemaker), 320..352 Homeostatic, 352..384 Action
+        for _ in 0..64 {
+            arena.spawn_neuron(REGION_SENSORY, true, false);
+        }
+        for i in 0..256 {
+            arena.spawn_neuron(REGION_ASSOCIATIVE, true, i < SEED_COUNT);
+        }
+        for _ in 0..32 {
+            arena.spawn_neuron(REGION_HOMEOSTATIC, true, false);
+        }
+        for _ in 0..32 {
+            arena.spawn_neuron(REGION_ACTION, true, false);
+        }
+
+        // Sparse random initial synapses (cold setup): pacemaker -> assoc -> homeostatic/action.
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..768 {
+            let src = rng.gen_range(0..320u32);
+            let dst = rng.gen_range(64..total_neurons);
+            if src != dst {
+                let _ = slabs.rewire_synapses(src, dst, rng.gen_range(1.5..4.0), 2_500);
+            }
+        }
+        // Ensure each pacemaker seed drives a small fan-out into associative neurons.
+        for p in 64..(64 + SEED_COUNT as u32) {
+            for k in 0..4u32 {
+                let dst = 80 + ((p - 64) * 14 + k * 3) % 240;
+                let _ = slabs.rewire_synapses(p, dst, 4.5, 2_500);
+            }
         }
     }
 
@@ -169,13 +219,17 @@ fn main() -> io::Result<()> {
     let duration_us = cfg.duration_secs.map(|s| s.saturating_mul(1_000_000));
     let report_us = cfg.report_ms.saturating_mul(1_000);
     let proc_period_us = 1_000_000u64;
+    let checkpoint_period_us = cfg.checkpoint_secs.saturating_mul(1_000_000);
 
-    let mut next_proc_us = proc_period_us;
-    let mut next_report_us = report_us;
-    let mut last_report_us = 0u64;
+    let mut next_proc_us = t_offset_us + proc_period_us;
+    let mut next_report_us = t_offset_us + report_us;
+    let mut next_checkpoint_us = t_offset_us + checkpoint_period_us;
+    let mut last_report_us = t_offset_us;
 
     let mut window_spikes = 0u64;
     let mut raw_inotify_acc = 0usize;
+    let mut last_report_inotify = 0usize;
+    let mut quiet_windows = 0u32;
     let mut coalesced_acc = 0usize;
     let mut overflows_acc = 0usize;
     let mut llm_summon_requests = 0u64;
@@ -186,12 +240,13 @@ fn main() -> io::Result<()> {
 
     // -------------------- HOT EVENT LOOP (ZERO HEAP) --------------------
     while !SHUTDOWN.load(Ordering::Relaxed) {
-        let now_us = start.elapsed().as_micros() as u64;
+        let elapsed_us = start.elapsed().as_micros() as u64;
         if let Some(limit) = duration_us {
-            if now_us >= limit {
+            if elapsed_us >= limit {
                 break;
             }
         }
+        let now_us = t_offset_us + elapsed_us;
 
         // 1) Compute poll timeout in 1..=50 ms from next queue/pacemaker event.
         let (pm_next, _) = pm.next_event();
@@ -217,7 +272,7 @@ fn main() -> io::Result<()> {
             }
         }
 
-        let now_us = start.elapsed().as_micros() as u64;
+        let now_us = t_offset_us + start.elapsed().as_micros() as u64;
         tick_count += 1;
 
         // 2) Drain inotify events into EventQueue as Telemetry (50 ms coalescing).
@@ -338,8 +393,18 @@ fn main() -> io::Result<()> {
             }
         }
 
-        // 6) Periodic JSONL telemetry heartbeat.
+        // 6) Periodic JSONL telemetry heartbeat + quiet-period drift consolidation.
         if now_us >= next_report_us {
+            if raw_inotify_acc == last_report_inotify {
+                quiet_windows += 1;
+                if quiet_windows >= 2 {
+                    let _ = apply_multiplicative_scaling(&arena, &mut slabs, 16.0);
+                }
+            } else {
+                quiet_windows = 0;
+                last_report_inotify = raw_inotify_acc;
+            }
+
             let dt_s = (now_us.saturating_sub(last_report_us) as f32 / 1_000_000.0).max(1e-3);
             let active = arena.active_count().max(1);
             let firing_hz = window_spikes as f32 / (active as f32 * dt_s);
@@ -378,6 +443,36 @@ fn main() -> io::Result<()> {
             last_report_us = now_us;
             next_report_us = now_us + report_us;
         }
+
+        // 7) Periodic atomic checkpoint (cold path, outside hot micro-ticks).
+        if let Some(ref chk_path) = cfg.checkpoint_path {
+            if now_us >= next_checkpoint_us {
+                let state = CheckpointState {
+                    t_us: now_us,
+                    arena: &arena,
+                    slabs: &slabs,
+                    bus: &bus,
+                    dmn: &dmn,
+                };
+                if let Err(e) = save_checkpoint_atomic(chk_path, &state) {
+                    eprintln!("warn: periodic checkpoint save failed: {}", e);
+                }
+                next_checkpoint_us = now_us + checkpoint_period_us;
+            }
+        }
+    }
+
+    // Final atomic checkpoint on graceful shutdown (SIGINT/SIGTERM or duration).
+    if let Some(ref chk_path) = cfg.checkpoint_path {
+        let final_t_us = t_offset_us + start.elapsed().as_micros() as u64;
+        let state = CheckpointState {
+            t_us: final_t_us,
+            arena: &arena,
+            slabs: &slabs,
+            bus: &bus,
+            dmn: &dmn,
+        };
+        save_checkpoint_atomic(chk_path, &state)?;
     }
 
     let _ = out.flush();

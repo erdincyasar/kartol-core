@@ -46,8 +46,10 @@ src/
 └── sensory/                      # Phase 2 (Implemented): Linux OS sensory & /proc feeds
     ├── proc_observer.rs          # Zero-alloc /proc/stat & /proc/meminfo -> HardwareGovernor
     └── inotify_transducer.rs     # Raw libc inotify -> FNV-1a sensory neurons (Telemetry, 50 ms coalescing)
+└── persistence/                  # Phase 3 Part 1 (Implemented): Atomic binary checkpoint & crash recovery
+    └── checkpoint.rs             # KRTLCHK1 little-endian format, FNV-1a checksum, .tmp + sync_all + rename
 └── bin/
-    └── kartol-daemon.rs          # Headless Regime A daemon: libc::poll loop, SIGINT/SIGTERM, JSONL telemetry
+    └── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, SIGINT/SIGTERM, JSONL, --checkpoint/--resume
 ```
 
 ### Region Identifiers (`src/arena/neuron_arena.rs`)

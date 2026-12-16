@@ -73,6 +73,12 @@ impl<T: Copy, const N: usize> RingBuffer<T, N> {
     }
 
     #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.head = 0;
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }

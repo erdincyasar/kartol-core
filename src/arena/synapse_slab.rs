@@ -108,6 +108,21 @@ impl SynapseSlabAllocator {
         self.add_synapse(src, dst, w, delay_us)
     }
 
+    /// Rebuild `free_slots` and `alive_count` directly from `alive` after
+    /// checkpoint restore (zero heap allocation).
+    pub fn rebuild_free_slots_and_count(&mut self) {
+        self.free_slots.clear();
+        let mut alive = 0usize;
+        for s in (0..self.capacity).rev() {
+            if self.alive[s] {
+                alive += 1;
+            } else {
+                self.free_slots.push(s as u32);
+            }
+        }
+        self.alive_count = alive;
+    }
+
     /// Total eligibility contribution of synapses sourced from `src`
     /// (used by silent-synapse neurogenesis evaluation).
     pub fn source_eligibility(&self, src: u32) -> f32 {

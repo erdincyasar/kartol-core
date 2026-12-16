@@ -18,6 +18,7 @@ pub mod dmn;
 pub mod action;
 pub mod runtime;
 pub mod sensory;
+pub mod persistence;
 
 pub use arena::neuron_arena::NeuronArena;
 pub use arena::synapse_slab::SynapseSlabAllocator;
@@ -32,3 +33,6 @@ pub use action::basal_ganglia::{ActionSelection, ActionCore};
 pub use runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 pub use runtime::GpuWorkerController;
 pub use sensory::{InotifyTransducer, PollStats, ProcObserver, SystemMetrics};
+pub use persistence::{
+    load_checkpoint, save_checkpoint_atomic, CheckpointError, CheckpointHeader, CheckpointState,
+};

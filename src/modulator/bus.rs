@@ -83,6 +83,27 @@ impl NeuromodulatorBus {
         }
     }
 
+    /// Snapshot internal Hawkes & Welford state for binary checkpointing.
+    pub fn snapshot_internal(&self) -> (f32, u64, f64, f64, f64) {
+        (self.accum, self.last_event_us, self.s_count, self.s_mean, self.s_m2)
+    }
+
+    /// Restore internal Hawkes & Welford state from a verified checkpoint.
+    pub fn restore_internal(
+        &mut self,
+        accum: f32,
+        last_event_us: u64,
+        s_count: f64,
+        s_mean: f64,
+        s_m2: f64,
+    ) {
+        self.accum = accum;
+        self.last_event_us = last_event_us;
+        self.s_count = s_count;
+        self.s_mean = s_mean;
+        self.s_m2 = s_m2;
+    }
+
     /// Pre-filter: only surprises beyond `z_thresh` pass into the cognitive
     /// pipeline.
     #[inline]
