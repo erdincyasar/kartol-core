@@ -37,9 +37,10 @@ This document is the binding reference for all coding agents and human contribut
 | `dmn` | `src/dmn/episodic_replay.rs` | `EpisodicBuffer` (`RingBuffer<EpisodicTrace, 4096>`) + `run_dmn_replay_step` |
 | `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition over 4 `ActionCore`s |
 | `runtime` | `src/runtime/event_queue.rs`, `mod.rs` | 4-ary Min-Heap `EventQueue` + `GpuWorkerController` trait |
-| `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs` | Zero-alloc `/proc` observer (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
+| `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs`, `nvml_observer.rs` | Zero-alloc `/proc` & dynamic `dlopen` NVML (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
 | `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
-| `bin` | `src/bin/kartol-daemon.rs` | Headless Regime A Linux daemon (`libc::poll`, `SIGINT`/`SIGTERM`, JSONL, `--checkpoint`/`--resume`) |
+| `regime` | `src/regime/mod.rs` | `RegimeManager` (`RegimeAOffline` $\leftrightarrow$ `RegimeBLlmActive`, zero-zombie worker shutdown, VRAM gate) |
+| `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs` | Headless Regime A daemon (`libc::poll`, JSONL + GPU, `--checkpoint`/`--resume`) + isolated GPU worker |
 
 ## 5. Mandatory Verification Before Commit
 Every change must pass:
