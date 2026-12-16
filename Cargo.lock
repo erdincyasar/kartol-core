@@ -266,6 +266,7 @@ name = "kartol-core"
 version = "2.4.0"
 dependencies = [
  "criterion",
+ "libc",
  "rand",
  "rand_chacha",
 ]

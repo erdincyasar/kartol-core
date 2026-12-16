@@ -5,6 +5,7 @@ edition = "2021"
 description = "KARTOL-CC v2.4: Evolvable Artificial Cognitive Core (Phase 1A pure-Rust CPU/AVX2 neural engine)"
 
 [dependencies]
+libc = "0.2"
 rand = "0.8"
 rand_chacha = "0.3"
 
