@@ -17,15 +17,23 @@ use kartol_core::arena::neuron_arena::{
     NeuronArena, REGION_ACTION, REGION_ASSOCIATIVE, REGION_HOMEOSTATIC, REGION_SENSORY,
 };
 use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
+use kartol_core::bridge::{LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, VerdictKind};
+use kartol_core::cognition::{
+    format_epistemic_packet_json, ActionKind, ContingencyTracker, FeatureChunker, RuleTable,
+    SensoryLexicon, SynapticTagRing,
+};
 use kartol_core::dmn::episodic_replay::{
     run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace, MAX_LINKS,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::governor::HardwareGovernor;
+use kartol_core::ipc::{default_socket_path, RoomInbound, RoomServer, SOCIAL_CHANNEL};
 use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
-use kartol_core::persistence::{load_checkpoint, save_checkpoint_atomic, CheckpointState};
+use kartol_core::persistence::{
+    fnv1a_64, load_checkpoint, save_checkpoint_atomic, CheckpointState,
+};
 use kartol_core::plasticity::stdp_three_factor::{apply_multiplicative_scaling, ThreeFactorStdp};
 use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 use kartol_core::sensory::{GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver};
@@ -57,6 +65,11 @@ struct Config {
     checkpoint_path: Option<PathBuf>,
     checkpoint_secs: u64,
     resume: bool,
+    enable_room: bool,
+    socket_path: Option<PathBuf>,
+    insights_path: Option<PathBuf>,
+    llm_endpoint: Option<String>,
+    social_timeout_ms: u64,
 }
 
 fn parse_args() -> Config {
@@ -68,6 +81,11 @@ fn parse_args() -> Config {
         checkpoint_path: None,
         checkpoint_secs: 60,
         resume: false,
+        enable_room: false,
+        socket_path: None,
+        insights_path: None,
+        llm_endpoint: None,
+        social_timeout_ms: 15_000,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -109,6 +127,32 @@ fn parse_args() -> Config {
             "--resume" => {
                 cfg.resume = true;
             }
+            "--room" => {
+                cfg.enable_room = true;
+            }
+            "--socket" => {
+                if let Some(p) = args.next() {
+                    cfg.socket_path = Some(PathBuf::from(p));
+                    cfg.enable_room = true;
+                }
+            }
+            "--insights" => {
+                if let Some(p) = args.next() {
+                    cfg.insights_path = Some(PathBuf::from(p));
+                }
+            }
+            "--llm-endpoint" => {
+                if let Some(ep) = args.next() {
+                    cfg.llm_endpoint = Some(ep);
+                }
+            }
+            "--social-timeout-ms" => {
+                if let Some(v) = args.next() {
+                    if let Ok(ms) = v.parse::<u64>() {
+                        cfg.social_timeout_ms = ms.max(500);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -126,6 +170,14 @@ fn main() -> io::Result<()> {
     let mut out: BufWriter<Box<dyn Write>> = match &cfg.log_path {
         Some(path) => BufWriter::new(Box::new(File::create(path)?)),
         None => BufWriter::new(Box::new(io::stdout())),
+    };
+
+    // Bind shared room Unix socket immediately so peers can connect without waiting for GPU/NVML init.
+    let mut room_server = if cfg.enable_room {
+        let spath = cfg.socket_path.clone().unwrap_or_else(default_socket_path);
+        Some(RoomServer::bind(&spath, cfg.insights_path.as_deref())?)
+    } else {
+        None
     };
 
     // Sensory transducer & /proc observer (pre-allocated 4 KiB buffers).
@@ -217,6 +269,28 @@ fn main() -> io::Result<()> {
     let mut dmn_links = [AssocLink::default(); MAX_LINKS];
     let mut dmn_hypo = [0.0f32; 512];
 
+    // Phase 4: Inside-Out cognition, optional shared room socket & non-blocking LLM organ.
+    let mut lexicon = SensoryLexicon::new();
+    lexicon.bind(SOCIAL_CHANNEL, b"room:human", 0, 0);
+    let mut contingency = ContingencyTracker::new();
+    let mut chunker = FeatureChunker::new();
+    let mut rules = RuleTable::new();
+    let mut stc = SynapticTagRing::new();
+    let mut last_promoted_feat: Option<u16> = None;
+
+    let llm_worker = cfg.llm_endpoint.as_ref().map(|ep| {
+        let mut lcfg = LlmConfig::default();
+        lcfg.endpoint = ep.clone();
+        LlmWorkerHandle::spawn(lcfg, cfg.watch_paths[0].clone())
+    });
+    let mut room_events_buf: Vec<RoomInbound> = Vec::with_capacity(16);
+    let mut pending_human_msg: Option<String> = None;
+    let mut pending_vocal_tag: Option<(u64, u64)> = None;
+    let mut llm_busy = false;
+    let mut last_ctx_features = [0.0f32; 4];
+    let mut last_surprise_z = 0.0f32;
+    let social_timeout_us = cfg.social_timeout_ms.saturating_mul(1_000);
+
     let start = Instant::now();
     let duration_us = cfg.duration_secs.map(|s| s.saturating_mul(1_000_000));
     let report_us = cfg.report_ms.saturating_mul(1_000);
@@ -277,13 +351,90 @@ fn main() -> io::Result<()> {
         let now_us = t_offset_us + start.elapsed().as_micros() as u64;
         tick_count += 1;
 
-        // 2) Drain inotify events into EventQueue as Telemetry (50 ms coalescing).
-        let pstats = transducer.poll_into_queue(&mut queue, now_us.max(1), 0..64);
+        // 2) Drain inotify events into EventQueue as Telemetry (50 ms coalescing + lexicon).
+        let pstats = transducer.poll_into_queue_with_lexicon(
+            &mut queue,
+            now_us.max(1),
+            0..64,
+            Some(&mut lexicon),
+        );
         raw_inotify_acc += pstats.raw_events;
         coalesced_acc += pstats.coalesced;
         overflows_acc += pstats.kernel_overflows;
         if pstats.enqueued > 0 {
             burst_evidence = (burst_evidence + pstats.enqueued as f32 * 0.06).min(1.8);
+        }
+
+        // 2b) Poll shared room Unix socket (non-blocking) & delayed LLM worker responses.
+        if let Some(ref mut room) = room_server {
+            room_events_buf.clear();
+            room.poll_inbound(&mut room_events_buf);
+            for ev in room_events_buf.drain(..) {
+                match ev {
+                    RoomInbound::PeerEntered => {
+                        contingency.observe_sensory(SOCIAL_CHANNEL, now_us, 1);
+                    }
+                    RoomInbound::HumanUtterance(text) => {
+                        let sig = fnv1a_64(text.as_bytes());
+                        contingency.observe_sensory(SOCIAL_CHANNEL, now_us, sig);
+                        bus.dopamine = (bus.dopamine + 0.25).min(1.0);
+                        if let Some((tid, _)) = pending_vocal_tag.take() {
+                            let _ = stc.apply_delayed_credit(
+                                tid,
+                                0.75,
+                                &stdp,
+                                &mut slabs,
+                                &mut action_sel,
+                            );
+                        }
+                        pending_human_msg = Some(text);
+                    }
+                }
+            }
+        }
+        if !llm_busy {
+            if let Some((_, emitted_t)) = pending_vocal_tag {
+                if now_us.saturating_sub(emitted_t) >= social_timeout_us {
+                    if let Some((tid, _)) = pending_vocal_tag.take() {
+                        let _ = stc.apply_delayed_credit(
+                            tid,
+                            -0.55,
+                            &stdp,
+                            &mut slabs,
+                            &mut action_sel,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(ref worker) = llm_worker {
+            while let Some(resp) = worker.try_poll() {
+                llm_busy = false;
+                governor.set_regime_b_active(false);
+                if let LlmOutcome::Completed(v) = resp.outcome {
+                    // Attentional prior (gamma_llm <= 0.25); full credit waits for world/social feedback.
+                    bus.acetylcholine = (bus.acetylcholine + 0.15).min(1.0);
+                    if v.verdict == VerdictKind::Supported {
+                        action_sel.reinforce_context(
+                            last_ctx_features,
+                            ActionCore::N_SUMMON_LLM,
+                            0.20 * v.confidence,
+                            0.05,
+                        );
+                    }
+                    if !v.utterance.is_empty() {
+                        if let Some(ref mut room) = room_server {
+                            room.broadcast_utterance(
+                                now_us / 1_000,
+                                v.verdict.as_str(),
+                                v.confidence,
+                                &v.utterance,
+                                &v.evidence_summary,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // 3) Every 1000 ms: /proc + optional NVML -> HardwareGovernor (decoupled from serotonin).
@@ -347,8 +498,20 @@ fn main() -> io::Result<()> {
                 window_spikes += 1;
                 bus.hawkes_event(ev.t_us);
                 let z = bus.surprise_zscore(drive);
+                last_surprise_z = z;
                 if bus.prefilter(z, 1.2) || ev.source == EventSource::External {
                     bus.dopamine = (bus.dopamine + 0.08).min(1.0);
+                }
+                if ev.source == EventSource::External && ev.neuron < 64 {
+                    if let Some(fid) = chunker.observe_sensory_spike(ev.neuron, ev.t_us, 500_000, 2)
+                    {
+                        if let Some(prev_fid) = last_promoted_feat {
+                            if prev_fid != fid {
+                                let _ = rules.record_outcome(prev_fid, fid, true, ev.t_us);
+                            }
+                        }
+                        last_promoted_feat = Some(fid);
+                    }
                 }
                 // Propagate spike through outgoing synapses (capped to prevent runaway).
                 let mut fan = 0usize;
@@ -382,7 +545,7 @@ fn main() -> io::Result<()> {
             }
         }
 
-        // Periodic cognitive cycle: STDP, DMN replay, D1/D2 action competition.
+        // Periodic cognitive cycle: STDP, DMN replay, contextual D1/D2 competition.
         if tick_count % 8 == 0 {
             bus.tick(20.0, 2_000.0);
             let syn_idx = (tick_count as usize) % slabs.capacity;
@@ -391,20 +554,89 @@ fn main() -> io::Result<()> {
             }
             let _n_links = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
 
+            let social_prof = contingency.profile(SOCIAL_CHANNEL);
+            let has_peer = room_server.as_ref().map(|r| r.peer_count() > 0).unwrap_or(false);
+            last_ctx_features = [
+                (burst_evidence * 0.5).clamp(0.0, 1.0),
+                if !has_peer { 1.0 } else { 0.0 },
+                if has_peer || pending_human_msg.is_some() {
+                    1.0
+                } else {
+                    social_prof.agency_score
+                },
+                bus.acetylcholine.clamp(0.0, 1.0),
+            ];
+            let summon_evidence = if pending_human_msg.is_some()
+                && !llm_busy
+                && llm_worker.is_some()
+            {
+                1.25
+            } else {
+                0.05
+            };
             let evidence = [
                 0.55,
                 burst_evidence,
                 if bus.dopamine < 0.2 { 0.4 } else { 0.1 },
-                0.05,
+                summon_evidence,
             ];
             burst_evidence *= 0.88;
-            last_action = action_sel.select(evidence, bus.dopamine);
+            last_action = action_sel.select_contextual(last_ctx_features, evidence, bus.dopamine);
             match last_action {
                 ActionCore::N_CONSOLIDATE => {
                     let _ = apply_multiplicative_scaling(&arena, &mut slabs, 16.0);
                 }
                 ActionCore::N_SUMMON_LLM => {
                     llm_summon_requests += 1;
+                    if let Some(ref worker) = llm_worker {
+                        if !llm_busy && governor.can_enter_regime_b(0) {
+                            contingency.record_action(ActionKind::VocalProbe, now_us);
+                            let mut tagged_syns = [0u32; 4];
+                            let mut n_tag = 0usize;
+                            for s in 0..slabs.capacity {
+                                if slabs.alive[s] {
+                                    tagged_syns[n_tag] = s as u32;
+                                    n_tag += 1;
+                                    if n_tag >= 4 {
+                                        break;
+                                    }
+                                }
+                            }
+                            let tag_id = stc.tag_episode(
+                                now_us,
+                                ActionCore::N_SUMMON_LLM,
+                                last_ctx_features,
+                                &tagged_syns[..n_tag],
+                                None,
+                            );
+                            let packet = format_epistemic_packet_json(
+                                now_us,
+                                last_surprise_z,
+                                &lexicon,
+                                &contingency,
+                                &chunker,
+                                &rules,
+                            );
+                            let tel = format!(
+                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2}",
+                                window_spikes,
+                                arena.active_count(),
+                                throttle,
+                                metrics.cpu_util,
+                                metrics.ram_util
+                            );
+                            if worker.try_submit(LlmRequest {
+                                tag_id,
+                                epistemic_packet_json: packet,
+                                human_utterance: pending_human_msg.take(),
+                                telemetry_summary: tel,
+                            }) {
+                                llm_busy = true;
+                                governor.set_regime_b_active(true);
+                                pending_vocal_tag = Some((tag_id, now_us));
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }

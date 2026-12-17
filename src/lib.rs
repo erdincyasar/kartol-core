@@ -21,6 +21,8 @@ pub mod sensory;
 pub mod persistence;
 pub mod regime;
 pub mod cognition;
+pub mod bridge;
+pub mod ipc;
 
 pub use arena::neuron_arena::NeuronArena;
 pub use arena::synapse_slab::SynapseSlabAllocator;
@@ -44,3 +46,8 @@ pub use cognition::{
     FeatureChunker, RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,
     TransitionRule,
 };
+pub use bridge::{
+    HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,
+    LlmWorkerHandle, VerdictKind,
+};
+pub use ipc::{default_socket_path, RoomInbound, RoomServer, SOCIAL_CHANNEL};

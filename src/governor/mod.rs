@@ -30,6 +30,9 @@ pub struct HardwareGovernor {
     /// Latest observed GPU free VRAM and temperature (if NVML is active).
     pub last_gpu_free_bytes: Option<u64>,
     pub last_gpu_temp_c: Option<u32>,
+    /// When true (Regime B LLM loaded), static ~7.5 GB VRAM utilization is
+    /// exempted while GPU temperature and host CPU/RAM remain strictly gated.
+    pub regime_b_active: bool,
 }
 
 impl Default for HardwareGovernor {
@@ -46,18 +49,27 @@ impl Default for HardwareGovernor {
             gpu_temp_brake_c: 92,
             last_gpu_free_bytes: None,
             last_gpu_temp_c: None,
+            regime_b_active: false,
         }
     }
 }
 
 impl HardwareGovernor {
+    /// Mark whether Regime B (Qwen4 in VRAM) is currently active.
+    #[inline]
+    pub fn set_regime_b_active(&mut self, active: bool) {
+        self.regime_b_active = active;
+    }
+
     /// Deterministic update from the current hardware loads (fractions).
     /// Serotonin is never consulted here.
     pub fn update(&mut self, cpu: f32, ram: f32, gpu: f32) -> f32 {
         let over = |x: f32, lim: f32| x > lim;
         let warn = |x: f32, lim: f32| x > lim * self.warn_band;
+        let eff_gpu = if self.regime_b_active { 0.0 } else { gpu };
 
-        if over(cpu, self.cpu_limit) || over(ram, self.ram_limit) || over(gpu, self.gpu_limit) {
+        if over(cpu, self.cpu_limit) || over(ram, self.ram_limit) || over(eff_gpu, self.gpu_limit)
+        {
             self.state = SafetyMachine::Braked;
             self.metabolic_throttle = 0.1;
         } else {
@@ -74,7 +86,7 @@ impl HardwareGovernor {
                 _ => {
                     if warn(cpu, self.cpu_limit)
                         || warn(ram, self.ram_limit)
-                        || warn(gpu, self.gpu_limit)
+                        || warn(eff_gpu, self.gpu_limit)
                     {
                         self.state = SafetyMachine::Warning;
                         self.metabolic_throttle = 0.7;
@@ -97,11 +109,14 @@ impl HardwareGovernor {
         } else {
             0.0
         };
+        let eff_gpu_util = if self.regime_b_active { 0.0 } else { gpu_util };
 
-        if metrics.temp_c >= self.gpu_temp_brake_c || gpu_util > self.gpu_limit {
+        if metrics.temp_c >= self.gpu_temp_brake_c || eff_gpu_util > self.gpu_limit {
             self.state = SafetyMachine::Braked;
             self.metabolic_throttle = 0.1;
-        } else if metrics.temp_c >= self.gpu_temp_warn_c || gpu_util > self.gpu_limit * self.warn_band {
+        } else if metrics.temp_c >= self.gpu_temp_warn_c
+            || eff_gpu_util > self.gpu_limit * self.warn_band
+        {
             if self.state != SafetyMachine::Braked {
                 self.state = SafetyMachine::Warning;
                 self.metabolic_throttle = self.metabolic_throttle.min(0.7);

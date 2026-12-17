@@ -142,6 +142,7 @@ impl RegimeManager {
         }
 
         self.state = RegimeState::RegimeBLlmActive;
+        governor.set_regime_b_active(true);
         Ok(())
     }
 
@@ -149,6 +150,12 @@ impl RegimeManager {
     pub fn transition_to_regime_a(&mut self) {
         self.state = RegimeState::TransitioningToA;
         self.state = RegimeState::RegimeAOffline;
+    }
+
+    /// Return from Regime B to Regime A and clear the governor's Regime B VRAM exemption.
+    pub fn transition_to_regime_a_with_governor(&mut self, governor: &mut HardwareGovernor) {
+        governor.set_regime_b_active(false);
+        self.transition_to_regime_a();
     }
 
     fn stop_worker_if_running(&mut self) -> Result<(), RegimeError> {

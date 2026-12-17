@@ -83,15 +83,17 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 # Type-check core library
 cargo check
 
-# Run all 17 verification & integration tests (Phase 1A/1B + Phase 2 + Phase 3 + Phase 4.1)
+# Run all 20 verification & integration tests (Phase 1A/1B + Phase 2 + Phase 3 + Phase 4)
 cargo test -- --nocapture
 
 # Run Criterion benchmarks (single-neuron ED-ALIF+STD & cache-partition sweep)
 cargo bench --bench core_bench
 
-# Build both release binaries (kartol-daemon & kartol-gpu-worker)
+# Build all 3 release binaries (kartol-daemon, kartol-gpu-worker, kartol-room)
 cargo build --release --bins
-./target/release/kartol-daemon --watch . --report-ms 1000 --checkpoint /tmp/kartol.chk --checkpoint-secs 60 --resume
+./target/release/kartol-daemon --watch . --report-ms 1000 --checkpoint /tmp/kartol.chk --checkpoint-secs 60 --resume --room --llm-endpoint 127.0.0.1:8080
+# In another terminal (shared room presence):
+./target/release/kartol-room
 ```
 
 ---
@@ -102,7 +104,9 @@ cargo build --release --bins
 - **Phase 1B (Implemented):** Soft-bounded STDP (`w_max = 20.0`), zero-heap `apply_multiplicative_scaling` for `N_CONSOLIDATE`, and 10-minute stability verification (`Exp G`, 7/7 tests PASS, `36.05 ns` single-neuron latency).
 - **Phase 2 (Implemented — Linux Sensory & Headless Daemon):** Zero-alloc `/proc` observer (`ProcObserver`) feeding `HardwareGovernor`, raw `libc` `inotify` transducer (`InotifyTransducer`) with 50 ms telemetry coalescing, and `kartol-daemon` (`libc::poll` event loop, `SIGINT`/`SIGTERM` graceful shutdown, JSONL heartbeats; 11/11 tests PASS). NVML GPU telemetry feed remains planned for Phase 3.
 - **Phase 3 (Implemented — Atomic Persistence, Dynamic NVML & Isolated GPU Worker):** Pure-Rust little-endian binary checkpointing (`KRTLCHK1`, FNV-1a checksum, `37–58 ms` load), dynamic `dlopen` `NvmlObserver` feeding `HardwareGovernor` (`can_enter_regime_b`), isolated child-process `kartol-gpu-worker` (`--probe-cuda` 32 MiB VRAM), and `RegimeManager` verified across **50 consecutive Regime A $\leftrightarrow$ B handovers on RTX 4060 with `0 MiB` VRAM delta** (`7805 MiB -> 7805 MiB`, 0 zombies; **15/15 tests PASS**).
-- **Phase 4 (Part 1 Implemented — Inside-Out Contingency & Epistemic Bridge):** Zero-heap `ContingencyTracker` + `SensoryLexicon`, plastic contextual D1/D2 matrices (`select_contextual`, `reinforce_context`), BECCA `FeatureChunker`, CLARION RER `RuleTable`, STC `SynapticTagRing`, and bounded epistemic JSON grounding verified via `Exp H` (**17/17 tests PASS**). Part 2 (`HostToolBroker`, non-blocking `LlmOrgan`, regime-aware `HardwareGovernor`, and Unix socket room) planned next.
+- **Phase 4 (Implemented — Inside-Out Autonomy, Jailed Tool Broker, 2-Stage `LlmOrgan` & Shared Room):**
+  - *Part 1:* Zero-heap `ContingencyTracker` + `SensoryLexicon`, plastic contextual D1/D2 matrices, BECCA `FeatureChunker`, CLARION RER `RuleTable`, STC `SynapticTagRing`, verified via `Exp H`.
+  - *Part 2:* Regime-aware `HardwareGovernor` (`7.5 GB` Regime B VRAM exemption with thermal/RAM braking preserved), root-jailed read-only `HostToolBroker` (`64 KiB` cap), pure-Rust non-blocking 2-stage OpenAI `LlmOrgan` (`LlmWorkerHandle`, `enable_thinking: false` + `json_schema`), `0600` Unix domain socket `RoomServer` + `kartol-room` (`SOCIAL_CHANNEL = 63`), and E2E mock Qwen + fast `< 1 ms` SNN offline autonomy (**20/20 tests PASS**).
 
 ---
 

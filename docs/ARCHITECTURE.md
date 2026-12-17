@@ -54,9 +54,15 @@ src/
 └── cognition/                    # Phase 4.1 (Implemented): Inside-Out Contingency & Epistemic Bridge
     ├── contingency.rs            # Corollary discharge ContingencyTracker (Self/Object/Social-Other) + SensoryLexicon
     └── epistemic_bridge.rs       # BECCA FeatureChunker, CLARION RuleTable, STC SynapticTagRing, JSON briefing
+└── bridge/                       # Phase 4.2 (Implemented): Jailed Read-Only Organ & 2-Stage HTTP Client
+    ├── tool_broker.rs            # Canonical root-jailed HostToolBroker (64 KiB cap, symlink-safe)
+    └── llm_organ.rs              # Pure-Rust TcpStream 2-stage LlmOrgan + non-blocking LlmWorkerHandle
+└── ipc/                          # Phase 4.2 (Implemented): Shared Room Unix Socket
+    └── room_socket.rs            # 0600 Unix domain socket RoomServer (SOCIAL_CHANNEL=63) + insights.jsonl
 └── bin/
-    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, SIGINT/SIGTERM, JSONL (+GPU), --checkpoint/--resume
-    └── kartol-gpu-worker.rs      # Isolated Regime A child worker: --probe-cuda, --checkpoint, --hold-until-signal
+    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, SIGINT/SIGTERM, --checkpoint/--resume, --room/--llm-endpoint
+    ├── kartol-gpu-worker.rs      # Isolated Regime A child worker: --probe-cuda, --checkpoint, --hold-until-signal
+    └── kartol-room.rs            # Shared room terminal presence client (--socket, --say, --wait-ms)
 ```
 
 ### Region Identifiers (`src/arena/neuron_arena.rs`)

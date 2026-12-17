@@ -1,0 +1,602 @@
+//! Pure-Rust 2-stage OpenAI-compatible HTTP client for the external specialist
+//! vocal/analytical organ (`Qwen4-35B-A3B` via `llama-server`).
+//!
+//! Runs off the SNN hot loop on a dedicated worker thread (`LlmWorkerHandle`).
+//! Stage A executes up to `max_tool_steps = 3` read-only `HostToolBroker` turns.
+//! Stage B enforces `enable_thinking: false` + `reasoning_format: "none"` +
+//! `json_schema` verdict extraction (preserving short GBNF strings).
+
+use std::fmt::Write as _;
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::bridge::tool_broker::{
+    extract_json_str, parse_json_string_at, tools_schema_json, truncate_utf8, HostToolBroker,
+};
+
+/// Configuration and circuit-breaker limits for `LlmOrgan`.
+#[derive(Clone, Debug)]
+pub struct LlmConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub daily_budget: u32,
+    pub max_tool_steps: usize,
+    pub wall_timeout: Duration,
+    pub http_timeout: Duration,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        LlmConfig {
+            endpoint: "127.0.0.1:8080".to_string(),
+            model: "qwen4-35b-a3b".to_string(),
+            daily_budget: 50,
+            max_tool_steps: 3,
+            wall_timeout: Duration::from_secs(90),
+            http_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Structured Stage B verdict returned by the specialist organ.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VerdictKind {
+    Supported,
+    Refuted,
+    Inconclusive,
+}
+
+impl VerdictKind {
+    #[inline]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VerdictKind::Supported => "SUPPORTED",
+            VerdictKind::Refuted => "REFUTED",
+            VerdictKind::Inconclusive => "INCONCLUSIVE",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s.trim() {
+            "SUPPORTED" => VerdictKind::Supported,
+            "REFUTED" => VerdictKind::Refuted,
+            _ => VerdictKind::Inconclusive,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LlmVerdict {
+    pub verdict: VerdictKind,
+    pub confidence: f32,
+    pub utterance: String,
+    pub evidence_summary: String,
+    pub tool_calls_made: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum LlmOutcome {
+    Completed(LlmVerdict),
+    Offline(String),
+    BudgetExhausted,
+    ProtocolError(String),
+}
+
+/// Blocking 2-stage specialist session state (runs inside `LlmWorkerHandle` thread).
+pub struct LlmOrgan {
+    pub config: LlmConfig,
+    calls_today: u32,
+    window_start: Instant,
+}
+
+impl LlmOrgan {
+    pub fn new(config: LlmConfig) -> Self {
+        LlmOrgan {
+            config,
+            calls_today: 0,
+            window_start: Instant::now(),
+        }
+    }
+
+    pub fn calls_today(&self) -> u32 {
+        self.calls_today
+    }
+
+    /// Execute one bounded 2-stage session (`Stage A` tools -> `Stage B` json_schema).
+    pub fn run_session(
+        &mut self,
+        broker: &mut HostToolBroker,
+        epistemic_packet_json: &str,
+        human_utterance: Option<&str>,
+    ) -> LlmOutcome {
+        if self.window_start.elapsed() >= Duration::from_secs(86_400) {
+            self.calls_today = 0;
+            self.window_start = Instant::now();
+        }
+        if self.calls_today >= self.config.daily_budget {
+            return LlmOutcome::BudgetExhausted;
+        }
+
+        let session_start = Instant::now();
+        let system_prompt = "You are the external language and code-inspection organ for the autonomous SNN cognitive core kartol-core. You are NOT the controller. Use the read-only tools when you need to verify files or telemetry mentioned in the epistemic packet. In your final response, keep utterance natural, honest, concise, and in Turkish.";
+
+        let mut user_content = String::with_capacity(epistemic_packet_json.len() + 256);
+        let _ = write!(user_content, "EPISTEMIC_STATE={}", epistemic_packet_json);
+        if let Some(msg) = human_utterance {
+            let _ = write!(user_content, "\nHUMAN_IN_ROOM={}", msg);
+        }
+
+        let mut messages: Vec<String> = Vec::with_capacity(12);
+        messages.push(format_role_msg("system", system_prompt));
+        messages.push(format_role_msg("user", &user_content));
+
+        // ---- Stage A: up to max_tool_steps read-only HostToolBroker iterations ----
+        let mut tool_calls_made = 0usize;
+        for _step in 0..self.config.max_tool_steps {
+            if session_start.elapsed() >= self.config.wall_timeout {
+                break;
+            }
+            let body = build_stage_a_body(&self.config.model, &messages);
+            let resp_json = match post_chat_completions(
+                &self.config.endpoint,
+                &body,
+                self.config.http_timeout,
+            ) {
+                Ok(s) => s,
+                Err(e) => return LlmOutcome::Offline(e.to_string()),
+            };
+
+            let calls = parse_tool_calls(&resp_json);
+            if calls.is_empty() {
+                if let Some(content) = extract_choice_content(&resp_json) {
+                    if !content.is_empty() {
+                        messages.push(format_role_msg("assistant", &content));
+                    }
+                }
+                break;
+            }
+
+            messages.push(format_assistant_tool_calls_msg(&calls));
+            for tc in calls {
+                tool_calls_made += 1;
+                let result = broker.execute_tool(&tc.name, &tc.arguments);
+                messages.push(format_tool_result_msg(&tc.id, &result));
+            }
+        }
+
+        // ---- Stage B: enable_thinking=false + strict json_schema verdict ----
+        let stage_b_body = build_stage_b_body(&self.config.model, &messages);
+        let resp_b = match post_chat_completions(
+            &self.config.endpoint,
+            &stage_b_body,
+            self.config.http_timeout,
+        ) {
+            Ok(s) => s,
+            Err(e) => return LlmOutcome::Offline(e.to_string()),
+        };
+
+        let Some(content) = extract_choice_content(&resp_b) else {
+            return LlmOutcome::ProtocolError("missing choices[0].message.content".to_string());
+        };
+
+        // Handle responses wrapped in markdown fences or extra prose gracefully.
+        let json_slice = match (content.find('{'), content.rfind('}')) {
+            (Some(s), Some(e)) if e > s => &content[s..=e],
+            _ => {
+                return LlmOutcome::ProtocolError(format!(
+                    "Stage B content is not a JSON object: {}",
+                    truncate_utf8(content, 160)
+                ));
+            }
+        };
+
+        let verdict_str = extract_json_str(json_slice, "verdict")
+            .unwrap_or_else(|| "INCONCLUSIVE".to_string());
+        let confidence = extract_json_f32(json_slice, "confidence")
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0);
+        let utterance = truncate_utf8(
+            extract_json_str(json_slice, "utterance").unwrap_or_default(),
+            1024,
+        );
+        let evidence_summary = truncate_utf8(
+            extract_json_str(json_slice, "evidence_summary").unwrap_or_default(),
+            1024,
+        );
+
+        self.calls_today = self.calls_today.saturating_add(1);
+        LlmOutcome::Completed(LlmVerdict {
+            verdict: VerdictKind::parse(&verdict_str),
+            confidence,
+            utterance,
+            evidence_summary,
+            tool_calls_made,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LlmRequest {
+    pub tag_id: u64,
+    pub epistemic_packet_json: String,
+    pub human_utterance: Option<String>,
+    pub telemetry_summary: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LlmResponse {
+    pub tag_id: u64,
+    pub outcome: LlmOutcome,
+}
+
+/// Non-blocking handle running `LlmOrgan` on a dedicated background thread so
+/// the SNN `libc::poll` loop never stalls waiting on HTTP/LLM inference.
+pub struct LlmWorkerHandle {
+    tx_req: SyncSender<LlmRequest>,
+    rx_resp: Receiver<LlmResponse>,
+}
+
+impl LlmWorkerHandle {
+    pub fn spawn(config: LlmConfig, root_dir: PathBuf) -> Self {
+        let (tx_req, rx_req) = mpsc::sync_channel::<LlmRequest>(1);
+        let (tx_resp, rx_resp) = mpsc::sync_channel::<LlmResponse>(4);
+
+        thread::spawn(move || {
+            let mut organ = LlmOrgan::new(config);
+            while let Ok(req) = rx_req.recv() {
+                let outcome = match HostToolBroker::new(&root_dir, req.telemetry_summary) {
+                    Ok(mut broker) => organ.run_session(
+                        &mut broker,
+                        &req.epistemic_packet_json,
+                        req.human_utterance.as_deref(),
+                    ),
+                    Err(e) => LlmOutcome::ProtocolError(format!("tool broker init failed: {}", e)),
+                };
+                if tx_resp
+                    .send(LlmResponse {
+                        tag_id: req.tag_id,
+                        outcome,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        LlmWorkerHandle { tx_req, rx_resp }
+    }
+
+    #[inline]
+    pub fn try_submit(&self, req: LlmRequest) -> bool {
+        self.tx_req.try_send(req).is_ok()
+    }
+
+    #[inline]
+    pub fn try_poll(&self) -> Option<LlmResponse> {
+        self.rx_resp.try_recv().ok()
+    }
+}
+
+/// Pure-Rust HTTP/1.1 `POST /v1/chat/completions` over `std::net::TcpStream`.
+pub fn post_chat_completions(
+    endpoint: &str,
+    body: &str,
+    timeout: Duration,
+) -> io::Result<String> {
+    let mut addrs = endpoint.to_socket_addrs()?;
+    let addr = addrs
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unresolvable endpoint"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        endpoint,
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut split: Option<usize> = None;
+    let mut content_len: Option<usize> = None;
+
+    loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+
+        if split.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                split = Some(pos);
+                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                for line in hdr.lines() {
+                    if line.to_ascii_lowercase().starts_with("content-length:") {
+                        if let Some(v) = line.split(':').nth(1) {
+                            content_len = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+            }
+        }
+
+        if let (Some(pos), Some(clen)) = (split, content_len) {
+            if raw.len() >= pos + 4 + clen {
+                raw.truncate(pos + 4 + clen);
+                break;
+            }
+        }
+    }
+
+    let split =
+        split.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
+
+    let header_bytes = &raw[..split];
+    let body_bytes = &raw[split + 4..];
+
+    let header_str = String::from_utf8_lossy(header_bytes);
+    let status_line = header_str.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("HTTP error: {}", status_line),
+        ));
+    }
+
+    let is_chunked = header_str
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let decoded = if is_chunked {
+        decode_chunked(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+
+    String::from_utf8(decoded)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn decode_chunked(mut data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    loop {
+        let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&data[..crlf])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            .split(';')
+            .next()
+            .unwrap_or("0")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        data = &data[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk"));
+        }
+        out.extend_from_slice(&data[..size]);
+        data = if data.len() >= size + 2 && &data[size..size + 2] == b"\r\n" {
+            &data[size + 2..]
+        } else {
+            &data[size..]
+        };
+    }
+    Ok(out)
+}
+
+// ---- JSON payload builders & OpenAI response parsers ----
+
+fn push_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn format_role_msg(role: &str, content: &str) -> String {
+    let mut out = String::with_capacity(content.len() + 32);
+    out.push_str("{\"role\":\"");
+    push_escaped(&mut out, role);
+    out.push_str("\",\"content\":\"");
+    push_escaped(&mut out, content);
+    out.push_str("\"}");
+    out
+}
+
+fn format_tool_result_msg(call_id: &str, content: &str) -> String {
+    let mut out = String::with_capacity(content.len() + 64);
+    out.push_str("{\"role\":\"tool\",\"tool_call_id\":\"");
+    push_escaped(&mut out, call_id);
+    out.push_str("\",\"content\":\"");
+    push_escaped(&mut out, content);
+    out.push_str("\"}");
+    out
+}
+
+struct ParsedToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn format_assistant_tool_calls_msg(calls: &[ParsedToolCall]) -> String {
+    let mut out = String::from("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[");
+    for (idx, tc) in calls.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":\"");
+        push_escaped(&mut out, &tc.id);
+        out.push_str("\",\"type\":\"function\",\"function\":{\"name\":\"");
+        push_escaped(&mut out, &tc.name);
+        out.push_str("\",\"arguments\":\"");
+        push_escaped(&mut out, &tc.arguments);
+        out.push_str("\"}}");
+    }
+    out.push_str("]}");
+    out
+}
+
+fn build_stage_a_body(model: &str, messages: &[String]) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("{\"model\":\"");
+    push_escaped(&mut out, model);
+    out.push_str("\",\"messages\":[");
+    for (i, m) in messages.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(m);
+    }
+    out.push_str("],\"tools\":");
+    out.push_str(tools_schema_json());
+    out.push_str(",\"tool_choice\":\"auto\",\"max_tokens\":512}");
+    out
+}
+
+fn build_stage_b_body(model: &str, messages: &[String]) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("{\"model\":\"");
+    push_escaped(&mut out, model);
+    out.push_str("\",\"messages\":[");
+    for (i, m) in messages.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(m);
+    }
+    out.push_str(
+        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":512,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
+    );
+    out
+}
+
+fn parse_tool_calls(resp_json: &str) -> Vec<ParsedToolCall> {
+    let Some(tc_key_pos) = resp_json.find("\"tool_calls\"") else {
+        return Vec::new();
+    };
+    let rest = &resp_json[tc_key_pos + "\"tool_calls\"".len()..];
+    let Some(colon) = rest.find(':') else {
+        return Vec::new();
+    };
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('[') {
+        return Vec::new();
+    }
+    let Some(arr_slice) = extract_balanced(after_colon, '[', ']') else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let bytes = arr_slice.as_bytes();
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(obj) = extract_balanced(&arr_slice[i..], '{', '}') {
+                let id = extract_json_str(obj, "id").unwrap_or_else(|| format!("call_{}", out.len()));
+                let name = extract_json_str(obj, "name").unwrap_or_default();
+                let arguments = extract_json_str(obj, "arguments").unwrap_or_else(|| "{}".to_string());
+                if !name.is_empty() {
+                    out.push(ParsedToolCall {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+                i += obj.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_choice_content(resp_json: &str) -> Option<String> {
+    extract_json_str(resp_json, "content")
+}
+
+fn extract_json_f32(json: &str, key: &str) -> Option<f32> {
+    let pat = format!("\"{}\"", key);
+    let mut search_from = 0usize;
+    while let Some(rel) = json[search_from..].find(&pat) {
+        let abs = search_from + rel + pat.len();
+        let after = json[abs..].trim_start();
+        if let Some(stripped) = after.strip_prefix(':') {
+            let num_start = stripped.trim_start();
+            let end = num_start
+                .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E')
+                .unwrap_or(num_start.len());
+            if end > 0 {
+                if let Ok(v) = num_start[..end].parse::<f32>() {
+                    return Some(v);
+                }
+            }
+        }
+        search_from = abs;
+    }
+    None
+}
+
+fn extract_balanced(s: &str, open: char, close: char) -> Option<&str> {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'"' {
+                in_str = false;
+            } else if bytes[i] == b'\\' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            // Validate/skip string cleanly
+            if let Some((_, next)) = parse_json_string_at(s, i) {
+                i = next;
+                continue;
+            }
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        let ch = bytes[i] as char;
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[..=i]);
+            }
+        }
+        i += 1;
+    }
+    None
+}

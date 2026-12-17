@@ -41,7 +41,10 @@ This document is the binding reference for all coding agents and human contribut
 | `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs`, `nvml_observer.rs` | Zero-alloc `/proc` & dynamic `dlopen` NVML (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
 | `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
 | `regime` | `src/regime/mod.rs` | `RegimeManager` (`RegimeAOffline` $\leftrightarrow$ `RegimeBLlmActive`, zero-zombie worker shutdown, VRAM gate) |
-| `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs` | Headless Regime A daemon (`libc::poll`, JSONL + GPU, `--checkpoint`/`--resume`) + isolated GPU worker |
+| `cognition` | `src/cognition/contingency.rs`, `epistemic_bridge.rs` | Inside-Out `ContingencyTracker`, `SensoryLexicon`, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` |
+| `bridge` | `src/bridge/tool_broker.rs`, `llm_organ.rs` | Read-only root-jailed `HostToolBroker` (`64 KiB` cap) + non-blocking 2-stage OpenAI `LlmOrgan` |
+| `ipc` | `src/ipc/room_socket.rs` | Non-blocking `0600` Unix domain socket `RoomServer` (`SOCIAL_CHANNEL = 63`) + `insights.jsonl` |
+| `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs`, `kartol-room.rs` | Headless daemon (`--room`/`--llm-endpoint`), isolated GPU worker, and shared room client |
 
 ## 5. Mandatory Verification Before Commit
 Every change must pass:
