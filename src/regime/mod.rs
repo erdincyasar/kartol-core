@@ -52,6 +52,54 @@ impl fmt::Display for RegimeError {
 
 impl std::error::Error for RegimeError {}
 
+/// Zero-heap exponential backoff gate for Regime B LLM submissions.
+///
+/// Applied only at the `LlmOrgan` submit gate (transport/regime layer): when
+/// `llama-server` is offline, loading (503), or erroring, the daemon skips the
+/// summon instead of hammering a dead port every tick, keeping the SNN hot
+/// loop at `< 1 ms` latency. Delays progress `base -> 2*base -> 4*base ...`
+/// capped at `max_delay_us` (overflow-safe `saturating_mul`).
+#[derive(Clone, Copy, Debug)]
+pub struct LlmBackoff {
+    pub consecutive_failures: u32,
+    pub next_allowed_us: u64,
+    pub base_delay_us: u64,
+    pub max_delay_us: u64,
+}
+
+impl LlmBackoff {
+    /// Defaults: 2 s base delay, 60 s ceiling.
+    pub fn new(base_delay_us: u64, max_delay_us: u64) -> Self {
+        LlmBackoff {
+            consecutive_failures: 0,
+            next_allowed_us: 0,
+            base_delay_us,
+            max_delay_us,
+        }
+    }
+
+    /// True when the LLM submit gate is open at `now_us`.
+    #[inline]
+    pub fn can_attempt(&self, now_us: u64) -> bool {
+        now_us >= self.next_allowed_us
+    }
+
+    /// Record a connection/HTTP failure: double the delay, capped at the ceiling.
+    pub fn record_failure(&mut self, now_us: u64) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let factor = 1u64 << (self.consecutive_failures - 1).min(32);
+        let delay = self.base_delay_us.saturating_mul(factor).min(self.max_delay_us);
+        self.next_allowed_us = now_us.saturating_add(delay);
+    }
+
+    /// Record a successful session: reset the gate immediately.
+    #[inline]
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_allowed_us = 0;
+    }
+}
+
 /// Manages the isolated `kartol-gpu-worker` child process and Regime A/B transitions.
 pub struct RegimeManager {
     pub state: RegimeState,
@@ -184,5 +232,40 @@ impl RegimeManager {
 impl Drop for RegimeManager {
     fn drop(&mut self) {
         let _ = self.stop_worker_if_running();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LlmBackoff;
+
+    #[test]
+    fn test_llm_backoff_progression_and_reset() {
+        let mut b = LlmBackoff::new(2_000_000, 60_000_000);
+        assert!(b.can_attempt(0));
+
+        // 2 s -> 4 s -> 8 s -> 16 s -> 32 s -> 60 s (capped).
+        let expected = [2_000_000u64, 4_000_000, 8_000_000, 16_000_000, 32_000_000, 60_000_000];
+        let mut now = 0u64;
+        for i in 0..expected.len() {
+            b.record_failure(now);
+            assert_eq!(b.consecutive_failures, (i + 1) as u32);
+            assert_eq!(b.next_allowed_us, now + expected[i]);
+            assert!(!b.can_attempt(now));
+            assert!(b.can_attempt(now + expected[i]));
+            now += expected[i];
+        }
+
+        // Ceiling holds even after many more failures (no overflow).
+        for _ in 0..64 {
+            b.record_failure(now);
+        }
+        assert_eq!(b.next_allowed_us, now + 60_000_000);
+
+        // Success resets the gate.
+        b.record_success();
+        assert_eq!(b.consecutive_failures, 0);
+        assert_eq!(b.next_allowed_us, 0);
+        assert!(b.can_attempt(0));
     }
 }

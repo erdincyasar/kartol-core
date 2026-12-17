@@ -26,7 +26,8 @@ use kartol_core::dmn::episodic_replay::{
     run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace, MAX_LINKS,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
-use kartol_core::governor::HardwareGovernor;
+use kartol_core::governor::{HardwareGovernor, SafetyMachine};
+use kartol_core::regime::LlmBackoff;
 use kartol_core::ipc::{default_socket_path, RoomInbound, RoomServer, SOCIAL_CHANNEL};
 use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
@@ -312,6 +313,8 @@ fn main() -> io::Result<()> {
         LlmWorkerHandle::spawn(lcfg, cfg.watch_paths[0].clone())
     });
     let mut room_events_buf: Vec<RoomInbound> = Vec::with_capacity(16);
+    // Exponential backoff for Regime B LLM submits (2 s base, 60 s ceiling).
+    let mut llm_backoff = LlmBackoff::new(2_000_000, 60_000_000);
     let mut pending_human_msg: Option<String> = None;
     let mut pending_vocal_tag: Option<(u64, u64)> = None;
     let mut llm_busy = false;
@@ -440,6 +443,7 @@ fn main() -> io::Result<()> {
                 llm_busy = false;
                 governor.set_regime_b_active(false);
                 if let LlmOutcome::Completed(v) = resp.outcome {
+                    llm_backoff.record_success();
                     if v.self_actions_made > 0 {
                         contingency.record_action(ActionKind::SelfWrite, now_us);
                     }
@@ -464,6 +468,9 @@ fn main() -> io::Result<()> {
                             );
                         }
                     }
+                } else {
+                    // Offline / protocol failure: back off before the next summon.
+                    llm_backoff.record_failure(now_us);
                 }
             }
         }
@@ -620,7 +627,11 @@ fn main() -> io::Result<()> {
                 ActionCore::N_SUMMON_LLM => {
                     llm_summon_requests += 1;
                     if let Some(ref worker) = llm_worker {
-                        if !llm_busy && governor.can_enter_regime_b(0) {
+                        if !llm_busy
+                            && governor.state != SafetyMachine::Braked
+                            && governor.can_enter_regime_b(0)
+                            && llm_backoff.can_attempt(now_us)
+                        {
                             contingency.record_action(ActionKind::VocalProbe, now_us);
                             let mut tagged_syns = [0u32; 4];
                             let mut n_tag = 0usize;
@@ -702,7 +713,7 @@ fn main() -> io::Result<()> {
 
             let _ = write!(
                 out,
-                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"gpu_free_mb\":",
+                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"llm_backoff_failures\":{},\"gpu_free_mb\":",
                 now_us / 1_000,
                 governor.state,
                 throttle,
@@ -715,7 +726,8 @@ fn main() -> io::Result<()> {
                 last_action,
                 llm_summon_requests,
                 arena.active_count(),
-                mean_weight
+                mean_weight,
+                llm_backoff.consecutive_failures
             );
             match gpu_metrics {
                 Some(g) => {

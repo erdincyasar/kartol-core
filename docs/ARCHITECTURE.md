@@ -110,3 +110,4 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
    - Host invokes `llama.cpp` (`Qwen4-35B-A3B`) with a bounded query context and receives structured output back as `EventSource::External` evidence.
 3. **Transition B $\rightarrow$ A:**
    - `llama.cpp` releases VRAM; `kartol-core` integrates the returned evidence via `EventQueue` and resumes Regime A (spawning `kartol-gpu-worker` again only if needed).
+   - **Offline resilience:** `LlmBackoff` (regime layer) gates every `N_SUMMON_LLM` submit with exponential backoff (2 s → 4 s → … capped at 60 s, reset on success), and the summon is skipped entirely while `HardwareGovernor` is `Braked` (thermal/RAM). The SNN hot loop keeps running at `< 1 ms` latency with Regime A autonomy unblocked.

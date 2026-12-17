@@ -179,3 +179,48 @@ fn test_llm_organ_handles_malformed_json_and_think_leak() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_daemon_offline_backoff_and_fast_autonomy() {
+    // Bind then immediately drop a listener to obtain a definitely-closed port.
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let dir = temp_dir("offline_backoff");
+    let log_path = dir.join("heartbeat.jsonl");
+    let bin = env!("CARGO_BIN_EXE_kartol-daemon");
+    let status = std::process::Command::new(bin)
+        .arg("--watch")
+        .arg(&dir)
+        .arg("--llm-endpoint")
+        .arg(format!("127.0.0.1:{}", dead_port))
+        .arg("--duration-secs")
+        .arg("2")
+        .arg("--report-ms")
+        .arg("500")
+        .arg("--log")
+        .arg(&log_path)
+        .status()
+        .expect("kartol-daemon başlatılamadı");
+    assert!(status.success(), "daemon temiz exit 0 vermedi: {:?}", status);
+
+    let raw = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        lines.len() >= 2,
+        "en az 2 heartbeat satırı bekleniyordu, gelen: {}",
+        lines.len()
+    );
+    for l in &lines {
+        assert!(
+            l.contains("\"llm_backoff_failures\":"),
+            "heartbeat satırında llm_backoff_failures alanı yok: {}",
+            l
+        );
+    }
+    println!("[DAEMON-BACKOFF] {} heartbeat satırı, kapalı port {}", lines.len(), dead_port);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
