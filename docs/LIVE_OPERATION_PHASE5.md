@@ -1,7 +1,7 @@
-# LIVE_OPERATION_PHASE5 — Canlı `Qwen4-35B-A3B` Çalıştırma Rehberi
+# LIVE_OPERATION_PHASE5 — Live `Qwen4-35B-A3B` Run Guide
 
-Hedef donanım: **AMD Ryzen 7 7735HS + NVIDIA RTX 4060 Laptop (8 GB VRAM) + 48 GB DDR5**, Pop!_OS 22.04.
-Üç terminalde çalışır: `llama-server` → `kartol-daemon` → `kartol-room`.
+Target hardware: **AMD Ryzen 7 7735HS + NVIDIA RTX 4060 Laptop (8 GB VRAM) + 48 GB DDR5**, Pop!_OS 22.04.
+Runs across three terminals: `llama-server` → `kartol-daemon` → `kartol-room`.
 
 ---
 
@@ -15,14 +15,14 @@ llama-server \
   -ot "blk\..*exps\..*=CPU"
 ```
 
-- `-ot "blk\..*exps\..*=CPU"`: MoE uzman (expert) katmanlarını CPU'ya iter; attention/shared katmanlar VRAM'de kalır → 8 GB bütçesi.
-- `-ctk q8_0 -ctv q8_0`: KV cache q8_0 kuantalama (VRAM tasarrufu).
-- `enable_thinking: false` gönderin (istemci tarafında); `LlmOrgan` ayrıştırıcısı `<thinking>` sızıntılarına karşı dayanıklıdır ama istemcide kapalı tutulmalı.
-- Doğrulama: `curl -s http://127.0.0.1:8080/health` → `{"status":"ok"}`.
+- `-ot "blk\..*exps\..*=CPU"`: pushes MoE expert layers to CPU; attention/shared layers stay in VRAM → fits the 8 GB budget.
+- `-ctk q8_0 -ctv q8_0`: KV cache q8_0 quantization (VRAM savings).
+- Send `enable_thinking: false` (on the client side); the `LlmOrgan` parser is resilient to `<thinking>` leaks, but it should stay disabled on the client.
+- Verification: `curl -s http://127.0.0.1:8080/health` → `{"status":"ok"}`.
 
 ## Terminal 2 — `kartol-daemon`
 
-Tam otonom mod:
+Full autonomous mode:
 
 ```bash
 ./target/release/kartol-daemon \
@@ -35,26 +35,26 @@ Tam otonom mod:
   --llm-api-key "$OPENAI_API_KEY"
 ```
 
-> **Görev 09:** `--llm-model` yoksa varsayılan `qwen4-35b-a3b` kullanılır (`KARTOL_LLM_MODEL` ortam
-> değişkeniyle de verilebilir). `--llm-api-key` hiç verilmezse anahtar `KARTOL_LLM_API_KEY` →
-> `OPENAI_API_KEY` sırasıyla aranır; hiçbiri yoksa istekler anahtarsız gider (llama-server/Ollama
-> uyumluluğu). Anahtar yalnızca `Authorization: Bearer` HTTP başlığına yazılır; hiçbir log, JSONL
-> çıktısı ya da hata mesajına asla sızdırılmaz. Doğrulama: `test_llm_organ_bearer_auth_header_optional`.
+> **Task 09:** If `--llm-model` is not given, the default `qwen4-35b-a3b` is used (can also be provided via the
+> `KARTOL_LLM_MODEL` environment variable). If `--llm-api-key` is never given, the key is looked up in the order
+> `KARTOL_LLM_API_KEY` → `OPENAI_API_KEY`; if neither exists, requests go out without a key (llama-server/Ollama
+> compatibility). The key is only ever written to the `Authorization: Bearer` HTTP header; it is never leaked
+> into any log, JSONL output, or error message. Verification: `test_llm_organ_bearer_auth_header_optional`.
 
-> **Sticky VRAM muafiyeti (`ea19b82`):** `--llm-endpoint` verildiğinde `HardwareGovernor.regime_b_sticky`
-> açılır ve ~7.5 GB'lık Regime B VRAM muafiyeti tüm çalışma boyunca sabit kalır: paylaşılan
-> `llama-server`'ın VRAM'i yüzünden LLM yanıtı döndükten sonra çekirdek tekrar `Braked`'e kilitlenmez.
-> GPU termal freni (`>= 92 C`) ile CPU/RAM korumaları aynen sıkı uygulanmaya devam eder.
-> Doğrulama: `tests/governor_sticky.rs` (4 test).
+> **Sticky VRAM exemption (`ea19b82`):** When `--llm-endpoint` is provided, `HardwareGovernor.regime_b_sticky`
+> is enabled and the ~7.5 GB Regime B VRAM exemption stays fixed for the entire run: because of the shared
+> `llama-server`'s VRAM, the core is not locked back into `Braked` after an LLM response returns.
+> The GPU thermal brake (`>= 92 C`) and CPU/RAM protections continue to be enforced strictly as before.
+> Verification: `tests/governor_sticky.rs` (4 tests).
 
-Güvenli test modu (dosya yazma kilitli, `run_command` salt-okunur):
+Safe test mode (file writes locked, `run_command` read-only):
 
 ```bash
 ./target/release/kartol-daemon --watch ~/kartol-watch --checkpoint /tmp/kartol.chk \
   --checkpoint-secs 30 --room --llm-endpoint 127.0.0.1:8080 --sandbox-readonly
 ```
 
-Daemon çöküp yeniden başlatılırsa aynı `--checkpoint` dosyasıyla `--resume` ekleyin — `KRTLCHK2` bilişsel durumu (kontingency, STDP, DMN) kesintisiz devam eder.
+If the daemon crashes and is restarted, add `--resume` with the same `--checkpoint` file — the `KRTLCHK2` cognitive state (contingency, STDP, DMN) continues seamlessly.
 
 ## Terminal 3 — `kartol-room`
 
@@ -62,22 +62,22 @@ Daemon çöküp yeniden başlatılırsa aynı `--checkpoint` dosyasıyla `--resu
 ./target/release/kartol-room
 ```
 
-- Etkileşimli REPL: `/status` (daemon'ın `insights.jsonl` son 3 satırı), `/quit` (çıkış).
-- Daemon kapalıyken sokete her 1 sn'de bir otomatik yeniden bağlanır; daemon geri geldiğinde `[kartol] <metin>` anlık düşer. Sınırlı deneme: `--reconnect-retries N`.
+- Interactive REPL: `/status` (last 3 lines of the daemon's `insights.jsonl`), `/quit` (exit).
+- While the daemon is down, the socket auto-reconnects every 1 s; when the daemon comes back, `[kartol] <text>` lands instantly. Bounded retries: `--reconnect-retries N`.
 
 ---
 
-## Sorun Giderme
+## Troubleshooting
 
-1. **`llama-server` kapalıyken `LlmBackoff`:** `N_SUMMON_LLM` çağrıları üstel backoff'a girer (2 s → 4 s → … 60 s tavan), başarıda sıfırlanır. Regime A otonomisi (`< 1 ms` SNN döngüsü) kesintisiz sürer; daemon çökmez.
-2. **GPU `>= 92 C` termal fren:** `HardwareGovernor` `Braked` durumuna geçer (`metabolic_throttle = 0.1`) ve summon tamamen atlanır; soğuyunca `Recovering` ile kademeli geri döner. Fan/termal durumu `nvidia-smi -q -d TEMPERATURE` ile izleyin. Not: paylaşılan `--llm-endpoint` modunda VRAM muafiyeti sticky'dir (`ea19b82`) — yalnızca termal/CPU/RAM frenleri devreye girer; VRAM doluluğu tek başına çekirdeği durdurmaz.
-3. **`KRTLCHK1 -> KRTLCHK2` yükseltme:** Eski v1 checkpoint dosyaları `--resume` ile temiz şekilde v2'ye yüklenir (legacy uyumluluk testi: `tests/persistence_phase5.rs`); yeni kayıtlar daima `KRTLCHK2` sihirli baytıyla yazılır.
-4. **`--sandbox-readonly` güvenli test modu:** Canlı LLM/donanım etkilemeden önce `HostToolBroker` yazma araçlarını (`write_file`, `append_file`, `run_command` yazma) kilitler; yalnızca gözlem + öğrenme döngüsü çalışır.
+1. **`LlmBackoff` while `llama-server` is down:** `N_SUMMON_LLM` calls enter exponential backoff (2 s → 4 s → … 60 s cap), reset on success. Regime A autonomy (`< 1 ms` SNN loop) continues uninterrupted; the daemon does not crash.
+2. **GPU `>= 92 C` thermal brake:** `HardwareGovernor` switches to `Braked` state (`metabolic_throttle = 0.1`) and summon is skipped entirely; once cooled, it returns gradually via `Recovering`. Monitor fan/thermal state with `nvidia-smi -q -d TEMPERATURE`. Note: in shared `--llm-endpoint` mode the VRAM exemption is sticky (`ea19b82`) — only thermal/CPU/RAM brakes engage; VRAM fullness alone does not halt the core.
+3. **`KRTLCHK1 -> KRTLCHK2` upgrade:** Old v1 checkpoint files are loaded cleanly into v2 via `--resume` (legacy compatibility test: `tests/persistence_phase5.rs`); new records are always written with the `KRTLCHK2` magic bytes.
+4. **`--sandbox-readonly` safe test mode:** Before live LLM/hardware interaction, `HostToolBroker` locks the write tools (`write_file`, `append_file`, `run_command` writes); only the observation + learning loop runs.
 
 ---
 
-## Doğrulama (bu rehberle eşleşen otomatik testler)
+## Verification (automated tests matching this guide)
 
-- `tests/soak_phase5.rs::test_phase5_endurance_and_krtlchk2_continuity` — 10 sn'lik otonom yaşam döngüsü, burst + quiet dosya olayları, `KRTLCHK2` checkpoint sürekliliği, izole `--room` soketi üzerinden `--resume` kesintisiz devamı.
-- `tests/regime_phase3.rs` — RTX 4060 VRAM devri (`0 MiB` delta, `0` zombie).
-- `tests/live_organ_phase5.rs` — canlı `llama-server` parser dayanıklılığı + `kartol-room` REPL/otomatik yeniden bağlanma.
+- `tests/soak_phase5.rs::test_phase5_endurance_and_krtlchk2_continuity` — 10 s autonomous lifecycle, burst + quiet file events, `KRTLCHK2` checkpoint continuity, seamless `--resume` continuation over an isolated `--room` socket.
+- `tests/regime_phase3.rs` — RTX 4060 VRAM handover (`0 MiB` delta, `0` zombies).
+- `tests/live_organ_phase5.rs` — live `llama-server` parser resilience + `kartol-room` REPL/auto-reconnect.
