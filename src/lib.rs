@@ -38,7 +38,8 @@ pub use runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 pub use runtime::GpuWorkerController;
 pub use sensory::{GpuMetrics, InotifyTransducer, NvmlObserver, PollStats, ProcObserver, SystemMetrics};
 pub use persistence::{
-    load_checkpoint, save_checkpoint_atomic, CheckpointError, CheckpointHeader, CheckpointState,
+    load_checkpoint, load_checkpoint_v2, save_checkpoint_atomic, save_checkpoint_v2_atomic,
+    CheckpointError, CheckpointHeader, CheckpointState, CognitiveStateMut, CognitiveStateRef,
 };
 pub use regime::{RegimeError, RegimeManager, RegimeState};
 pub use cognition::{

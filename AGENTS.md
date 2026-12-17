@@ -38,7 +38,7 @@ This document is the binding reference for all coding agents and human contribut
 | `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition + plastic contextual `[context][core]` D1/D2 reinforcement |
 | `runtime` | `src/runtime/event_queue.rs`, `mod.rs` | 4-ary Min-Heap `EventQueue` + `GpuWorkerController` trait |
 | `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs`, `nvml_observer.rs` | Zero-alloc `/proc` & dynamic `dlopen` NVML (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
-| `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
+| `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1` / `KRTLCHK2`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
 | `regime` | `src/regime/mod.rs` | `RegimeManager` (`RegimeAOffline` $\leftrightarrow$ `RegimeBLlmActive`, zero-zombie worker shutdown, VRAM gate) |
 | `cognition` | `src/cognition/contingency.rs`, `epistemic_bridge.rs` | Inside-Out `ContingencyTracker`, `SensoryLexicon`, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` |
 | `bridge` | `src/bridge/tool_broker.rs`, `llm_organ.rs` | Autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default: open read/write/`run_command`; optional `--sandbox-readonly`) + non-blocking 2-stage `LlmOrgan` |

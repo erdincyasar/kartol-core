@@ -10,13 +10,18 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::action::basal_ganglia::ActionSelection;
 use crate::arena::neuron_arena::{NeuronArena, NEURON_CAPACITY};
 use crate::arena::synapse_slab::SynapseSlabAllocator;
+use crate::cognition::contingency::{ContingencyTracker, SensoryLexicon};
+use crate::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagRing};
 use crate::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace, TRACE_NODES};
 use crate::modulator::NeuromodulatorBus;
 
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"KRTLCHK1";
 pub const CHECKPOINT_VERSION: u32 = 1;
+pub const CHECKPOINT_MAGIC_V2: [u8; 8] = *b"KRTLCHK2";
+pub const CHECKPOINT_VERSION_V2: u32 = 2;
 const HEADER_SIZE: usize = 8 + 4 + 8 + 8 + 8; // 36 bytes
 
 /// Binary checkpoint header (little-endian).
@@ -36,6 +41,27 @@ pub struct CheckpointState<'a> {
     pub slabs: &'a SynapseSlabAllocator,
     pub bus: &'a NeuromodulatorBus,
     pub dmn: &'a EpisodicBuffer,
+}
+
+/// Borrowed view of the six cognitive structures serialized by the v2 format.
+pub struct CognitiveStateRef<'a> {
+    pub contingency: &'a ContingencyTracker,
+    pub lexicon: &'a SensoryLexicon,
+    pub chunker: &'a FeatureChunker,
+    pub rules: &'a RuleTable,
+    pub tags: &'a SynapticTagRing,
+    pub action_selection: &'a ActionSelection,
+}
+
+/// Mutably borrowable view of the six cognitive structures restored by
+/// [`load_checkpoint_v2`].
+pub struct CognitiveStateMut<'a> {
+    pub contingency: &'a mut ContingencyTracker,
+    pub lexicon: &'a mut SensoryLexicon,
+    pub chunker: &'a mut FeatureChunker,
+    pub rules: &'a mut RuleTable,
+    pub tags: &'a mut SynapticTagRing,
+    pub action_selection: &'a mut ActionSelection,
 }
 
 /// Errors returned by [`load_checkpoint`].
@@ -100,72 +126,129 @@ fn tmp_path_for(path: &Path) -> PathBuf {
 /// Atomically save `state` to `path` via `<path>.tmp` + `sync_all()` + `rename()`.
 pub fn save_checkpoint_atomic(path: &Path, state: &CheckpointState<'_>) -> io::Result<()> {
     let mut payload = Vec::with_capacity(4 * 1024 * 1024);
+    write_core_payload(state, &mut payload);
+    write_file_atomic(
+        path,
+        CHECKPOINT_MAGIC,
+        CHECKPOINT_VERSION,
+        state.t_us,
+        &payload,
+    )
+}
 
+/// Atomically save the v2 (`KRTLCHK2`) checkpoint: the v1 core payload followed
+/// by the `encode_binary` outputs of the six cognitive structures, in order
+/// (`contingency`, `lexicon`, `chunker`, `rules`, `tags`, `action_selection`).
+pub fn save_checkpoint_v2_atomic(
+    path: &Path,
+    t_us: u64,
+    arena: &NeuronArena,
+    slabs: &SynapseSlabAllocator,
+    bus: &NeuromodulatorBus,
+    dmn: &EpisodicBuffer,
+    cog: CognitiveStateRef<'_>,
+) -> Result<(), CheckpointError> {
+    let mut payload = Vec::with_capacity(4 * 1024 * 1024);
+    write_core_payload(
+        &CheckpointState {
+            t_us,
+            arena,
+            slabs,
+            bus,
+            dmn,
+        },
+        &mut payload,
+    );
+    cog.contingency.encode_binary(&mut payload);
+    cog.lexicon.encode_binary(&mut payload);
+    cog.chunker.encode_binary(&mut payload);
+    cog.rules.encode_binary(&mut payload);
+    cog.tags.encode_binary(&mut payload);
+    cog.action_selection.encode_binary(&mut payload);
+    write_file_atomic(
+        path,
+        CHECKPOINT_MAGIC_V2,
+        CHECKPOINT_VERSION_V2,
+        t_us,
+        &payload,
+    )?;
+    Ok(())
+}
+
+fn write_core_payload(state: &CheckpointState<'_>, payload: &mut Vec<u8>) {
     // 1) NeuronArena
-    write_u64(&mut payload, NEURON_CAPACITY as u64);
-    write_u64(&mut payload, state.arena.partition_size as u64);
-    write_u64_slice(&mut payload, &state.arena.active_mask);
-    write_u64_slice(&mut payload, &state.arena.mature_mask);
-    write_u64_slice(&mut payload, &state.arena.pacemaker_mask);
-    write_f32_slice(&mut payload, &state.arena.v);
-    write_f32_slice(&mut payload, &state.arena.theta);
-    write_f32_slice(&mut payload, &state.arena.s_trace);
-    write_f32_slice(&mut payload, &state.arena.x_resource);
-    write_f32_slice(&mut payload, &state.arena.sigma_est);
-    write_f32_slice(&mut payload, &state.arena.pre_trace);
-    write_f32_slice(&mut payload, &state.arena.post_trace);
-    write_u64_slice(&mut payload, &state.arena.t_last);
-    write_u64_slice(&mut payload, &state.arena.t_spike);
+    write_u64(payload, NEURON_CAPACITY as u64);
+    write_u64(payload, state.arena.partition_size as u64);
+    write_u64_slice(payload, &state.arena.active_mask);
+    write_u64_slice(payload, &state.arena.mature_mask);
+    write_u64_slice(payload, &state.arena.pacemaker_mask);
+    write_f32_slice(payload, &state.arena.v);
+    write_f32_slice(payload, &state.arena.theta);
+    write_f32_slice(payload, &state.arena.s_trace);
+    write_f32_slice(payload, &state.arena.x_resource);
+    write_f32_slice(payload, &state.arena.sigma_est);
+    write_f32_slice(payload, &state.arena.pre_trace);
+    write_f32_slice(payload, &state.arena.post_trace);
+    write_u64_slice(payload, &state.arena.t_last);
+    write_u64_slice(payload, &state.arena.t_spike);
     payload.extend_from_slice(&state.arena.region_id);
-    write_u64_slice(&mut payload, &state.arena.spike_count);
+    write_u64_slice(payload, &state.arena.spike_count);
 
     // 2) SynapseSlabAllocator
-    write_u64(&mut payload, state.slabs.capacity as u64);
-    write_u32_slice(&mut payload, &state.slabs.sources);
-    write_u32_slice(&mut payload, &state.slabs.targets);
-    write_f32_slice(&mut payload, &state.slabs.weights);
-    write_f32_slice(&mut payload, &state.slabs.eligibility);
-    write_f32_slice(&mut payload, &state.slabs.metaplasticity);
-    write_u32_slice(&mut payload, &state.slabs.delays_us);
+    write_u64(payload, state.slabs.capacity as u64);
+    write_u32_slice(payload, &state.slabs.sources);
+    write_u32_slice(payload, &state.slabs.targets);
+    write_f32_slice(payload, &state.slabs.weights);
+    write_f32_slice(payload, &state.slabs.eligibility);
+    write_f32_slice(payload, &state.slabs.metaplasticity);
+    write_u32_slice(payload, &state.slabs.delays_us);
     for &b in &state.slabs.alive {
         payload.push(b as u8);
     }
 
     // 3) NeuromodulatorBus
-    write_f32(&mut payload, state.bus.dopamine);
-    write_f32(&mut payload, state.bus.noradrenaline);
-    write_f32(&mut payload, state.bus.acetylcholine);
-    write_f32(&mut payload, state.bus.serotonin);
-    write_f32(&mut payload, state.bus.hawkes_base);
-    write_f32(&mut payload, state.bus.hawkes_alpha);
-    write_f32(&mut payload, state.bus.hawkes_beta);
-    write_f32(&mut payload, state.bus.hawkes_lambda);
+    write_f32(payload, state.bus.dopamine);
+    write_f32(payload, state.bus.noradrenaline);
+    write_f32(payload, state.bus.acetylcholine);
+    write_f32(payload, state.bus.serotonin);
+    write_f32(payload, state.bus.hawkes_base);
+    write_f32(payload, state.bus.hawkes_alpha);
+    write_f32(payload, state.bus.hawkes_beta);
+    write_f32(payload, state.bus.hawkes_lambda);
     let (accum, last_ev, s_count, s_mean, s_m2) = state.bus.snapshot_internal();
-    write_f32(&mut payload, accum);
-    write_u64(&mut payload, last_ev);
-    write_f64(&mut payload, s_count);
-    write_f64(&mut payload, s_mean);
-    write_f64(&mut payload, s_m2);
+    write_f32(payload, accum);
+    write_u64(payload, last_ev);
+    write_f64(payload, s_count);
+    write_f64(payload, s_mean);
+    write_f64(payload, s_m2);
 
     // 4) EpisodicBuffer (logical order 0..len)
     let dmn_len = state.dmn.len();
-    write_u64(&mut payload, dmn_len as u64);
+    write_u64(payload, dmn_len as u64);
     for i in 0..dmn_len {
         let tr = state.dmn.get(i).unwrap();
-        write_u64(&mut payload, tr.t_us);
+        write_u64(payload, tr.t_us);
         for &n in &tr.nodes {
-            write_u32(&mut payload, n);
+            write_u32(payload, n);
         }
         payload.push(tr.n_nodes);
-        write_f32(&mut payload, tr.reward);
+        write_f32(payload, tr.reward);
     }
+}
 
+fn write_file_atomic(
+    path: &Path,
+    magic: [u8; 8],
+    version: u32,
+    t_us: u64,
+    payload: &[u8],
+) -> io::Result<()> {
     let header = CheckpointHeader {
-        magic: CHECKPOINT_MAGIC,
-        version: CHECKPOINT_VERSION,
-        t_us: state.t_us,
+        magic,
+        version,
+        t_us,
         payload_len: payload.len() as u64,
-        checksum: fnv1a_64(&payload),
+        checksum: fnv1a_64(payload),
     };
 
     let tmp_path = tmp_path_for(path);
@@ -176,7 +259,7 @@ pub fn save_checkpoint_atomic(path: &Path, state: &CheckpointState<'_>) -> io::R
         f.write_all(&header.t_us.to_le_bytes())?;
         f.write_all(&header.payload_len.to_le_bytes())?;
         f.write_all(&header.checksum.to_le_bytes())?;
-        f.write_all(&payload)?;
+        f.write_all(payload)?;
         f.sync_all()?;
     }
     fs::rename(&tmp_path, path)?;
@@ -194,18 +277,129 @@ pub fn load_checkpoint(
     dmn: &mut EpisodicBuffer,
 ) -> Result<u64, CheckpointError> {
     let data = fs::read(path)?;
+    let (t_us, payload) = verify_header_and_payload(&data, CHECKPOINT_MAGIC, CHECKPOINT_VERSION)?;
+    let mut cur = Cursor::new(payload);
+    load_core_payload(&mut cur, arena, slabs, bus, dmn)?;
+    Ok(t_us)
+}
+
+/// Validate and restore a v2 (`KRTLCHK2`) checkpoint. Legacy v1 (`KRTLCHK1`)
+/// files load cleanly with the core restored and `cog` left untouched.
+/// On any validation error (bad magic, checksum mismatch, truncated data),
+/// target structs are left completely untouched.
+pub fn load_checkpoint_v2(
+    path: &Path,
+    arena: &mut NeuronArena,
+    slabs: &mut SynapseSlabAllocator,
+    bus: &mut NeuromodulatorBus,
+    dmn: &mut EpisodicBuffer,
+    cog: CognitiveStateMut<'_>,
+) -> Result<u64, CheckpointError> {
+    let data = fs::read(path)?;
     if data.len() < HEADER_SIZE {
         return Err(CheckpointError::Truncated);
     }
-
     let mut magic = [0u8; 8];
     magic.copy_from_slice(&data[0..8]);
-    if magic != CHECKPOINT_MAGIC {
+    if magic == CHECKPOINT_MAGIC {
+        // Legacy v1 file: restore core only, leave `cog` untouched.
+        let (t_us, payload) =
+            verify_header_and_payload(&data, CHECKPOINT_MAGIC, CHECKPOINT_VERSION)?;
+        let mut cur = Cursor::new(payload);
+        load_core_payload(&mut cur, arena, slabs, bus, dmn)?;
+        return Ok(t_us);
+    }
+    if magic != CHECKPOINT_MAGIC_V2 {
         return Err(CheckpointError::InvalidMagic);
     }
-    let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    if version != CHECKPOINT_VERSION {
-        return Err(CheckpointError::UnsupportedVersion(version));
+    let (t_us, payload) =
+        verify_header_and_payload(&data, CHECKPOINT_MAGIC_V2, CHECKPOINT_VERSION_V2)?;
+
+    // Pre-check capacities before touching any target struct.
+    let words = NEURON_CAPACITY / 64;
+    let saved_neurons = u64::from_le_bytes(payload[0..8].try_into().unwrap()) as usize;
+    if saved_neurons != NEURON_CAPACITY {
+        return Err(CheckpointError::CapacityMismatch {
+            expected: NEURON_CAPACITY,
+            found: saved_neurons,
+        });
+    }
+    // Offset of the slab capacity field: neurons + partition + 3 masks +
+    // 7 f32 slices + t_last + t_spike + region_id + spike_count.
+    let slab_cap_off = 16 + 3 * words * 8 + 7 * NEURON_CAPACITY * 4 + 25 * NEURON_CAPACITY;
+    if slab_cap_off + 8 > payload.len() {
+        return Err(CheckpointError::Truncated);
+    }
+    let saved_slab_cap =
+        u64::from_le_bytes(payload[slab_cap_off..slab_cap_off + 8].try_into().unwrap()) as usize;
+    if saved_slab_cap != slabs.capacity {
+        return Err(CheckpointError::CapacityMismatch {
+            expected: slabs.capacity,
+            found: saved_slab_cap,
+        });
+    }
+
+    // The core payload length is deterministic given slab capacity and the
+    // episodic length (both checksum-validated), so the cognitive section can
+    // be located without decoding the core first.
+    let dmn_len_off = slab_cap_off + 8 + 6 * slabs.capacity * 4 + slabs.capacity + 8 * 4 + 4 + 8 + 3 * 8;
+    if dmn_len_off + 8 > payload.len() {
+        return Err(CheckpointError::Truncated);
+    }
+    let dmn_len =
+        u64::from_le_bytes(payload[dmn_len_off..dmn_len_off + 8].try_into().unwrap()) as usize;
+    let core_len = dmn_len_off + 8 + dmn_len * (8 + TRACE_NODES * 4 + 1 + 4);
+    if core_len > payload.len() {
+        return Err(CheckpointError::Truncated);
+    }
+
+    // Decode all six cognitive structures into temporaries first; only commit
+    // them to the targets once everything decoded cleanly.
+    let cog_bytes = &payload[core_len..];
+    let mut cur = 0usize;
+    let contingency =
+        ContingencyTracker::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
+    let lexicon =
+        SensoryLexicon::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
+    let chunker =
+        FeatureChunker::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
+    let rules = RuleTable::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
+    let tags =
+        SynapticTagRing::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
+    let action_selection =
+        ActionSelection::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
+    if cur != cog_bytes.len() {
+        return Err(CheckpointError::Truncated);
+    }
+
+    // Everything decoded cleanly: restore the core, then commit cognitive state.
+    let mut core_cur = Cursor::new(&payload[..core_len]);
+    load_core_payload(&mut core_cur, arena, slabs, bus, dmn)?;
+    *cog.contingency = contingency;
+    *cog.lexicon = lexicon;
+    *cog.chunker = chunker;
+    *cog.rules = rules;
+    *cog.tags = tags;
+    *cog.action_selection = action_selection;
+    Ok(t_us)
+}
+
+fn verify_header_and_payload(
+    data: &[u8],
+    magic: [u8; 8],
+    version: u32,
+) -> Result<(u64, &[u8]), CheckpointError> {
+    if data.len() < HEADER_SIZE {
+        return Err(CheckpointError::Truncated);
+    }
+    let mut file_magic = [0u8; 8];
+    file_magic.copy_from_slice(&data[0..8]);
+    if file_magic != magic {
+        return Err(CheckpointError::InvalidMagic);
+    }
+    let file_version = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    if file_version != version {
+        return Err(CheckpointError::UnsupportedVersion(file_version));
     }
     let t_us = u64::from_le_bytes(data[12..20].try_into().unwrap());
     let payload_len = u64::from_le_bytes(data[20..28].try_into().unwrap()) as usize;
@@ -222,9 +416,17 @@ pub fn load_checkpoint(
             actual: actual_checksum,
         });
     }
+    Ok((t_us, payload))
+}
 
+fn load_core_payload(
+    cur: &mut Cursor<'_>,
+    arena: &mut NeuronArena,
+    slabs: &mut SynapseSlabAllocator,
+    bus: &mut NeuromodulatorBus,
+    dmn: &mut EpisodicBuffer,
+) -> Result<(), CheckpointError> {
     // Pre-check capacities before mutating any target struct.
-    let mut cur = Cursor::new(payload);
     let saved_neurons = cur.read_u64()? as usize;
     if saved_neurons != NEURON_CAPACITY {
         return Err(CheckpointError::CapacityMismatch {
@@ -306,7 +508,7 @@ pub fn load_checkpoint(
         });
     }
 
-    Ok(t_us)
+    Ok(())
 }
 
 // ---- Little-endian encoding/decoding helpers ----
