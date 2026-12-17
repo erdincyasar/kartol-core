@@ -1,7 +1,9 @@
 //! KARTOL-CC v2.4 KRTLCHK2 — atomik checkpoint v2 formatı testleri:
 //! roundtrip + hız, bozulma koruması ve `KRTLCHK1` geriye dönük uyumluluğu.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kartol_core::action::basal_ganglia::{ActionCore, ActionSelection};
@@ -325,4 +327,157 @@ fn test_krtlchk2_loads_legacy_v1_cleanly() {
     );
     let loaded_cog = encode_cog(&c2, &l2, &ch2, &r2, &t2, &a2);
     assert_eq!(loaded_cog, default_cog, "v1 yüklemesi cog'a dokunmamalı");
+}
+
+fn extract_json_number(line: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{}\":", key);
+    let idx = line.find(&needle)? + needle.len();
+    let rest = &line[idx..];
+    let end = rest
+        .find(|c: char| c == ',' || c == '}')
+        .unwrap_or(rest.len());
+    rest[..end].trim().parse::<f64>().ok()
+}
+
+/// Daemon yaşam döngüsü: `--checkpoint` ile üretilen `KRTLCHK2` dosyası Faz 4
+/// bilişsel durumunu korur ve `--resume` ile monoton devam eder.
+#[test]
+fn test_daemon_krtlchk2_resume_preserves_cognition() {
+    let dir = make_temp_dir("daemon_v2");
+    let chk_path = dir.join("daemon_v2.chk");
+    let bin = env!("CARGO_BIN_EXE_kartol-daemon");
+
+    // 1. Çalıştırma: --checkpoint ile 2 sn çalış, çalışma sırasında dosya olayı üret.
+    let child1 = Command::new(bin)
+        .arg("--watch")
+        .arg(&dir)
+        .arg("--checkpoint")
+        .arg(&chk_path)
+        .arg("--duration-secs")
+        .arg("2")
+        .arg("--report-ms")
+        .arg("500")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("kartol-daemon (run 1) başlatılamadı");
+
+    std::thread::sleep(Duration::from_millis(300));
+    for i in 0..8usize {
+        let p = dir.join(format!("ev_{}.tmp", i));
+        let mut f = File::create(&p).unwrap();
+        let _ = f.write_all(b"p5");
+    }
+
+    let out1 = child1.wait_with_output().unwrap();
+    assert!(
+        out1.status.success(),
+        "run 1 başarısız: {:?}, stderr: {}",
+        out1.status,
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(chk_path.exists(), "kapanışta checkpoint dosyası oluşmadı");
+
+    // 2. İlk 8 bayt KRTLCHK2 olmalı.
+    let mut head = [0u8; 8];
+    File::open(&chk_path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .expect("checkpoint başlığı okunamadı");
+    assert_eq!(&head, b"KRTLCHK2", "checkpoint v2 sihirli baytları taşımalı");
+
+    // 3. Dosyayı doğrudan yükle (daemon 2048 slab kapasitesiyle açar).
+    let mut arena = NeuronArena::new(512);
+    let mut slabs = SynapseSlabAllocator::new(2048);
+    let mut bus = NeuromodulatorBus::default();
+    let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+    let (mut c2, mut l2, mut ch2, mut r2, mut t2, mut a2) = (
+        ContingencyTracker::new(),
+        SensoryLexicon::new(),
+        FeatureChunker::new(),
+        RuleTable::new(),
+        SynapticTagRing::new(),
+        ActionSelection::default(),
+    );
+    load_checkpoint_v2(
+        &chk_path,
+        &mut arena,
+        &mut slabs,
+        &mut bus,
+        &mut dmn,
+        CognitiveStateMut {
+            contingency: &mut c2,
+            lexicon: &mut l2,
+            chunker: &mut ch2,
+            rules: &mut r2,
+            tags: &mut t2,
+            action_selection: &mut a2,
+        },
+    ).expect("daemon checkpoint'ı v2 yükleyici ile yüklenemedi");
+
+    // Sıfırdan farklı gözlenmiş/öğrenilmiş kayıt bulunduğunu doğrula.
+    let mut loaded_lex = Vec::new();
+    l2.encode_binary(&mut loaded_lex);
+    let mut default_lex = Vec::new();
+    SensoryLexicon::new().encode_binary(&mut default_lex);
+    assert_ne!(
+        loaded_lex, default_lex,
+        "SensoryLexicon'da sıfırdan farklı kayıt bulunamadı"
+    );
+    let mut loaded_cont = Vec::new();
+    c2.encode_binary(&mut loaded_cont);
+    let mut default_cont = Vec::new();
+    ContingencyTracker::new().encode_binary(&mut default_cont);
+    println!(
+        "test_daemon_krtlchk2_resume_preserves_cognition: lexicon fark = {}, contingency fark = {}",
+        loaded_lex != default_lex,
+        loaded_cont != default_cont
+    );
+
+    // 4. Aynı checkpoint ile --resume: exit 0 ve t_ms monoton devam.
+    let out2 = Command::new(bin)
+        .arg("--watch")
+        .arg(&dir)
+        .arg("--checkpoint")
+        .arg(&chk_path)
+        .arg("--resume")
+        .arg("--duration-secs")
+        .arg("1")
+        .arg("--report-ms")
+        .arg("500")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("kartol-daemon (run 2 --resume) başlatılamadı");
+
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        out2.status.success(),
+        "run 2 (--resume) başarısız: {:?}, stderr: {}",
+        out2.status,
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let last_t1 = stdout1
+        .lines()
+        .filter_map(|l| extract_json_number(l, "t_ms"))
+        .last()
+        .expect("run 1 JSONL t_ms bulunamadı");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let first_t2 = stdout2
+        .lines()
+        .filter_map(|l| extract_json_number(l, "t_ms"))
+        .next()
+        .expect("run 2 JSONL t_ms bulunamadı");
+    assert!(
+        first_t2 > last_t1,
+        "t_ms monoton devam etmeliydi: run1 son = {}, run2 ilk = {}",
+        last_t1,
+        first_t2
+    );
+    println!(
+        "test_daemon_krtlchk2_resume_preserves_cognition: run1 son t_ms = {}, run2 ilk t_ms = {}",
+        last_t1, first_t2
+    );
 }

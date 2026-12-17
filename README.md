@@ -98,7 +98,7 @@ cargo build --release --bins
 
 ---
 
-## Roadmap (Phases 1–4)
+## Roadmap (Phases 1–5)
 
 - **Phase 1A (Implemented — `commit f38a077`):** Pure-Rust CPU/AVX2 zero-heap neural engine, 10 core modules, 6 verification experiments, Criterion benchmarks.
 - **Phase 1B (Implemented):** Soft-bounded STDP (`w_max = 20.0`), zero-heap `apply_multiplicative_scaling` for `N_CONSOLIDATE`, and 10-minute stability verification (`Exp G`, 7/7 tests PASS, `36.05 ns` single-neuron latency).
@@ -107,6 +107,7 @@ cargo build --release --bins
 - **Phase 4 (Implemented — Inside-Out Autonomy, Open Effector Tools, 2-Stage `LlmOrgan` & Shared Room):**
   - *Part 1:* Zero-heap `ContingencyTracker` + `SensoryLexicon`, plastic contextual D1/D2 matrices, BECCA `FeatureChunker`, CLARION RER `RuleTable`, STC `SynapticTagRing`, verified via `Exp H`.
   - *Part 2:* Regime-aware `HardwareGovernor` (`7.5 GB` Regime B VRAM exemption with thermal/RAM braking preserved), autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default: open filesystem navigation, `write_file`, `append_file`, `run_command`, wired to `ActionKind::SelfWrite` corollary discharge; optional `--sandbox-readonly`), pure-Rust non-blocking 2-stage OpenAI `LlmOrgan` (`LlmWorkerHandle`, `enable_thinking: false` + `json_schema`), `0600` Unix domain socket `RoomServer` + `kartol-room` (`SOCIAL_CHANNEL = 63`), and E2E mock Qwen + fast `< 1 ms` SNN offline autonomy (**20/20 tests PASS**).
+- **Phase 5 (Implemented — `KRTLCHK2` Cognitive Continuity):** Pure-Rust atomic checkpoint v2 (`KRTLCHK2`, FNV-1a checksum, `.tmp` + `sync_all()` + `rename()`) extending the `KRTLCHK1` core payload with the six Phase 4 cognitive structures; `kartol-daemon` `--checkpoint` / `--resume` lifecycle now persists and restores the full Phase 4 cognitive state (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, contextual D1/D2) with monotonic `t_ms` continuation and backward-compatible v1 loading (**4/4 tests PASS**).
 
 ---
 

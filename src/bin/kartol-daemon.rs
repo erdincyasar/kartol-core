@@ -32,7 +32,8 @@ use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
 use kartol_core::persistence::{
-    fnv1a_64, load_checkpoint, save_checkpoint_atomic, CheckpointState,
+    fnv1a_64, load_checkpoint_v2, save_checkpoint_v2_atomic, CognitiveStateMut,
+    CognitiveStateRef,
 };
 use kartol_core::plasticity::stdp_three_factor::{apply_multiplicative_scaling, ThreeFactorStdp};
 use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
@@ -209,6 +210,15 @@ fn main() -> io::Result<()> {
     let mut action_sel = ActionSelection::default();
     let mut queue = EventQueue::new(4096);
 
+    // Phase 4: Inside-Out cognition (defined before --resume so the v2 loader
+    // can bind the restored structures directly).
+    let mut lexicon = SensoryLexicon::new();
+    lexicon.bind(SOCIAL_CHANNEL, b"room:human", 0, 0);
+    let mut contingency = ContingencyTracker::new();
+    let mut chunker = FeatureChunker::new();
+    let mut rules = RuleTable::new();
+    let mut stc = SynapticTagRing::new();
+
     let total_neurons: u32 = 384;
     let mut t_offset_us = 0u64;
     let mut resumed = false;
@@ -216,7 +226,21 @@ fn main() -> io::Result<()> {
     if cfg.resume {
         if let Some(ref chk_path) = cfg.checkpoint_path {
             if chk_path.exists() {
-                match load_checkpoint(chk_path, &mut arena, &mut slabs, &mut bus, &mut dmn) {
+                match load_checkpoint_v2(
+                    chk_path,
+                    &mut arena,
+                    &mut slabs,
+                    &mut bus,
+                    &mut dmn,
+                    CognitiveStateMut {
+                        contingency: &mut contingency,
+                        lexicon: &mut lexicon,
+                        chunker: &mut chunker,
+                        rules: &mut rules,
+                        tags: &mut stc,
+                        action_selection: &mut action_sel,
+                    },
+                ) {
                     Ok(saved_t_us) => {
                         t_offset_us = saved_t_us;
                         pm.advance(t_offset_us);
@@ -274,13 +298,7 @@ fn main() -> io::Result<()> {
     let mut dmn_links = [AssocLink::default(); MAX_LINKS];
     let mut dmn_hypo = [0.0f32; 512];
 
-    // Phase 4: Inside-Out cognition, optional shared room socket & non-blocking LLM organ.
-    let mut lexicon = SensoryLexicon::new();
-    lexicon.bind(SOCIAL_CHANNEL, b"room:human", 0, 0);
-    let mut contingency = ContingencyTracker::new();
-    let mut chunker = FeatureChunker::new();
-    let mut rules = RuleTable::new();
-    let mut stc = SynapticTagRing::new();
+    // Phase 4: optional shared room socket & non-blocking LLM organ.
     let mut last_promoted_feat: Option<u16> = None;
 
     let llm_worker = cfg.llm_endpoint.as_ref().map(|ep| {
@@ -717,14 +735,22 @@ fn main() -> io::Result<()> {
         // 7) Periodic atomic checkpoint (cold path, outside hot micro-ticks).
         if let Some(ref chk_path) = cfg.checkpoint_path {
             if now_us >= next_checkpoint_us {
-                let state = CheckpointState {
-                    t_us: now_us,
-                    arena: &arena,
-                    slabs: &slabs,
-                    bus: &bus,
-                    dmn: &dmn,
-                };
-                if let Err(e) = save_checkpoint_atomic(chk_path, &state) {
+                if let Err(e) = save_checkpoint_v2_atomic(
+                    chk_path,
+                    now_us,
+                    &arena,
+                    &slabs,
+                    &bus,
+                    &dmn,
+                    CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &stc,
+                        action_selection: &action_sel,
+                    },
+                ) {
                     eprintln!("warn: periodic checkpoint save failed: {}", e);
                 }
                 next_checkpoint_us = now_us + checkpoint_period_us;
@@ -735,14 +761,23 @@ fn main() -> io::Result<()> {
     // Final atomic checkpoint on graceful shutdown (SIGINT/SIGTERM or duration).
     if let Some(ref chk_path) = cfg.checkpoint_path {
         let final_t_us = t_offset_us + start.elapsed().as_micros() as u64;
-        let state = CheckpointState {
-            t_us: final_t_us,
-            arena: &arena,
-            slabs: &slabs,
-            bus: &bus,
-            dmn: &dmn,
-        };
-        save_checkpoint_atomic(chk_path, &state)?;
+        save_checkpoint_v2_atomic(
+            chk_path,
+            final_t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            CognitiveStateRef {
+                contingency: &contingency,
+                lexicon: &lexicon,
+                chunker: &chunker,
+                rules: &rules,
+                tags: &stc,
+                action_selection: &action_sel,
+            },
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     }
 
     let _ = out.flush();
