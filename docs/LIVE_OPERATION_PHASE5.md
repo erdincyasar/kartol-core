@@ -30,8 +30,16 @@ Tam otonom mod:
   --checkpoint /tmp/kartol.chk \
   --checkpoint-secs 30 \
   --room \
-  --llm-endpoint 127.0.0.1:8080
+  --llm-endpoint 127.0.0.1:8080 \
+  --llm-model qwen4-35b \
+  --llm-api-key "$OPENAI_API_KEY"
 ```
+
+> **Görev 09:** `--llm-model` yoksa varsayılan `qwen4-35b-a3b` kullanılır (`KARTOL_LLM_MODEL` ortam
+> değişkeniyle de verilebilir). `--llm-api-key` hiç verilmezse anahtar `KARTOL_LLM_API_KEY` →
+> `OPENAI_API_KEY` sırasıyla aranır; hiçbiri yoksa istekler anahtarsız gider (llama-server/Ollama
+> uyumluluğu). Anahtar yalnızca `Authorization: Bearer` HTTP başlığına yazılır; hiçbir log, JSONL
+> çıktısı ya da hata mesajına asla sızdırılmaz. Doğrulama: `test_llm_organ_bearer_auth_header_optional`.
 
 Güvenli test modu (dosya yazma kilitli, `run_command` salt-okunur):
 

@@ -71,6 +71,8 @@ struct Config {
     socket_path: Option<PathBuf>,
     insights_path: Option<PathBuf>,
     llm_endpoint: Option<String>,
+    llm_model: Option<String>,
+    llm_api_key: Option<String>,
     social_timeout_ms: u64,
     sandbox_readonly: bool,
 }
@@ -88,6 +90,8 @@ fn parse_args() -> Config {
         socket_path: None,
         insights_path: None,
         llm_endpoint: None,
+        llm_model: None,
+        llm_api_key: None,
         social_timeout_ms: 15_000,
         sandbox_readonly: false,
     };
@@ -150,6 +154,20 @@ fn parse_args() -> Config {
                     cfg.llm_endpoint = Some(ep);
                 }
             }
+            "--llm-model" => {
+                if let Some(m) = args.next() {
+                    cfg.llm_model = Some(m);
+                }
+            }
+            "--llm-api-key" => {
+                if let Some(k) = args.next() {
+                    cfg.llm_api_key = Some(k);
+                }
+            }
+            "--help" | "-h" => {
+                print_usage();
+                std::process::exit(0);
+            }
             "--social-timeout-ms" => {
                 if let Some(v) = args.next() {
                     if let Ok(ms) = v.parse::<u64>() {
@@ -167,6 +185,27 @@ fn parse_args() -> Config {
         cfg.watch_paths.push(PathBuf::from("."));
     }
     cfg
+}
+
+fn print_usage() {
+    println!("kartol-daemon [OPTIONS]");
+    println!("  --watch <PATH>          İzlenecek dizin (birden çok kez verilebilir; varsayılan: .)");
+    println!("  --duration-secs <N>     Sonra çık (varsayılan: sonsuz)");
+    println!("  --report-ms <N>         Heartbeat aralığı (varsayılan: 1000)");
+    println!("  --log <PATH>            JSONL heartbeat dosyası (varsayılan: stdout)");
+    println!("  --checkpoint <PATH>     Checkpoint dosyası");
+    println!("  --checkpoint-secs <N>   Checkpoint periyodu (varsayılan: 60)");
+    println!("  --resume                Checkpoint'ten devam et");
+    println!("  --room                  Paylaşımlı oda sunucusunu aç");
+    println!("  --socket <PATH>         Oda Unix soket yolu");
+    println!("  --insights <PATH>       insights.jsonl yolu");
+    println!("  --llm-endpoint <HOST:PORT>  OpenAI-uyumlu LLM sunucusu (ör. 127.0.0.1:8082)");
+    println!("  --llm-model <MODEL>     Model adı (öncelik: CLI > KARTOL_LLM_MODEL > varsayılan)");
+    println!("  --llm-api-key <KEY>     Bearer API anahtarı. Güvenlik için ortam değişkeni önerilir:");
+    println!("                          KARTOL_LLM_API_KEY veya OPENAI_API_KEY (CLI > bu ikisi > yok);");
+    println!("                          anahtar değeri hiçbir log/JSONL çıktısına yazılmaz.");
+    println!("  --social-timeout-ms <N> Oda sosyal zaman aşımı (varsayılan: 15000)");
+    println!("  --sandbox-readonly      LLM araç politikasını salt-okunur yap");
 }
 
 fn main() -> io::Result<()> {
@@ -305,6 +344,42 @@ fn main() -> io::Result<()> {
     let llm_worker = cfg.llm_endpoint.as_ref().map(|ep| {
         let mut lcfg = LlmConfig::default();
         lcfg.endpoint = ep.clone();
+        // Model önceliği: --llm-model > KARTOL_LLM_MODEL > varsayılan.
+        let model = cfg
+            .llm_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("KARTOL_LLM_MODEL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(m) = model {
+            lcfg.model = m;
+        }
+        // API anahtarı önceliği: --llm-api-key > KARTOL_LLM_API_KEY > OPENAI_API_KEY > None.
+        // Güvenlik: anahtar değeri hiçbir log/JSONL çıktısına yazılmaz.
+        lcfg.api_key = cfg
+            .llm_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("KARTOL_LLM_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
         lcfg.tool_policy = if cfg.sandbox_readonly {
             ToolPolicy::ReadOnlyJailed
         } else {

@@ -31,13 +31,21 @@ cargo build --release --bins
   --checkpoint-secs 60 \
   --resume \
   --room \
-  --llm-endpoint 127.0.0.1:8080
+  --llm-endpoint 127.0.0.1:8080 \
+  --llm-model qwen4-35b \
+  --llm-api-key "$OPENAI_API_KEY"   # ya da KARTOL_LLM_API_KEY / OPENAI_API_KEY ortam değişkeni
 
 # In another terminal, join the shared room (SOCIAL_CHANNEL = 63)
 # Interactive REPL: /status (tail of insights.jsonl), /quit
 # Auto-reconnects to the daemon socket every 1 s if it restarts (--reconnect-retries N)
 ./target/release/kartol-room
 ```
+
+> **Görev 09 (LLM auth/model):** `--llm-model` verilmezse varsayılan `qwen4-35b-a3b` kullanılır.
+> `--llm-api-key` hiç verilmezse anahtar `KARTOL_LLM_API_KEY` → `OPENAI_API_KEY` sırasıyla denenir;
+> hiçbiri yoksa istekler anahtarsız gider (llama-server/Ollama uyumluluğu). Anahtar yalnızca
+> `Authorization: Bearer` başlığına yazılır; hiçbir log, JSONL çıktısı ya da hata mesajına
+> sızdırılmaz. Ayrıntı: `docs/LIVE_OPERATION_PHASE5.md`.
 
 ---
 

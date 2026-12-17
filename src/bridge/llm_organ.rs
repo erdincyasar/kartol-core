@@ -29,6 +29,11 @@ pub struct LlmConfig {
     pub wall_timeout: Duration,
     pub http_timeout: Duration,
     pub tool_policy: ToolPolicy,
+    /// Optional OpenAI-compatible API key. When `Some` (and non-blank), an
+    /// `Authorization: Bearer <key>` header is sent with every chat request.
+    /// When `None`/blank the header is omitted entirely (keyless local
+    /// llama-server / Ollama keep working). Never log this value.
+    pub api_key: Option<String>,
 }
 
 impl Default for LlmConfig {
@@ -41,6 +46,7 @@ impl Default for LlmConfig {
             wall_timeout: Duration::from_secs(90),
             http_timeout: Duration::from_secs(30),
             tool_policy: ToolPolicy::Autonomous,
+            api_key: None,
         }
     }
 }
@@ -152,6 +158,7 @@ impl LlmOrgan {
                 &self.config.endpoint,
                 &body,
                 self.config.http_timeout,
+                self.config.api_key.as_deref(),
             ) {
                 Ok(s) => s,
                 Err(e) => return LlmOutcome::Offline(e.to_string()),
@@ -181,6 +188,7 @@ impl LlmOrgan {
             &self.config.endpoint,
             &stage_b_body,
             self.config.http_timeout,
+            self.config.api_key.as_deref(),
         ) {
             Ok(s) => s,
             Err(e) => return LlmOutcome::Offline(e.to_string()),
@@ -341,10 +349,16 @@ pub fn sanitize_llm_json_payload(raw: &str) -> &str {
 /// `timeout` is applied as both read and write timeout; the TCP connect phase
 /// uses a fixed 2 s budget (matches `LlmConfig` default `connect_timeout_ms`)
 /// so an unreachable endpoint fails fast without stalling the SNN poll loop.
+///
+/// `api_key`: when `Some` and non-blank after trim, an `Authorization: Bearer`
+/// header is attached (OpenAI-compatible auth, e.g. `llama-server --api-key`).
+/// When `None`/blank the header is omitted entirely. The key must never be
+/// logged by callers.
 pub fn post_chat_completions(
     endpoint: &str,
     body: &str,
     timeout: Duration,
+    api_key: Option<&str>,
 ) -> io::Result<String> {
     let mut addrs = endpoint.to_socket_addrs()?;
     let addr = addrs
@@ -355,9 +369,15 @@ pub fn post_chat_completions(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    let auth_header = api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| format!("Authorization: Bearer {}\r\n", k))
+        .unwrap_or_default();
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         endpoint,
+        auth_header,
         body.len(),
         body
     );

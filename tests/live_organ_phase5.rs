@@ -381,3 +381,156 @@ fn test_kartol_room_resends_message_after_reconnect() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+/// Spawn a mock server that captures the raw request text of each of `conns`
+/// connections and replies with `response`. Returns the address and a channel
+/// receiver yielding one raw request string per connection.
+fn spawn_capture_server(response: String, conns: usize) -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    thread::spawn(move || {
+        for _ in 0..conns {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let split = loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break None,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos);
+                        }
+                    }
+                    Err(_) => break None,
+                }
+            };
+            if let Some(pos) = split {
+                let clen: usize = String::from_utf8_lossy(&buf[..pos])
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let have = buf.len().saturating_sub(pos + 4);
+                let mut remaining = clen.saturating_sub(have);
+                while remaining > 0 {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => remaining -= n.min(remaining),
+                        Err(_) => break,
+                    }
+                }
+            }
+            let raw = String::from_utf8_lossy(&buf).to_string();
+            let _ = tx.send(raw);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (addr, rx)
+}
+
+/// Drain all requests captured so far (non-blocking after a short wait).
+fn drain_captured(rx: &std::sync::mpsc::Receiver<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(r) = rx.recv_timeout(Duration::from_millis(300)) {
+        out.push(r);
+    }
+    out
+}
+
+#[test]
+fn test_llm_organ_bearer_auth_header_optional() {
+    let verdict_content =
+        "{\"verdict\":\"SUPPORTED\",\"confidence\":0.9,\"utterance\":\"ok\",\"evidence_summary\":\"ok\"}";
+    // 2 runs x 2 requests (Stage A + Stage B) = 4 captured connections.
+    let (addr, rx) = spawn_capture_server(http_200_response(verdict_content), 4);
+    let dir = temp_dir("bearer_auth");
+
+    // --- Case 1: api_key set -> Authorization: Bearer header must be present.
+    let mut cfg = LlmConfig::default();
+    cfg.endpoint = addr.clone();
+    cfg.api_key = Some("sk-test-secret".to_string());
+    cfg.http_timeout = Duration::from_secs(5);
+    let mut organ = LlmOrgan::new(cfg);
+    let mut broker = HostToolBroker::new(&dir, "bearer_auth_test".to_string()).unwrap();
+    let outcome = organ.run_session(&mut broker, "{\"t_us\":1}", None);
+    assert!(
+        matches!(outcome, LlmOutcome::Completed(_)),
+        "expected Completed with Bearer auth, got {:?}",
+        outcome
+    );
+    let reqs = drain_captured(&rx);
+    assert_eq!(reqs.len(), 2, "Stage A + Stage B istekleri bekleniyordu");
+    assert!(
+        reqs.iter()
+            .all(|r| r.contains("Authorization: Bearer sk-test-secret")),
+        "Bearer başlığı her iki istekte de bulunmalıydı: {:?}",
+        reqs
+    );
+
+    // --- Case 2: api_key None -> no Authorization header at all.
+    let mut cfg2 = LlmConfig::default();
+    cfg2.endpoint = addr.clone();
+    cfg2.api_key = None;
+    cfg2.http_timeout = Duration::from_secs(5);
+    let mut organ2 = LlmOrgan::new(cfg2);
+    let mut broker2 = HostToolBroker::new(&dir, "bearer_auth_test2".to_string()).unwrap();
+    let outcome2 = organ2.run_session(&mut broker2, "{\"t_us\":1}", None);
+    assert!(
+        matches!(outcome2, LlmOutcome::Completed(_)),
+        "expected Completed without Bearer auth, got {:?}",
+        outcome2
+    );
+    let reqs2 = drain_captured(&rx);
+    assert_eq!(reqs2.len(), 2, "Stage A + Stage B istekleri bekleniyordu");
+    assert!(
+        reqs2.iter().all(|r| !r.contains("Authorization:")),
+        "api_key None iken Authorization başlığı gönderilmemeliydi: {:?}",
+        reqs2
+    );
+
+    println!(
+        "[BEARER-AUTH] anahtarlı istekte Bearer başlığı doğrulandı, anahtarsızda yok"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_daemon_llm_model_and_env_api_key_no_leak() {
+    let dir = temp_dir("model_env_key");
+    let bin = env!("CARGO_BIN_EXE_kartol-daemon");
+    let out = std::process::Command::new(bin)
+        .arg("--watch")
+        .arg(&dir)
+        .arg("--duration-secs")
+        .arg("1")
+        .arg("--report-ms")
+        .arg("500")
+        .arg("--llm-model")
+        .arg("qwen4-35b")
+        .env("OPENAI_API_KEY", "sk-never-leak-999")
+        .env_remove("KARTOL_LLM_API_KEY")
+        .output()
+        .expect("kartol-daemon başlatılamadı");
+    assert!(
+        out.status.success(),
+        "daemon exit 0 vermedi: {:?}",
+        out.status
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !combined.contains("sk-never-leak-999"),
+        "OPENAI_API_KEY değeri stdout/stderr'de sızmış!"
+    );
+    println!("[DAEMON-NOLEAK] exit 0, ortam anahtarı çıktıda geçmiyor");
+    let _ = std::fs::remove_dir_all(&dir);
+}
