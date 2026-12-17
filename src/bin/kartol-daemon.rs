@@ -17,7 +17,7 @@ use kartol_core::arena::neuron_arena::{
     NeuronArena, REGION_ACTION, REGION_ASSOCIATIVE, REGION_HOMEOSTATIC, REGION_SENSORY,
 };
 use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
-use kartol_core::bridge::{LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, VerdictKind};
+use kartol_core::bridge::{LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, ToolPolicy, VerdictKind};
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, FeatureChunker, RuleTable,
     SensoryLexicon, SynapticTagRing,
@@ -70,6 +70,7 @@ struct Config {
     insights_path: Option<PathBuf>,
     llm_endpoint: Option<String>,
     social_timeout_ms: u64,
+    sandbox_readonly: bool,
 }
 
 fn parse_args() -> Config {
@@ -86,6 +87,7 @@ fn parse_args() -> Config {
         insights_path: None,
         llm_endpoint: None,
         social_timeout_ms: 15_000,
+        sandbox_readonly: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -152,6 +154,9 @@ fn parse_args() -> Config {
                         cfg.social_timeout_ms = ms.max(500);
                     }
                 }
+            }
+            "--sandbox-readonly" => {
+                cfg.sandbox_readonly = true;
             }
             _ => {}
         }
@@ -281,6 +286,11 @@ fn main() -> io::Result<()> {
     let llm_worker = cfg.llm_endpoint.as_ref().map(|ep| {
         let mut lcfg = LlmConfig::default();
         lcfg.endpoint = ep.clone();
+        lcfg.tool_policy = if cfg.sandbox_readonly {
+            ToolPolicy::ReadOnlyJailed
+        } else {
+            ToolPolicy::Autonomous
+        };
         LlmWorkerHandle::spawn(lcfg, cfg.watch_paths[0].clone())
     });
     let mut room_events_buf: Vec<RoomInbound> = Vec::with_capacity(16);
@@ -412,6 +422,9 @@ fn main() -> io::Result<()> {
                 llm_busy = false;
                 governor.set_regime_b_active(false);
                 if let LlmOutcome::Completed(v) = resp.outcome {
+                    if v.self_actions_made > 0 {
+                        contingency.record_action(ActionKind::SelfWrite, now_us);
+                    }
                     // Attentional prior (gamma_llm <= 0.25); full credit waits for world/social feedback.
                     bus.acetylcholine = (bus.acetylcholine + 0.15).min(1.0);
                     if v.verdict == VerdictKind::Supported {

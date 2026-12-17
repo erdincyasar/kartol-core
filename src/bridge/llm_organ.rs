@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::bridge::tool_broker::{
     extract_json_str, parse_json_string_at, tools_schema_json, truncate_utf8, HostToolBroker,
+    ToolPolicy,
 };
 
 /// Configuration and circuit-breaker limits for `LlmOrgan`.
@@ -27,6 +28,7 @@ pub struct LlmConfig {
     pub max_tool_steps: usize,
     pub wall_timeout: Duration,
     pub http_timeout: Duration,
+    pub tool_policy: ToolPolicy,
 }
 
 impl Default for LlmConfig {
@@ -35,9 +37,10 @@ impl Default for LlmConfig {
             endpoint: "127.0.0.1:8080".to_string(),
             model: "qwen4-35b-a3b".to_string(),
             daily_budget: 50,
-            max_tool_steps: 3,
+            max_tool_steps: 6,
             wall_timeout: Duration::from_secs(90),
             http_timeout: Duration::from_secs(30),
+            tool_policy: ToolPolicy::Autonomous,
         }
     }
 }
@@ -76,6 +79,7 @@ pub struct LlmVerdict {
     pub utterance: String,
     pub evidence_summary: String,
     pub tool_calls_made: usize,
+    pub self_actions_made: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -122,7 +126,10 @@ impl LlmOrgan {
         }
 
         let session_start = Instant::now();
-        let system_prompt = "You are the external language and code-inspection organ for the autonomous SNN cognitive core kartol-core. You are NOT the controller. Use the read-only tools when you need to verify files or telemetry mentioned in the epistemic packet. In your final response, keep utterance natural, honest, concise, and in Turkish.";
+        let system_prompt = match self.config.tool_policy {
+            ToolPolicy::Autonomous => "You are the external language, perception, and hands organ of the autonomous SNN cognitive core kartol-core. You are NOT the controller; the SNN core summons you and observes the world through contingency. You have open filesystem and shell tool access (list_dir, read_file_slice, search_code, write_file, append_file, run_command, read_telemetry_summary) bounded only by OS user permissions. Explore, verify, create, or execute what is genuinely needed, and keep your final utterance natural, honest, concise, and in Turkish.",
+            ToolPolicy::ReadOnlyJailed => "You are the external language and code-inspection organ for the autonomous SNN cognitive core kartol-core. You are NOT the controller. Use the read-only tools when you need to verify files or telemetry mentioned in the epistemic packet. In your final response, keep utterance natural, honest, concise, and in Turkish.",
+        };
 
         let mut user_content = String::with_capacity(epistemic_packet_json.len() + 256);
         let _ = write!(user_content, "EPISTEMIC_STATE={}", epistemic_packet_json);
@@ -140,7 +147,7 @@ impl LlmOrgan {
             if session_start.elapsed() >= self.config.wall_timeout {
                 break;
             }
-            let body = build_stage_a_body(&self.config.model, &messages);
+            let body = build_stage_a_body(&self.config.model, &messages, self.config.tool_policy);
             let resp_json = match post_chat_completions(
                 &self.config.endpoint,
                 &body,
@@ -215,6 +222,7 @@ impl LlmOrgan {
             utterance,
             evidence_summary,
             tool_calls_made,
+            self_actions_made: broker.write_or_exec_count,
         })
     }
 }
@@ -246,9 +254,11 @@ impl LlmWorkerHandle {
         let (tx_resp, rx_resp) = mpsc::sync_channel::<LlmResponse>(4);
 
         thread::spawn(move || {
+            let policy = config.tool_policy;
             let mut organ = LlmOrgan::new(config);
             while let Ok(req) = rx_req.recv() {
-                let outcome = match HostToolBroker::new(&root_dir, req.telemetry_summary) {
+                let outcome =
+                    match HostToolBroker::new_with_policy(&root_dir, req.telemetry_summary, policy) {
                     Ok(mut broker) => organ.run_session(
                         &mut broker,
                         &req.epistemic_packet_json,
@@ -461,7 +471,7 @@ fn format_assistant_tool_calls_msg(calls: &[ParsedToolCall]) -> String {
     out
 }
 
-fn build_stage_a_body(model: &str, messages: &[String]) -> String {
+fn build_stage_a_body(model: &str, messages: &[String], policy: ToolPolicy) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("{\"model\":\"");
     push_escaped(&mut out, model);
@@ -473,7 +483,7 @@ fn build_stage_a_body(model: &str, messages: &[String]) -> String {
         out.push_str(m);
     }
     out.push_str("],\"tools\":");
-    out.push_str(tools_schema_json());
+    out.push_str(tools_schema_json(policy));
     out.push_str(",\"tool_choice\":\"auto\",\"max_tokens\":512}");
     out
 }

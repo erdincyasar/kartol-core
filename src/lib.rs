@@ -48,6 +48,6 @@ pub use cognition::{
 };
 pub use bridge::{
     HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,
-    LlmWorkerHandle, VerdictKind,
+    LlmWorkerHandle, ToolPolicy, VerdictKind,
 };
 pub use ipc::{default_socket_path, RoomInbound, RoomServer, SOCIAL_CHANNEL};

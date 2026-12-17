@@ -85,7 +85,7 @@ An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both a
 | **P1** | Dynamic NVML GPU telemetry feed (`NvmlObserver`) + `HardwareGovernor::can_enter_regime_b` | **Implemented (3.2)** | `src/sensory/nvml_observer.rs`, `src/governor/mod.rs` |
 | **P2** | Child-process `kartol-gpu-worker` & `RegimeManager` VRAM handoff (50-handover `0 MiB` delta verified) | **Implemented (3.2)** | `src/bin/kartol-gpu-worker.rs`, `src/regime/mod.rs` |
 | **P2** | Regime-aware `HardwareGovernor` (`7.5 GB` Regime B VRAM thermal-only exemption) | **Implemented (4.2)** | `src/governor/mod.rs`, `src/regime/mod.rs` |
-| **P2** | Jailed read-only `HostToolBroker`, non-blocking 2-stage `LlmOrgan`, `0600` Unix room socket (`kartol-room`) | **Implemented (4.2)** | `src/bridge/`, `src/ipc/`, `src/bin/kartol-room.rs` |
+| **P2** | Autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default: `write_file`/`append_file`/`run_command`, optional `--sandbox-readonly`), non-blocking 2-stage `LlmOrgan`, `0600` Unix room socket (`kartol-room`) | **Implemented (4.2)** | `src/bridge/`, `src/ipc/`, `src/bin/kartol-room.rs` |
 | **P2** | Inside-Out `ContingencyTracker`, BECCA `FeatureChunker`, CLARION RER `RuleTable`, STC `SynapticTagRing` | **Implemented (4.1)** | `src/cognition/` |
 
 ---
@@ -99,7 +99,7 @@ An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both a
 | **Gate 2** | Gate 1B | Live `/proc` + `inotify` storm test (`1000 -> 32` coalesced, `20/20` Control & Reward lossless) + `kartol-daemon` JSONL & `SIGTERM` shutdown (11/11 PASS) | **PASSED (`8824d5c`)** |
 | **Gate 3.1** | Gate 2 | Atomic binary checkpoint (`< 1000 ms` load: measured `58 ms`), 1-byte corruption guard, daemon `--checkpoint`/`--resume` lifecycle (13/13 PASS) | **PASSED (`318eaa3`)** |
 | **Gate 3.2** | Gate 3.1 | Dynamic NVML (`8188 MiB` RTX 4060, `7805 MiB` free) + 50 consecutive Regime A $\leftrightarrow$ B CUDA handovers (`after_5 = 7805 MiB`, `after_50 = 7805 MiB`, **`delta = 0 MiB`**, 0 zombies; 15/15 PASS) | **PASSED** |
-| **Gate 4** | Gate 3.2 | Inside-Out Contingency (`Exp H` PASS), jailed `HostToolBroker` + symlink block, `7.55 GB` Regime B VRAM exemption + `93 C` thermal brake, non-blocking 2-stage `LlmOrgan` + `0600` `kartol-room` E2E & `< 1 ms` SNN offline autonomy lock (**20/20 PASS**) | **PASSED** |
+| **Gate 4** | Gate 3.2 | Inside-Out Contingency (`Exp H` PASS), autonomous `HostToolBroker` (`write_file`/`append_file`/`run_command` + optional sandbox), `7.55 GB` Regime B VRAM exemption + `93 C` thermal brake, non-blocking 2-stage `LlmOrgan` + `0600` `kartol-room` E2E & `< 1 ms` SNN offline autonomy lock (**20/20 PASS**) | **PASSED** |
 
 ---
 

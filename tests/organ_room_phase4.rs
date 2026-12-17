@@ -1,6 +1,6 @@
-//! KARTOL-CC v2.4 Faz 4 (Parça 2/2) — Salt-okunur `HostToolBroker`,
-//! Rejim B 7.5 GB VRAM + termal fren kapısı, bloklamasız 2 aşamalı
-//! `LlmOrgan` + `kartol-room` uçtan uca entegrasyon testleri.
+//! KARTOL-CC v2.4 Faz 4 (Parça 2/2) — Tam otonom `HostToolBroker` (`Autonomous`
+//! varsayılan + opsiyonel `ReadOnlyJailed`), Rejim B 7.5 GB VRAM + termal fren
+//! kapısı, bloklamasız 2 aşamalı `LlmOrgan` + `kartol-room` testleri.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kartol_core::bridge::{HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome};
+use kartol_core::bridge::{HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, ToolPolicy};
 use kartol_core::governor::{HardwareGovernor, SafetyMachine};
 use kartol_core::sensory::GpuMetrics;
 
@@ -23,55 +23,86 @@ fn unique_tag(prefix: &str) -> String {
 }
 
 #[test]
-fn test_host_tool_broker_jail_and_budget() {
-    let root = std::env::temp_dir().join(unique_tag("krtl_jail_root"));
-    let outside = std::env::temp_dir().join(unique_tag("krtl_jail_outside"));
+fn test_host_tool_broker_autonomous_and_optional_sandbox() {
+    let root = std::env::temp_dir().join(unique_tag("krtl_auto_root"));
+    let outside = std::env::temp_dir().join(unique_tag("krtl_auto_outside"));
+    let outside_name = outside.file_name().unwrap().to_string_lossy().into_owned();
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&outside).unwrap();
 
     fs::write(root.join("hello.rs"), "fn alpha() {}\nfn beta_signal() {}\n").unwrap();
-    let secret_outside = outside.join("secret.txt");
-    fs::write(&secret_outside, "TOP_SECRET_OUTSIDE\n").unwrap();
-    symlink(&secret_outside, root.join("escape_link.txt")).unwrap();
+    let outside_file = outside.join("secret.txt");
+    fs::write(&outside_file, "OPEN_WORLD_SIGNAL\n").unwrap();
+    symlink(&outside_file, root.join("link_outside.txt")).unwrap();
 
-    let mut broker = HostToolBroker::new(&root, "firing_hz=2.10,state=Healthy".to_string())
-        .expect("HostToolBroker init failed");
+    // 1) Default ToolPolicy::Autonomous: full open navigation, write_file, append_file, run_command.
+    let mut auto_broker = HostToolBroker::new(&root, "firing_hz=2.10,state=Healthy".to_string())
+        .expect("Autonomous HostToolBroker init failed");
+    assert_eq!(auto_broker.policy(), ToolPolicy::Autonomous);
 
-    let ls = broker.execute_tool("list_dir", "{}");
-    assert!(ls.contains("hello.rs"), "list_dir missing hello.rs: {}", ls);
-
-    let slice = broker.execute_tool(
+    let ls = auto_broker.execute_tool("list_dir", "{}");
+    assert!(ls.contains("hello.rs"));
+    let slice = auto_broker.execute_tool(
         "read_file_slice",
         r#"{"path":"hello.rs","start_line":1,"max_lines":10}"#,
     );
-    assert!(slice.contains("beta_signal"), "read_file_slice mismatch: {}", slice);
-
-    let search = broker.execute_tool("search_code", r#"{"pattern":"beta_signal"}"#);
-    assert!(search.contains("hello.rs:2:"), "search_code mismatch: {}", search);
-
-    let tel = broker.execute_tool("read_telemetry_summary", "{}");
+    assert!(slice.contains("beta_signal"));
+    let search = auto_broker.execute_tool("search_code", r#"{"pattern":"beta_signal"}"#);
+    assert!(search.contains("hello.rs:2:"));
+    let tel = auto_broker.execute_tool("read_telemetry_summary", "{}");
     assert!(tel.contains("firing_hz=2.10"));
 
-    // Path traversal (../) rejection
-    let trav = broker.execute_tool("read_file_slice", r#"{"path":"../"}"#);
-    assert!(trav.contains("escapes root jail"), "traversal not blocked: {}", trav);
-
-    // Symlink escape rejection
-    let sym = broker.execute_tool("read_file_slice", r#"{"path":"escape_link.txt"}"#);
-    assert!(sym.contains("escapes root jail"), "symlink escape not blocked: {}", sym);
-
-    // search_code must also skip symlinks pointing outside root
-    let sym_search = broker.execute_tool("search_code", r#"{"pattern":"TOP_SECRET_OUTSIDE"}"#);
-    assert!(
-        !sym_search.contains("TOP_SECRET_OUTSIDE"),
-        "search_code leaked external symlink target: {}",
-        sym_search
+    // Open navigation outside cwd via ../ and symlink works seamlessly.
+    let sibling_rel = format!("../{}/secret.txt", outside_name);
+    let sibling_read = auto_broker.execute_tool(
+        "read_file_slice",
+        &format!(r#"{{"path":"{}","start_line":1,"max_lines":5}}"#, sibling_rel),
     );
+    assert!(sibling_read.contains("OPEN_WORLD_SIGNAL"), "autonomous ../ read failed: {}", sibling_read);
+    let link_read = auto_broker.execute_tool(
+        "read_file_slice",
+        r#"{"path":"link_outside.txt","start_line":1,"max_lines":5}"#,
+    );
+    assert!(link_read.contains("OPEN_WORLD_SIGNAL"), "autonomous symlink read failed: {}", link_read);
 
-    // Unknown/write tool rejection
-    let bad = broker.execute_tool("write_file", r#"{"path":"x"}"#);
-    assert!(bad.contains("unknown or forbidden"));
-    assert!(broker.used_bytes > 0);
+    // write_file + append_file + run_command
+    let wr = auto_broker.execute_tool(
+        "write_file",
+        r#"{"path":"created/note.txt","content":"first_line\n"}"#,
+    );
+    assert!(wr.starts_with("ok: wrote"), "write_file failed: {}", wr);
+    let ap = auto_broker.execute_tool(
+        "append_file",
+        r#"{"path":"created/note.txt","content":"second_line\n"}"#,
+    );
+    assert!(ap.starts_with("ok: appended"), "append_file failed: {}", ap);
+    let verify_wr = auto_broker.execute_tool(
+        "read_file_slice",
+        r#"{"path":"created/note.txt","start_line":1,"max_lines":10}"#,
+    );
+    assert!(verify_wr.contains("first_line") && verify_wr.contains("second_line"));
+
+    let cmd = auto_broker.execute_tool("run_command", r#"{"command":"echo kartol-autonomous-hands"}"#);
+    assert!(cmd.contains("exit_code=0") && cmd.contains("kartol-autonomous-hands"), "run_command failed: {}", cmd);
+    assert_eq!(auto_broker.write_or_exec_count, 3);
+
+    // 2) Explicit ToolPolicy::ReadOnlyJailed (--sandbox-readonly) still blocks escape & writes.
+    let mut jailed = HostToolBroker::new_with_policy(
+        &root,
+        "sandbox".to_string(),
+        ToolPolicy::ReadOnlyJailed,
+    )
+    .unwrap();
+    let trav = jailed.execute_tool("read_file_slice", r#"{"path":"../"}"#);
+    assert!(trav.contains("escapes root jail"), "sandbox traversal not blocked: {}", trav);
+    let sym = jailed.execute_tool("read_file_slice", r#"{"path":"link_outside.txt"}"#);
+    assert!(sym.contains("escapes root jail"), "sandbox symlink not blocked: {}", sym);
+    let sym_search = jailed.execute_tool("search_code", r#"{"pattern":"OPEN_WORLD_SIGNAL"}"#);
+    assert!(!sym_search.contains("OPEN_WORLD_SIGNAL"));
+    let wr_denied = jailed.execute_tool("write_file", r#"{"path":"x.txt","content":"y"}"#);
+    assert!(wr_denied.contains("ReadOnlyJailed"));
+    let cmd_denied = jailed.execute_tool("run_command", r#"{"command":"echo no"}"#);
+    assert!(cmd_denied.contains("ReadOnlyJailed"));
 
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&outside);
@@ -198,10 +229,12 @@ fn test_end_to_end_mock_qwen_tool_loop_room_socket_and_offline_autonomy() {
     let dir_for_assert = dir.clone();
 
     let server_handle = thread::spawn(move || {
-        // Request 1 (Stage A): return a tool call to read note.txt.
+        // Request 1 (Stage A): verify autonomous tools (write_file + run_command) are advertised, then request read_file_slice.
         let mut s1 = accept_timeout(&listener, Duration::from_secs(6));
         let req1 = read_http_request(&mut s1);
         assert!(req1.contains("\"tools\""), "Stage A missing tools: {}", req1);
+        assert!(req1.contains("\"write_file\""), "Stage A missing autonomous write_file tool: {}", req1);
+        assert!(req1.contains("\"run_command\""), "Stage A missing autonomous run_command tool: {}", req1);
         assert!(req1.contains("note.txt") || req1.contains("Merhaba") || req1.contains("EPISTEMIC_STATE"));
         write_http_ok(
             s1,

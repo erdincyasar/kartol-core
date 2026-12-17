@@ -1,65 +1,122 @@
-//! Read-only host tool broker jailed inside a canonical root directory.
+//! Host tool broker providing perception and motor effectors (`list_dir`,
+//! `read_file_slice`, `search_code`, `read_telemetry_summary`, `write_file`,
+//! `append_file`, `run_command`).
 //!
-//! No write or shell execution tools exist. Every path argument (including
-//! symlinks traversed during `search_code`) is checked via `fs::canonicalize`
-//! against `canon_root`. Session evidence is capped at 64 KiB.
+//! Defaults to [`ToolPolicy::Autonomous`] so `kartol-core` operates as a full
+//! autonomous agent bounded only by standard Linux OS user permissions.
+//! An explicit [`ToolPolicy::ReadOnlyJailed`] mode (`--sandbox-readonly`) is
+//! also supported for untrusted/sandboxed runs.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Maximum total evidence bytes handed back to the LLM per session (64 KiB).
 pub const MAX_SESSION_EVIDENCE_BYTES: usize = 65_536;
 /// Maximum bytes returned by a single tool invocation (8 KiB).
 pub const MAX_SINGLE_TOOL_BYTES: usize = 8_192;
 
-/// Read-only host tool broker enforcing canonical root jail and byte budgets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolPolicy {
+    Autonomous,
+    ReadOnlyJailed,
+}
+
+/// Host tool broker managing filesystem and shell effectors with bounded outputs.
 pub struct HostToolBroker {
-    canon_root: PathBuf,
+    cwd: PathBuf,
+    policy: ToolPolicy,
     pub used_bytes: usize,
+    pub write_or_exec_count: usize,
     telemetry_summary: String,
 }
 
 impl HostToolBroker {
-    pub fn new(root: &Path, telemetry_summary: String) -> io::Result<Self> {
-        let canon_root = fs::canonicalize(root)?;
+    /// Create a broker in [`ToolPolicy::Autonomous`] mode anchored at `cwd`.
+    pub fn new(cwd: &Path, telemetry_summary: String) -> io::Result<Self> {
+        Self::new_with_policy(cwd, telemetry_summary, ToolPolicy::Autonomous)
+    }
+
+    pub fn new_with_policy(
+        cwd: &Path,
+        telemetry_summary: String,
+        policy: ToolPolicy,
+    ) -> io::Result<Self> {
+        let canon_cwd = fs::canonicalize(cwd)?;
         Ok(HostToolBroker {
-            canon_root,
+            cwd: canon_cwd,
+            policy,
             used_bytes: 0,
+            write_or_exec_count: 0,
             telemetry_summary,
         })
     }
 
+    #[inline]
     pub fn root(&self) -> &Path {
-        &self.canon_root
+        &self.cwd
     }
 
-    /// Resolve `rel` strictly inside `self.canon_root`, rejecting traversal or escaping symlinks.
-    pub fn resolve_jailed(&self, rel: &str) -> Result<PathBuf, String> {
+    #[inline]
+    pub fn policy(&self) -> ToolPolicy {
+        self.policy
+    }
+
+    /// Resolve a user/tool path under the active `ToolPolicy`.
+    pub fn resolve_path(&self, rel: &str, must_exist: bool) -> Result<PathBuf, String> {
         if rel.contains('\0') {
             return Err("error: invalid NUL byte in path".to_string());
         }
         let trimmed = rel.trim();
-        let candidate = if trimmed.is_empty() || trimmed == "." {
-            self.canon_root.clone()
+        let expanded = if self.policy == ToolPolicy::Autonomous
+            && (trimmed == "~" || trimmed.starts_with("~/"))
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            if trimmed == "~" {
+                PathBuf::from(home)
+            } else {
+                PathBuf::from(home).join(&trimmed[2..])
+            }
+        } else if trimmed.is_empty() || trimmed == "." {
+            self.cwd.clone()
         } else {
             let p = Path::new(trimmed);
             if p.is_absolute() {
                 p.to_path_buf()
             } else {
-                self.canon_root.join(p)
+                self.cwd.join(p)
             }
         };
-        let canon = fs::canonicalize(&candidate)
-            .map_err(|e| format!("error: cannot access '{}': {}", trimmed, e))?;
-        if !canon.starts_with(&self.canon_root) {
-            return Err("error: path escapes root jail".to_string());
+
+        match self.policy {
+            ToolPolicy::ReadOnlyJailed => {
+                let canon = fs::canonicalize(&expanded)
+                    .map_err(|e| format!("error: cannot access '{}': {}", trimmed, e))?;
+                if !canon.starts_with(&self.cwd) {
+                    return Err("error: path escapes root jail".to_string());
+                }
+                Ok(canon)
+            }
+            ToolPolicy::Autonomous => {
+                if must_exist {
+                    fs::canonicalize(&expanded)
+                        .map_err(|e| format!("error: cannot access '{}': {}", trimmed, e))
+                } else {
+                    Ok(expanded)
+                }
+            }
         }
-        Ok(canon)
     }
 
-    /// Execute one read-only tool call and return bounded UTF-8 text evidence.
+    /// Keep backward-compatible alias checking strict jail resolution.
+    pub fn resolve_jailed(&self, rel: &str) -> Result<PathBuf, String> {
+        self.resolve_path(rel, true)
+    }
+
+    /// Execute one tool call and return bounded UTF-8 text evidence.
     pub fn execute_tool(&mut self, name: &str, args_json: &str) -> String {
         let remaining = MAX_SESSION_EVIDENCE_BYTES.saturating_sub(self.used_bytes);
         if remaining == 0 {
@@ -92,6 +149,42 @@ impl HostToolBroker {
                 self.tool_search_code(&rel, &pattern)
             }
             "read_telemetry_summary" => self.telemetry_summary.clone(),
+            "write_file" | "append_file" | "run_command"
+                if self.policy == ToolPolicy::ReadOnlyJailed =>
+            {
+                "error: tool disabled in ReadOnlyJailed mode".to_string()
+            }
+            "write_file" => {
+                let Some(rel) = extract_json_str(args_json, "path") else {
+                    return "error: missing required 'path'".to_string();
+                };
+                let Some(content) = extract_json_str(args_json, "content") else {
+                    return "error: missing required 'content'".to_string();
+                };
+                self.tool_write_file(&rel, &content, false)
+            }
+            "append_file" => {
+                let Some(rel) = extract_json_str(args_json, "path") else {
+                    return "error: missing required 'path'".to_string();
+                };
+                let Some(content) = extract_json_str(args_json, "content") else {
+                    return "error: missing required 'content'".to_string();
+                };
+                self.tool_write_file(&rel, &content, true)
+            }
+            "run_command" => {
+                let Some(command) = extract_json_str(args_json, "command") else {
+                    return "error: missing required 'command'".to_string();
+                };
+                if command.trim().is_empty() {
+                    return "error: empty 'command'".to_string();
+                }
+                let cwd = extract_json_str(args_json, "cwd").unwrap_or_else(|| ".".to_string());
+                let timeout_secs = extract_json_u64(args_json, "timeout_secs")
+                    .unwrap_or(15)
+                    .clamp(1, 60);
+                self.tool_run_command(&command, &cwd, timeout_secs)
+            }
             _ => "error: unknown or forbidden tool".to_string(),
         };
 
@@ -102,7 +195,7 @@ impl HostToolBroker {
     }
 
     fn tool_list_dir(&self, rel: &str) -> String {
-        let dir = match self.resolve_jailed(rel) {
+        let dir = match self.resolve_path(rel, true) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -114,12 +207,14 @@ impl HostToolBroker {
         let mut items: Vec<(String, bool, u64)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Ok(canon) = fs::canonicalize(&path) {
-                if !canon.starts_with(&self.canon_root) {
+            if self.policy == ToolPolicy::ReadOnlyJailed {
+                if let Ok(canon) = fs::canonicalize(&path) {
+                    if !canon.starts_with(&self.cwd) {
+                        continue;
+                    }
+                } else {
                     continue;
                 }
-            } else {
-                continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Ok(meta) = entry.metadata() {
@@ -144,7 +239,7 @@ impl HostToolBroker {
     }
 
     fn tool_read_file_slice(&self, rel: &str, start_line: usize, max_lines: usize) -> String {
-        let file = match self.resolve_jailed(rel) {
+        let file = match self.resolve_path(rel, true) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -171,8 +266,98 @@ impl HostToolBroker {
         }
     }
 
+    fn tool_write_file(&mut self, rel: &str, content: &str, append: bool) -> String {
+        let target = match self.resolve_path(rel, false) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return format!("error: create_dir_all failed: {}", e);
+                }
+            }
+        }
+        let res = if append {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&target)
+                .and_then(|mut f| f.write_all(content.as_bytes()))
+        } else {
+            fs::write(&target, content.as_bytes())
+        };
+        match res {
+            Ok(()) => {
+                self.write_or_exec_count = self.write_or_exec_count.saturating_add(1);
+                if append {
+                    format!("ok: appended {} bytes to {}", content.len(), target.display())
+                } else {
+                    format!("ok: wrote {} bytes to {}", content.len(), target.display())
+                }
+            }
+            Err(e) => format!("error: write failed: {}", e),
+        }
+    }
+
+    fn tool_run_command(&mut self, command: &str, cwd: &str, timeout_secs: u64) -> String {
+        let work_dir = match self.resolve_path(cwd, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let mut child = match Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&work_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return format!("error: failed to spawn command: {}", e),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return format!("error: command timed out after {}s", timeout_secs);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return format!("error: wait failed: {}", e),
+            }
+        };
+
+        let mut stdout_str = String::new();
+        let mut stderr_str = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+            stdout_str = String::from_utf8_lossy(&buf).into_owned();
+        }
+        if let Some(mut err) = child.stderr.take() {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+            stderr_str = String::from_utf8_lossy(&buf).into_owned();
+        }
+
+        self.write_or_exec_count = self.write_or_exec_count.saturating_add(1);
+        let code = status.code().unwrap_or(-1);
+        format!(
+            "exit_code={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            code,
+            truncate_utf8(stdout_str, 4096),
+            truncate_utf8(stderr_str, 2048)
+        )
+    }
+
     fn tool_search_code(&self, rel: &str, pattern: &str) -> String {
-        let start = match self.resolve_jailed(rel) {
+        let start = match self.resolve_path(rel, true) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -200,7 +385,7 @@ impl HostToolBroker {
         let Ok(canon_dir) = fs::canonicalize(dir) else {
             return;
         };
-        if !canon_dir.starts_with(&self.canon_root) {
+        if self.policy == ToolPolicy::ReadOnlyJailed && !canon_dir.starts_with(&self.cwd) {
             return;
         }
         if canon_dir.is_file() {
@@ -222,7 +407,7 @@ impl HostToolBroker {
             let Ok(canon_entry) = fs::canonicalize(&path) else {
                 continue;
             };
-            if !canon_entry.starts_with(&self.canon_root) {
+            if self.policy == ToolPolicy::ReadOnlyJailed && !canon_entry.starts_with(&self.cwd) {
                 continue;
             }
             if canon_entry.is_dir() {
@@ -250,7 +435,7 @@ impl HostToolBroker {
             return;
         };
         let rel = canon_file
-            .strip_prefix(&self.canon_root)
+            .strip_prefix(&self.cwd)
             .unwrap_or(canon_file)
             .to_string_lossy();
         for (idx, line) in content.lines().enumerate() {
@@ -265,9 +450,16 @@ impl HostToolBroker {
     }
 }
 
-/// OpenAI-compatible `tools` JSON array schema for the 4 read-only tools.
-pub fn tools_schema_json() -> &'static str {
-    r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories inside the watched root directory.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":128}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file inside the watched root.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":128},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files inside the watched root for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":128}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]"#
+/// OpenAI-compatible `tools` JSON array schema for the active [`ToolPolicy`].
+pub fn tools_schema_json(policy: ToolPolicy) -> &'static str {
+    match policy {
+        ToolPolicy::ReadOnlyJailed => {
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]"#
+        }
+        ToolPolicy::Autonomous => {
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}}]"#
+        }
+    }
 }
 
 pub(crate) fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
@@ -395,10 +587,7 @@ fn next_json_key(json: &str, from: usize) -> Option<(String, usize)> {
     while i < bytes.len() {
         if bytes[i] == b'"' {
             let (s, after_quote) = parse_json_string_at(json, i)?;
-            let mut j = after_quote;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            let j = skip_ws(bytes, after_quote);
             if j < bytes.len() && bytes[j] == b':' {
                 return Some((s, j + 1));
             }

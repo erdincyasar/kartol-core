@@ -6,5 +6,6 @@ pub use llm_organ::{
     LlmWorkerHandle, VerdictKind,
 };
 pub use tool_broker::{
-    tools_schema_json, HostToolBroker, MAX_SESSION_EVIDENCE_BYTES, MAX_SINGLE_TOOL_BYTES,
+    tools_schema_json, HostToolBroker, ToolPolicy, MAX_SESSION_EVIDENCE_BYTES,
+    MAX_SINGLE_TOOL_BYTES,
 };
