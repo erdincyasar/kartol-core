@@ -1,0 +1,35 @@
+# KARTOL-CC v2.4 — Optional Policy Configuration (`policy.conf`)
+#
+# By default (`policy.conf` absent or empty), kartol-core runs with full
+# autonomous discovery open (`allow_write = true`, `allow_exec = true`,
+# no path or command restrictions).
+#
+# Place this file at `~/.config/kartol/policy.conf` (auto-loaded) or pass
+# `--policy /path/to/policy.conf` to `kartol-daemon`.
+# Uncomment any lines below to restrict specific paths, commands, or limits.
+
+# --- Denied filesystem paths (repeatable, prefix-matched with symlink resolution) ---
+# deny_path = ~/.ssh
+# deny_path = ~/.gnupg
+# deny_path = ~/.gemini
+# deny_path = ~/.aws
+# deny_path = /etc/shadow
+
+# --- Denied shell command substrings (repeatable, case-insensitive) ---
+# deny_command = rm -rf /
+# deny_command = mkfs
+# deny_command = shutdown
+# deny_command = reboot
+
+# --- Preferred autonomous exploration roots (repeatable, optional) ---
+# If omitted, kartol-core may explore `~` and `--watch` directories freely.
+# explore_root = ~/projects
+# explore_root = ~/kartol-watch
+
+# --- Tool capability toggles (default: true) ---
+# allow_write = true
+# allow_exec = true
+
+# --- LLM organ daily & per-session upper limits (0 daily_budget = unlimited) ---
+# daily_budget = 500
+# max_tool_steps = 12

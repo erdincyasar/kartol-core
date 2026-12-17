@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::bridge::policy::PolicyConfig;
+
 /// Maximum total evidence bytes handed back to the LLM per session (64 KiB).
 pub const MAX_SESSION_EVIDENCE_BYTES: usize = 65_536;
 /// Maximum bytes returned by a single tool invocation (8 KiB).
@@ -29,6 +31,7 @@ pub enum ToolPolicy {
 pub struct HostToolBroker {
     cwd: PathBuf,
     policy: ToolPolicy,
+    policy_config: PolicyConfig,
     pub used_bytes: usize,
     pub write_or_exec_count: usize,
     telemetry_summary: String,
@@ -45,10 +48,20 @@ impl HostToolBroker {
         telemetry_summary: String,
         policy: ToolPolicy,
     ) -> io::Result<Self> {
+        Self::new_with_policy_config(cwd, telemetry_summary, policy, PolicyConfig::default())
+    }
+
+    pub fn new_with_policy_config(
+        cwd: &Path,
+        telemetry_summary: String,
+        policy: ToolPolicy,
+        policy_config: PolicyConfig,
+    ) -> io::Result<Self> {
         let canon_cwd = fs::canonicalize(cwd)?;
         Ok(HostToolBroker {
             cwd: canon_cwd,
             policy,
+            policy_config,
             used_bytes: 0,
             write_or_exec_count: 0,
             telemetry_summary,
@@ -63,6 +76,11 @@ impl HostToolBroker {
     #[inline]
     pub fn policy(&self) -> ToolPolicy {
         self.policy
+    }
+
+    #[inline]
+    pub fn policy_config(&self) -> &PolicyConfig {
+        &self.policy_config
     }
 
     /// Resolve a user/tool path under the active `ToolPolicy`.
@@ -98,13 +116,23 @@ impl HostToolBroker {
                 if !canon.starts_with(&self.cwd) {
                     return Err("error: path escapes root jail".to_string());
                 }
+                if self.policy_config.is_path_denied(&canon, Some(&self.cwd)) {
+                    return Err("error: blocked by policy.conf deny_path".to_string());
+                }
                 Ok(canon)
             }
             ToolPolicy::Autonomous => {
                 if must_exist {
-                    fs::canonicalize(&expanded)
-                        .map_err(|e| format!("error: cannot access '{}': {}", trimmed, e))
+                    let canon = fs::canonicalize(&expanded)
+                        .map_err(|e| format!("error: cannot access '{}': {}", trimmed, e))?;
+                    if self.policy_config.is_path_denied(&canon, Some(&self.cwd)) {
+                        return Err("error: blocked by policy.conf deny_path".to_string());
+                    }
+                    Ok(canon)
                 } else {
+                    if self.policy_config.is_path_denied(&expanded, Some(&self.cwd)) {
+                        return Err("error: blocked by policy.conf deny_path".to_string());
+                    }
                     Ok(expanded)
                 }
             }
@@ -153,6 +181,12 @@ impl HostToolBroker {
                 if self.policy == ToolPolicy::ReadOnlyJailed =>
             {
                 "error: tool disabled in ReadOnlyJailed mode".to_string()
+            }
+            "write_file" | "append_file" if !self.policy_config.allow_write => {
+                "error: blocked by policy.conf allow_write=false".to_string()
+            }
+            "run_command" if !self.policy_config.allow_exec => {
+                "error: blocked by policy.conf allow_exec=false".to_string()
             }
             "write_file" => {
                 let Some(rel) = extract_json_str(args_json, "path") else {
@@ -215,6 +249,9 @@ impl HostToolBroker {
                 } else {
                     continue;
                 }
+            }
+            if self.policy_config.is_path_denied(&path, Some(&self.cwd)) {
+                continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Ok(meta) = entry.metadata() {
@@ -301,6 +338,9 @@ impl HostToolBroker {
     }
 
     fn tool_run_command(&mut self, command: &str, cwd: &str, timeout_secs: u64) -> String {
+        if self.policy_config.is_command_denied(command, Some(&self.cwd)) {
+            return "error: blocked by policy.conf deny_command".to_string();
+        }
         let work_dir = match self.resolve_path(cwd, true) {
             Ok(p) => p,
             Err(e) => return e,
@@ -388,6 +428,9 @@ impl HostToolBroker {
         if self.policy == ToolPolicy::ReadOnlyJailed && !canon_dir.starts_with(&self.cwd) {
             return;
         }
+        if self.policy_config.is_path_denied(&canon_dir, Some(&self.cwd)) {
+            return;
+        }
         if canon_dir.is_file() {
             self.search_one_file(&canon_dir, pattern, matches, out);
             return;
@@ -408,6 +451,9 @@ impl HostToolBroker {
                 continue;
             };
             if self.policy == ToolPolicy::ReadOnlyJailed && !canon_entry.starts_with(&self.cwd) {
+                continue;
+            }
+            if self.policy_config.is_path_denied(&canon_entry, Some(&self.cwd)) {
                 continue;
             }
             if canon_entry.is_dir() {

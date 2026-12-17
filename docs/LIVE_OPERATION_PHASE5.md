@@ -47,6 +47,14 @@ Full autonomous mode:
 > The GPU thermal brake (`>= 92 C`) and CPU/RAM protections continue to be enforced strictly as before.
 > Verification: `tests/governor_sticky.rs` (4 tests).
 
+> **Autonomous Discovery & `policy.conf` (Task 12):** By default, `kartol-daemon` runs with full open
+> autonomous discovery (`daily_budget = 500`, `0` = unlimited; `max_tool_steps = 12`, `http_timeout = 60 s`,
+> `wall_timeout = 180 s`), and accumulates endogenous curiosity even when `--watch` is empty so insights
+> continue flowing into `insights.jsonl`. To add optional path/command/budget restrictions, create
+> `~/.config/kartol/policy.conf` (auto-loaded) or pass `--policy <PATH>`. Ready-to-copy template:
+> [docs/policy.conf.example](policy.conf.example). Verification: `tests/policy_discovery_phase5.rs` (3 tests;
+> full suite total: 46 tests).
+
 Safe test mode (file writes locked, `run_command` read-only):
 
 ```bash
@@ -81,3 +89,4 @@ If the daemon crashes and is restarted, add `--resume` with the same `--checkpoi
 - `tests/soak_phase5.rs::test_phase5_endurance_and_krtlchk2_continuity` — 10 s autonomous lifecycle, burst + quiet file events, `KRTLCHK2` checkpoint continuity, seamless `--resume` continuation over an isolated `--room` socket.
 - `tests/regime_phase3.rs` — RTX 4060 VRAM handover (`0 MiB` delta, `0` zombies).
 - `tests/live_organ_phase5.rs` — live `llama-server` parser resilience + `kartol-room` REPL/auto-reconnect.
+- `tests/policy_discovery_phase5.rs` — pure-Rust `policy.conf` restrictions, empty `--watch` endogenous + social discovery, and persistent external `--llm-endpoint` VRAM exemption (3 tests; full suite total: 46 tests).

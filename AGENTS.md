@@ -41,12 +41,12 @@ This document is the binding reference for all coding agents and human contribut
 | `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1` / `KRTLCHK2`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
 | `regime` | `src/regime/mod.rs` | `RegimeManager` (`RegimeAOffline` $\leftrightarrow$ `RegimeBLlmActive`, zero-zombie worker shutdown, VRAM gate) |
 | `cognition` | `src/cognition/contingency.rs`, `epistemic_bridge.rs` | Inside-Out `ContingencyTracker`, `SensoryLexicon`, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` |
-| `bridge` | `src/bridge/tool_broker.rs`, `llm_organ.rs` | Autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default: open read/write/`run_command`; optional `--sandbox-readonly`) + non-blocking 2-stage `LlmOrgan`; resilient Stage B parsing via `sanitize_llm_json_payload` (strips leaked thinking blocks, markdown fences, prose) + strict HTTP status rejection (non-200 → clean `Offline` error, no panic) |
+| `bridge` | `src/bridge/tool_broker.rs`, `policy.rs`, `llm_organ.rs` | Autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default + pure-Rust `PolicyConfig` via `--policy` / `~/.config/kartol/policy.conf`, see `docs/policy.conf.example`) + non-blocking 2-stage `LlmOrgan` (`daily_budget = 500`, `0` = unlimited, `max_tool_steps = 12`); resilient Stage B parsing via `sanitize_llm_json_payload` + strict HTTP status rejection |
 | `ipc` | `src/ipc/room_socket.rs` | Non-blocking `0600` Unix domain socket `RoomServer` (`SOCIAL_CHANNEL = 63`) + `insights.jsonl` |
-| `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs`, `kartol-room.rs` | Headless daemon (`--room`/`--llm-endpoint`/`--sandbox-readonly`), isolated GPU worker, and shared room client |
+| `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs`, `kartol-room.rs` | Headless daemon (`--room`/`--llm-endpoint`/`--policy`/`--sandbox-readonly`), isolated GPU worker, and shared room client |
 
 ## 5. Mandatory Verification Before Commit
-Every change must pass:
+Every change must pass (currently 46 tests total across unit and integration suites; 45/46 pass on a GPU already loaded with `llama-server`):
 ```bash
 cargo check
 cargo test -- --nocapture

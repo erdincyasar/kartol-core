@@ -2,7 +2,7 @@
 //! vocal/analytical organ (`Qwen4-35B-A3B` via `llama-server`).
 //!
 //! Runs off the SNN hot loop on a dedicated worker thread (`LlmWorkerHandle`).
-//! Stage A executes up to `max_tool_steps = 3` read-only `HostToolBroker` turns.
+//! Stage A executes up to `max_tool_steps = 12` `HostToolBroker` turns.
 //! Stage B enforces `enable_thinking: false` + `reasoning_format: "none"` +
 //! `json_schema` verdict extraction (preserving short GBNF strings).
 
@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::bridge::policy::PolicyConfig;
 use crate::bridge::tool_broker::{
     extract_json_str, parse_json_string_at, tools_schema_json, truncate_utf8, HostToolBroker,
     ToolPolicy,
@@ -34,6 +35,7 @@ pub struct LlmConfig {
     /// When `None`/blank the header is omitted entirely (keyless local
     /// llama-server / Ollama keep working). Never log this value.
     pub api_key: Option<String>,
+    pub policy_config: PolicyConfig,
 }
 
 impl Default for LlmConfig {
@@ -41,12 +43,13 @@ impl Default for LlmConfig {
         LlmConfig {
             endpoint: "127.0.0.1:8080".to_string(),
             model: "qwen4-35b-a3b".to_string(),
-            daily_budget: 50,
-            max_tool_steps: 6,
-            wall_timeout: Duration::from_secs(90),
-            http_timeout: Duration::from_secs(30),
+            daily_budget: 500,
+            max_tool_steps: 12,
+            wall_timeout: Duration::from_secs(180),
+            http_timeout: Duration::from_secs(60),
             tool_policy: ToolPolicy::Autonomous,
             api_key: None,
+            policy_config: PolicyConfig::default(),
         }
     }
 }
@@ -127,7 +130,7 @@ impl LlmOrgan {
             self.calls_today = 0;
             self.window_start = Instant::now();
         }
-        if self.calls_today >= self.config.daily_budget {
+        if self.config.daily_budget > 0 && self.calls_today >= self.config.daily_budget {
             return LlmOutcome::BudgetExhausted;
         }
 
@@ -139,6 +142,20 @@ impl LlmOrgan {
 
         let mut user_content = String::with_capacity(epistemic_packet_json.len() + 256);
         let _ = write!(user_content, "EPISTEMIC_STATE={}", epistemic_packet_json);
+        let roots = if !self.config.policy_config.explore_roots.is_empty() {
+            &self.config.policy_config.explore_roots
+        } else {
+            &broker.policy_config().explore_roots
+        };
+        if !roots.is_empty() {
+            let _ = write!(user_content, "\nEXPLORE_ROOTS=");
+            for (idx, r) in roots.iter().enumerate() {
+                if idx > 0 {
+                    user_content.push(',');
+                }
+                let _ = write!(user_content, "{}", r.display());
+            }
+        }
         if let Some(msg) = human_utterance {
             let _ = write!(user_content, "\nHUMAN_IN_ROOM={}", msg);
         }
@@ -262,10 +279,15 @@ impl LlmWorkerHandle {
 
         thread::spawn(move || {
             let policy = config.tool_policy;
+            let policy_config = config.policy_config.clone();
             let mut organ = LlmOrgan::new(config);
             while let Ok(req) = rx_req.recv() {
-                let outcome =
-                    match HostToolBroker::new_with_policy(&root_dir, req.telemetry_summary, policy) {
+                let outcome = match HostToolBroker::new_with_policy_config(
+                    &root_dir,
+                    req.telemetry_summary,
+                    policy,
+                    policy_config.clone(),
+                ) {
                     Ok(mut broker) => organ.run_session(
                         &mut broker,
                         &req.epistemic_packet_json,

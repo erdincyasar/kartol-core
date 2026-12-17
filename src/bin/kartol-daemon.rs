@@ -17,7 +17,9 @@ use kartol_core::arena::neuron_arena::{
     NeuronArena, REGION_ACTION, REGION_ASSOCIATIVE, REGION_HOMEOSTATIC, REGION_SENSORY,
 };
 use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
-use kartol_core::bridge::{LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, ToolPolicy, VerdictKind};
+use kartol_core::bridge::{
+    LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, PolicyConfig, ToolPolicy, VerdictKind,
+};
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, FeatureChunker, RuleTable,
     SensoryLexicon, SynapticTagRing,
@@ -75,6 +77,7 @@ struct Config {
     llm_api_key: Option<String>,
     social_timeout_ms: u64,
     sandbox_readonly: bool,
+    policy_path: Option<PathBuf>,
 }
 
 fn parse_args() -> Config {
@@ -94,6 +97,7 @@ fn parse_args() -> Config {
         llm_api_key: None,
         social_timeout_ms: 15_000,
         sandbox_readonly: false,
+        policy_path: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -178,6 +182,11 @@ fn parse_args() -> Config {
             "--sandbox-readonly" => {
                 cfg.sandbox_readonly = true;
             }
+            "--policy" => {
+                if let Some(p) = args.next() {
+                    cfg.policy_path = Some(PathBuf::from(p));
+                }
+            }
             _ => {}
         }
     }
@@ -206,6 +215,7 @@ fn print_usage() {
     println!("                          anahtar değeri hiçbir log/JSONL çıktısına yazılmaz.");
     println!("  --social-timeout-ms <N> Oda sosyal zaman aşımı (varsayılan: 15000)");
     println!("  --sandbox-readonly      LLM araç politikasını salt-okunur yap");
+    println!("  --policy <PATH>         policy.conf dosya yolu (varsayılan: ~/.config/kartol/policy.conf)");
 }
 
 fn main() -> io::Result<()> {
@@ -350,6 +360,24 @@ fn main() -> io::Result<()> {
     // Phase 4: optional shared room socket & non-blocking LLM organ.
     let mut last_promoted_feat: Option<u16> = None;
 
+    let policy_config = match &cfg.policy_path {
+        Some(p) => PolicyConfig::load_from_file(p).unwrap_or_else(|e| {
+            eprintln!("error: failed to load --policy {}: {}", p.display(), e);
+            std::process::exit(1);
+        }),
+        None => match PolicyConfig::default_user_path() {
+            Some(p) => PolicyConfig::load_from_file(&p).unwrap_or_else(|e| {
+                eprintln!(
+                    "warn: failed to load {}: {}; using default open policy",
+                    p.display(),
+                    e
+                );
+                PolicyConfig::default()
+            }),
+            None => PolicyConfig::default(),
+        },
+    };
+
     let llm_worker = cfg.llm_endpoint.as_ref().map(|ep| {
         let mut lcfg = LlmConfig::default();
         lcfg.endpoint = ep.clone();
@@ -394,6 +422,28 @@ fn main() -> io::Result<()> {
         } else {
             ToolPolicy::Autonomous
         };
+        if let Some(b) = policy_config.daily_budget {
+            lcfg.daily_budget = b;
+        }
+        if let Some(steps) = policy_config.max_tool_steps {
+            lcfg.max_tool_steps = steps;
+        }
+        let mut effective_policy = policy_config.clone();
+        if effective_policy.explore_roots.is_empty() {
+            if !cfg.sandbox_readonly {
+                if let Ok(home) = std::env::var("HOME") {
+                    if !home.trim().is_empty() {
+                        effective_policy.explore_roots.push(PathBuf::from(home));
+                    }
+                }
+            }
+            for wp in &cfg.watch_paths {
+                if !effective_policy.explore_roots.contains(wp) {
+                    effective_policy.explore_roots.push(wp.clone());
+                }
+            }
+        }
+        lcfg.policy_config = effective_policy;
         LlmWorkerHandle::spawn(lcfg, cfg.watch_paths[0].clone())
     });
     let mut room_events_buf: Vec<RoomInbound> = Vec::with_capacity(16);
@@ -428,6 +478,8 @@ fn main() -> io::Result<()> {
     let mut throttle = 1.0f32;
     let mut tick_count = 0u64;
     let mut burst_evidence = 0.0f32;
+    let mut last_cog_us = t_offset_us;
+    let mut intrinsic_curiosity = 0.0f32;
 
     // -------------------- HOT EVENT LOOP (ZERO HEAP) --------------------
     while !SHUTDOWN.load(Ordering::Relaxed) {
@@ -678,6 +730,22 @@ fn main() -> io::Result<()> {
 
             let social_prof = contingency.profile(SOCIAL_CHANNEL);
             let has_peer = room_server.as_ref().map(|r| r.peer_count() > 0).unwrap_or(false);
+            let dt_cog_s = now_us.saturating_sub(last_cog_us) as f32 / 1_000_000.0;
+            last_cog_us = now_us;
+
+            if !llm_busy && governor.state != SafetyMachine::Braked {
+                if burst_evidence < 0.05 {
+                    let dmn_boost = if _n_links > 0 { 1.25 } else { 1.0 };
+                    let mod_boost = (1.0 + bus.hawkes_lambda * 0.2).min(1.5);
+                    intrinsic_curiosity =
+                        (intrinsic_curiosity + dt_cog_s * 0.22 * dmn_boost * mod_boost).min(2.2);
+                } else {
+                    intrinsic_curiosity *= 0.95;
+                }
+            } else {
+                intrinsic_curiosity = 0.0;
+            }
+
             last_ctx_features = [
                 (burst_evidence * 0.5).clamp(0.0, 1.0),
                 if !has_peer { 1.0 } else { 0.0 },
@@ -688,17 +756,22 @@ fn main() -> io::Result<()> {
                 },
                 bus.acetylcholine.clamp(0.0, 1.0),
             ];
-            let summon_evidence = if pending_human_msg.is_some()
-                && !llm_busy
-                && llm_worker.is_some()
-            {
-                1.25
+            let has_human_msg = pending_human_msg.is_some();
+            let can_summon = !llm_busy && llm_worker.is_some() && llm_backoff.can_attempt(now_us);
+            let explore_evidence = burst_evidence.max(intrinsic_curiosity.min(0.85));
+            let intrinsic_summon = if can_summon {
+                (intrinsic_curiosity - 0.45).max(0.0) * 1.4
             } else {
-                0.05
+                0.0
+            };
+            let summon_evidence = if has_human_msg && !llm_busy && llm_worker.is_some() {
+                2.8
+            } else {
+                0.05 + intrinsic_summon
             };
             let evidence = [
                 0.55,
-                burst_evidence,
+                explore_evidence,
                 if bus.dopamine < 0.2 { 0.4 } else { 0.1 },
                 summon_evidence,
             ];
@@ -716,6 +789,7 @@ fn main() -> io::Result<()> {
                             && governor.can_enter_regime_b(0)
                             && llm_backoff.can_attempt(now_us)
                         {
+                            let had_human_msg = pending_human_msg.is_some();
                             contingency.record_action(ActionKind::VocalProbe, now_us);
                             let mut tagged_syns = [0u32; 4];
                             let mut n_tag = 0usize;
@@ -758,8 +832,11 @@ fn main() -> io::Result<()> {
                                 telemetry_summary: tel,
                             }) {
                                 llm_busy = true;
+                                intrinsic_curiosity = 0.0;
                                 governor.set_regime_b_active(true);
-                                pending_vocal_tag = Some((tag_id, now_us));
+                                if has_peer || had_human_msg {
+                                    pending_vocal_tag = Some((tag_id, now_us));
+                                }
                             }
                         }
                     }
