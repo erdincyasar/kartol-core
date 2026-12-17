@@ -1,5 +1,7 @@
 # KARTOL-CC v2.4 (`kartol-core`)
 
+![KARTOL-CC](image/kartol-cc.jpeg)
+
 **KARTOL-CC** (*Evolvable Artificial Cognitive Core*) is an event-driven, developmental Spiking Neural Network (SNN) cognitive core implemented in pure Rust (CPU/AVX2, zero heap allocation in hot simulation loops).
 
 > **What KARTOL-CC is NOT:** It is not an LLM orchestration framework, RAG pipeline, or prompt router. External language models (`Qwen4-35B-A3B` via `llama.cpp`) are treated strictly as an external specialist organ (**Regime B**) invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia D1/D2 competition. When the LLM is offline (**Regime A**), the core sustains autonomous endogenous rhythm, associative replay, and continuous structural adaptation. No claim of subjective consciousness is made; the engineering target is functional autonomy and continuous developmental learning.
