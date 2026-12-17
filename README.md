@@ -140,7 +140,7 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 - **Phase 4 (`c2e005d` — Implemented):** Inside-Out `ContingencyTracker` + `SensoryLexicon`, contextual D1/D2 reinforcement, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` (`Exp H`), regime-aware `HardwareGovernor`, autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default + optional `--sandbox-readonly`) with `SelfWrite` corollary discharge, 2-stage non-blocking `LlmOrgan`, and `0600` Unix socket `kartol-room`.
 - **Phase 5 (In Progress — Cognitive Continuity & Live `Qwen4-35B-A3B` Operation):**
   - *Part 1 (Implemented):* `KRTLCHK2` pure-Rust binary persistence extending atomic checkpoints and `kartol-daemon --resume` to preserve all Phase 4 cognitive structures (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, contextual D1/D2) with `KRTLCHK1` backward compatibility.
-  - *Part 2 (In Progress):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`<think>`/fence stripping, HTTP error/timeout handling), Regime B exponential `LlmBackoff` + `Braked` guard, resilient interactive `kartol-room` session (`/status`, auto-reconnect), and endurance soak testing.
+  - *Part 2 (In Progress):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`sanitize_llm_json_payload`: `<thinking>`/fence/prose stripping, HTTP error/timeout handling — `3998f52`) and Regime B exponential `LlmBackoff` + `Braked` guard (`64bf0ec`) are implemented; remaining: resilient interactive `kartol-room` session (`/status`, auto-reconnect) and endurance soak testing.
 
 ---
 

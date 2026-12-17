@@ -84,3 +84,8 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 
 - `src/bin/kartol-daemon.rs` periyodik kayıt (`--checkpoint-secs`), kapanış kaydı ve `--resume` yüklemesi artık `save_checkpoint_v2_atomic` / `load_checkpoint_v2` kullanıyor; 6 Faz 4 bilişsel yapısı (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, `ActionSelection`) `CognitiveStateRef` / `CognitiveStateMut` ile bağlanıyor.
 - Bilişsel yapı tanımları `--resume` bloğunun üstüne taşındı; dosya yoksa uyarı + temiz başlama, bozuksa non-zero çıkış davranışı aynen korundu. Kayıt her zamanki gibi soğuk yolda; sıcak döngüye heap tahsisi eklenmedi.
+
+## Phase 5 (Tamamlandı): LLM Organ Parser Dayanıklılığı ve Regime B Backoff
+
+- **`sanitize_llm_json_payload` (`src/bridge/llm_organ.rs`, `3998f52`):** Ham LLM çıktısından `<thinking>...</thinking>` bloklarını, ```json çitlerini ve prosa metnini temizleyip yalnızca `{`..`}` JSON dilimini döndürür; panic yok, bozuk girdide `None`/hata yolu. `tests/live_organ_phase5.rs` 3/3 PASS (sanitizer, HTTP 503 no-panic, malformed JSON + think leak).
+- **`LlmBackoff` + `Braked` guard (`src/regime/mod.rs`, `64bf0ec`):** Her `N_SUMMON_LLM` çağrısını üstel backoff ile kapılar (2 s → 4 s → … 60 s tavan, başarıda sıfırlanır); `HardwareGovernor` `Braked` (termal/RAM) iken summon tamamen atlanır. Regime A otonomisi `< 1 ms` sıcak döngüde kesintisiz.
