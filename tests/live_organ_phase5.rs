@@ -1,0 +1,181 @@
+//! Phase 5 live-organ resilience tests: think-block/fence sanitization,
+//! HTTP 503 handling, and malformed Stage B JSON parsing against a local
+//! `TcpListener` mock server (no real `llama-server` required).
+
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
+
+use kartol_core::bridge::{
+    sanitize_llm_json_payload, HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, VerdictKind,
+};
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "kartol_live_organ_{}_{}",
+        tag,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Spawn a mock HTTP server that replies with `response` to every request
+/// for `conns` connections, then returns its `127.0.0.1:port` address.
+fn spawn_mock_server(response: String, conns: usize) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for _ in 0..conns {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            // Drain request headers, then the Content-Length body.
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let split = loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break None,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos);
+                        }
+                    }
+                    Err(_) => break None,
+                }
+            };
+            if let Some(pos) = split {
+                let hdr = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let clen: usize = hdr
+                    .lines()
+                    .find(|l| l.starts_with("content-length:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let have = buf.len().saturating_sub(pos + 4);
+                let mut remaining = clen.saturating_sub(have);
+                while remaining > 0 {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => remaining -= n.min(remaining),
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+    });
+    addr
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn http_200_response(content: &str) -> String {
+    let body = format!(
+        "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}]}}",
+        json_escape(content)
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+#[test]
+fn test_sanitize_llm_json_payload_handles_think_and_fences() {
+    let verdict = "{\"summary\":\"ok\"}";
+
+    // Plain fenced JSON.
+    let fenced = format!("```json\n{}\n```", verdict);
+    assert_eq!(sanitize_llm_json_payload(&fenced), verdict);
+
+    // Leaked thinking block followed by fenced JSON.
+    let leaked = format!("<</think>dusunce</think>\n```json\n{}\n```", verdict);
+    assert_eq!(sanitize_llm_json_payload(&leaked), verdict);
+
+    // Think block + markdown fence together, plus surrounding prose.
+    let mixed = format!(
+        "Bazi govde metni <</think>dusunce</think>\n```json\n{}\n``` sonraki metin",
+        verdict
+    );
+    assert_eq!(sanitize_llm_json_payload(&mixed), verdict);
+
+    // Multiple think blocks.
+    let multi = format!("<</think>bir</think><</think>iki</think>plain {}", verdict);
+    assert_eq!(sanitize_llm_json_payload(&multi), verdict);
+
+    // Already-clean input passes through unchanged.
+    assert_eq!(sanitize_llm_json_payload(verdict), verdict);
+}
+
+#[test]
+fn test_llm_organ_handles_http_503_without_panic() {
+    let response = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nLoading model".to_string();
+    let addr = spawn_mock_server(response, 1);
+
+    let dir = temp_dir("http503");
+    let mut cfg = LlmConfig::default();
+    cfg.endpoint = addr;
+    cfg.http_timeout = Duration::from_secs(5);
+    let mut organ = LlmOrgan::new(cfg);
+    let mut broker = HostToolBroker::new(&dir, "http503_test".to_string()).unwrap();
+
+    let outcome = organ.run_session(&mut broker, "{\"t_us\":1}", None);
+    println!("[LIVE-ORGAN-503] outcome={:?}", outcome);
+    match outcome {
+        LlmOutcome::Offline(msg) => {
+            assert!(msg.contains("503"), "expected 503 in error: {}", msg);
+        }
+        other => panic!("expected Offline for 503, got {:?}", other),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_llm_organ_handles_malformed_json_and_think_leak() {
+    let dirty_content = format!(
+        "<</think>verdict thinking</think>\n```json\n{{\"verdict\":\"SUPPORTED\",\"confidence\":0.9,\"utterance\":\"mock tamam\",\"evidence_summary\":\"mock\"}}\n```",
+    );
+    let addr = spawn_mock_server(http_200_response(&dirty_content), 2);
+
+    let dir = temp_dir("thinkleak");
+    let mut cfg = LlmConfig::default();
+    cfg.endpoint = addr;
+    cfg.http_timeout = Duration::from_secs(5);
+    let mut organ = LlmOrgan::new(cfg);
+    let mut broker = HostToolBroker::new(&dir, "thinkleak_test".to_string()).unwrap();
+
+    let outcome = organ.run_session(&mut broker, "{\"t_us\":1}", None);
+    println!("[LIVE-ORGAN-LEAK] outcome={:?}", outcome);
+    match outcome {
+        LlmOutcome::Completed(v) => {
+            assert_eq!(v.verdict, VerdictKind::Supported);
+            assert!((v.confidence - 0.9).abs() < 1e-6);
+            assert_eq!(v.utterance, "mock tamam");
+            assert_eq!(v.evidence_summary, "mock");
+        }
+        other => panic!("expected Completed with parsed verdict, got {:?}", other),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

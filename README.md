@@ -1,8 +1,39 @@
 # KARTOL-CC v2.4 (`kartol-core`)
 
-**KARTOL-CC** (*Evolvable Artificial Cognitive Core*) is an event-driven, developmental Spiking Neural Network (SNN) cognitive core implemented in pure Rust (Phase 1A, CPU/AVX2).
+**KARTOL-CC** (*Evolvable Artificial Cognitive Core*) is an event-driven, developmental Spiking Neural Network (SNN) cognitive core implemented in pure Rust (CPU/AVX2, zero heap allocation in hot simulation loops).
 
-> **What KARTOL-CC is NOT:** It is not an LLM orchestration framework, RAG pipeline, or prompt router. External language models (`Qwen4-35B-A3B` via `llama.cpp`, *Planned — Phase 3/4*) are treated strictly as an external specialist organ invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia competition. No claim of subjective consciousness is made; the engineering target is functional autonomy and continuous structural adaptation.
+> **What KARTOL-CC is NOT:** It is not an LLM orchestration framework, RAG pipeline, or prompt router. External language models (`Qwen4-35B-A3B` via `llama.cpp`) are treated strictly as an external specialist organ (**Regime B**) invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia D1/D2 competition. When the LLM is offline (**Regime A**), the core sustains autonomous endogenous rhythm, associative replay, and continuous structural adaptation. No claim of subjective consciousness is made; the engineering target is functional autonomy and continuous developmental learning.
+
+---
+
+## Quick Start
+
+```bash
+# Type-check all targets
+cargo check --all-targets
+
+# Run full verification & integration test suite
+cargo test -- --nocapture
+
+# Run Criterion benchmarks (single-neuron ED-ALIF+STD & cache-partition sweep)
+cargo bench --bench core_bench
+
+# Build all 3 release binaries (kartol-daemon, kartol-gpu-worker, kartol-room)
+cargo build --release --bins
+
+# Run the headless cognitive daemon (full autonomous tools by default; add --sandbox-readonly to restrict)
+./target/release/kartol-daemon \
+  --watch . \
+  --report-ms 1000 \
+  --checkpoint /tmp/kartol.chk \
+  --checkpoint-secs 60 \
+  --resume \
+  --room \
+  --llm-endpoint 127.0.0.1:8080
+
+# In another terminal, join the shared room (SOCIAL_CHANNEL = 63)
+./target/release/kartol-room
+```
 
 ---
 
@@ -10,36 +41,53 @@
 
 ```mermaid
 flowchart LR
-    EXT["External Events (Sensory / OS)"] --> EQ["EventQueue (4-ary Min-Heap)<br/>Control & Reward: lossless<br/>Telemetry: 50 ms coalescing"]
+    EXT["External Sensory & OS<br/>inotify | /proc | NVML | kartol-room (Ch 63)"] --> EQ["EventQueue (4-ary Min-Heap)<br/>Control & Reward: lossless<br/>Telemetry: 50 ms coalescing"]
     PM["EndogenousPacemaker<br/>SO 1.5 Hz + Spindle 12 Hz<br/>(Discrete Internal Spikes)"] --> EQ
+
     EQ --> ARENA["NeuronArena (SoA, 65,536)<br/>EventDrivenAlif + STD"]
     ARENA <--> SLAB["SynapseSlabAllocator<br/>32-slot slabs, u32 targets"]
     ARENA --> GATE["DentateGate<br/>Feed-forward seizure barrier"]
-    ARENA --> STDP["ThreeFactorStdp<br/>Metaplasticity + Silent Neurogenesis"]
-    MOD["NeuromodulatorBus<br/>DA / NA / ACh / 5-HT<br/>O(1) Hawkes + Surprise"] --> STDP
-    MOD --> BG["ActionSelection (D1/D2)<br/>N_OBSERVE | N_EXPLORE<br/>N_CONSOLIDATE | N_SUMMON_LLM"]
+    ARENA --> STDP["ThreeFactorStdp<br/>Soft-Bound + Metaplasticity + Neurogenesis"]
     ARENA --> DMN["DMN EpisodicBuffer (4096)<br/>Associative Replay"]
     DMN --> ARENA
+
+    MOD["NeuromodulatorBus<br/>DA / NA / ACh / 5-HT<br/>O(1) Hawkes + Welford Surprise"] --> STDP
+    MOD --> BG["ActionSelection (Contextual D1/D2)<br/>N_OBSERVE | N_EXPLORE<br/>N_CONSOLIDATE | N_SUMMON_LLM"]
+
+    COG["Inside-Out Cognition (Phase 4)<br/>ContingencyTracker (Self/Obj/Social)<br/>SensoryLexicon | FeatureChunker | RuleTable | STC"] <--> BG
+    COG <--> ARENA
+
+    CHK["Atomic Persistence (KRTLCHK2)<br/>Core + Cognitive State<br/>FNV-1a + .tmp + sync_all + rename"] <--> ARENA
+    CHK <--> COG
+
     GOV["HardwareGovernor (SafetyMachine)<br/>CPU / RAM / GPU -> metabolic_throttle<br/>(Independent of 5-HT, highest priority)"] -.-> ARENA
+    GOV -.-> RM
 
     subgraph REGIME_A["Regime A — Autonomous Core (LLM Offline)"]
         ARENA
         DMN
-        GPUW["kartol-gpu-worker<br/>(Planned — Phase 3/4, child process)"]
+        GPUW["kartol-gpu-worker<br/>Isolated child process"]
     end
 
-    subgraph REGIME_B["Regime B — Specialist Summon (Planned — Phase 3/4)"]
-        LLM["Qwen4-35B-A3B (llama.cpp)<br/>Full 8 GB VRAM after worker exit"]
+    RM["RegimeManager<br/>Zero-zombie SIGTERM + wait<br/>0 MiB VRAM delta handover"] --> GPUW
+
+    subgraph REGIME_B["Regime B — Specialist Organ (On Demand)"]
+        LLM["LlmOrgan (2-Stage HTTP)<br/>Qwen4-35B-A3B via llama.cpp"]
+        TOOLS["HostToolBroker (Autonomous)<br/>read | write_file | append_file | run_command"]
+        LLM <--> TOOLS
     end
 
-    BG -- "N_SUMMON_LLM wins<br/>(gpu-worker exits first)" --> LLM
+    BG -- "N_SUMMON_LLM wins" --> RM
+    RM -- "Worker exits -> 8 GB VRAM free" --> LLM
+    TOOLS -- "ActionKind::SelfWrite<br/>(Corollary Discharge)" --> COG
+    LLM -- "External Evidence & Room Reply" --> EQ
 ```
 
 ---
 
-## Verified Phase 1A Results (`commit f38a077`)
+## Verified Experimental & Hardware Results
 
-### Scientific Verification Experiments (`tests/experiments.rs`)
+### Scientific Verification Suite (`tests/experiments.rs`)
 
 | Experiment | Objective | Observed Result | Status |
 |---|---|---|---|
@@ -51,8 +99,6 @@ flowchart LR
 | **Exp F** | Noisy-TV resistance: learnable pattern vs. random noise channel | `w_pat = 0.976 > w_noisy = 0.00`; selection: `N_EXPLORE` | **PASS** |
 | **Exp G** | Phase 1B 10-minute (600 s) stability, multiplicative scaling & zero reallocation | `6.72 Hz` (`1.0..=15.0 Hz`), `mean_w = 5.053 < 0.85 * w_max`, 32 consolidations, 0 reallocs | **PASS** |
 | **Exp H** | Phase 4.1 Inside-Out Contingency & social timing without labels or `if/else` | `Self=0.936`, `Obj=1.000`, `Social=0.745` (`vocal_c=0.75`); busy $\rightarrow$ `N_OBSERVE`, receptive $\rightarrow$ `N_SUMMON_LLM` | **PASS** |
-
-*Note on Exp B:* Unbounded additive weight growth (`w = 50.000`) is intentionally documented as the calibration driver for Phase 1B soft-bounded STDP (see [EXPERIMENTS_PHASE1A.md](docs/EXPERIMENTS_PHASE1A.md)).
 
 ### Criterion Benchmarks (`benches/core_bench.rs`)
 
@@ -66,58 +112,43 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 | `cache_aware_partition_10k_events` | `partition_size = 1024` | `906.96 µs` | `[897.59 µs, 925.12 µs]` |
 | `cache_aware_partition_10k_events` | `partition_size = 2048` | `899.23 µs` | `[895.97 µs, 902.58 µs]` |
 
+### Live Hardware & Systems Verification
+
+- **RTX 4060 8 GB VRAM Handoff (`tests/regime_phase3.rs`):** 50 consecutive Regime A (`--probe-cuda`, 32 MiB VRAM) $\leftrightarrow$ B transitions measured `7805 MiB -> 7805 MiB` (**`0 MiB` delta**, `0` zombie processes).
+- **Linux `inotify` Burst Storm (`tests/sensory_phase2.rs`):** `1000` raw file events coalesced to `32` (`968` coalesced, `0` kernel overflows) while preserving `20/20` `Control` and `20/20` `Reward` events losslessly.
+- **Autonomous Organ & Room E2E (`tests/organ_room_phase4.rs`):** Default `ToolPolicy::Autonomous` (`write_file`, `append_file`, `run_command`) wired to `ContingencyTracker::record_action(ActionKind::SelfWrite, now_us)` corollary discharge, optional `--sandbox-readonly` lock, `0600` Unix socket `kartol-room`, and `< 1 ms` SNN offline autonomy.
+
 ---
 
 ## Target Hardware Envelope
 
 - **CPU:** AMD Ryzen 7 7735HS (Zen 3+, 8C/16T, **AVX2 only — no AVX-512**, 512 KiB L2/core, 32 MiB L3)
 - **RAM:** 48 GB DDR5-4800
-- **GPU:** NVIDIA RTX 4060 Laptop (8 GB VRAM, 75 W) — *not used in Phase 1A; isolated child-process worker planned for Phase 3/4*
+- **GPU:** NVIDIA RTX 4060 Laptop (8 GB VRAM, 75 W) — isolated child-process worker (`kartol-gpu-worker`) in Regime A; full 8 GB VRAM handed off to `llama-server` (`Qwen4-35B-A3B` MoE offload) in Regime B
 - **OS:** Pop!_OS 22.04 LTS
 
 ---
 
-## Build, Test & Benchmark
+## Roadmap & Current Status
 
-```bash
-# Type-check core library
-cargo check
-
-# Run all 20 verification & integration tests (Phase 1A/1B + Phase 2 + Phase 3 + Phase 4)
-cargo test -- --nocapture
-
-# Run Criterion benchmarks (single-neuron ED-ALIF+STD & cache-partition sweep)
-cargo bench --bench core_bench
-
-# Build all 3 release binaries (kartol-daemon, kartol-gpu-worker, kartol-room)
-cargo build --release --bins
-./target/release/kartol-daemon --watch . --report-ms 1000 --checkpoint /tmp/kartol.chk --checkpoint-secs 60 --resume --room --llm-endpoint 127.0.0.1:8080
-# In another terminal (shared room presence):
-./target/release/kartol-room
-```
-
----
-
-## Roadmap (Phases 1–5)
-
-- **Phase 1A (Implemented — `commit f38a077`):** Pure-Rust CPU/AVX2 zero-heap neural engine, 10 core modules, 6 verification experiments, Criterion benchmarks.
-- **Phase 1B (Implemented):** Soft-bounded STDP (`w_max = 20.0`), zero-heap `apply_multiplicative_scaling` for `N_CONSOLIDATE`, and 10-minute stability verification (`Exp G`, 7/7 tests PASS, `36.05 ns` single-neuron latency).
-- **Phase 2 (Implemented — Linux Sensory & Headless Daemon):** Zero-alloc `/proc` observer (`ProcObserver`) feeding `HardwareGovernor`, raw `libc` `inotify` transducer (`InotifyTransducer`) with 50 ms telemetry coalescing, and `kartol-daemon` (`libc::poll` event loop, `SIGINT`/`SIGTERM` graceful shutdown, JSONL heartbeats; 11/11 tests PASS). NVML GPU telemetry feed remains planned for Phase 3.
-- **Phase 3 (Implemented — Atomic Persistence, Dynamic NVML & Isolated GPU Worker):** Pure-Rust little-endian binary checkpointing (`KRTLCHK1`, FNV-1a checksum, `37–58 ms` load), dynamic `dlopen` `NvmlObserver` feeding `HardwareGovernor` (`can_enter_regime_b`), isolated child-process `kartol-gpu-worker` (`--probe-cuda` 32 MiB VRAM), and `RegimeManager` verified across **50 consecutive Regime A $\leftrightarrow$ B handovers on RTX 4060 with `0 MiB` VRAM delta** (`7805 MiB -> 7805 MiB`, 0 zombies; **15/15 tests PASS**).
-- **Phase 4 (Implemented — Inside-Out Autonomy, Open Effector Tools, 2-Stage `LlmOrgan` & Shared Room):**
-  - *Part 1:* Zero-heap `ContingencyTracker` + `SensoryLexicon`, plastic contextual D1/D2 matrices, BECCA `FeatureChunker`, CLARION RER `RuleTable`, STC `SynapticTagRing`, verified via `Exp H`.
-  - *Part 2:* Regime-aware `HardwareGovernor` (`7.5 GB` Regime B VRAM exemption with thermal/RAM braking preserved), autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default: open filesystem navigation, `write_file`, `append_file`, `run_command`, wired to `ActionKind::SelfWrite` corollary discharge; optional `--sandbox-readonly`), pure-Rust non-blocking 2-stage OpenAI `LlmOrgan` (`LlmWorkerHandle`, `enable_thinking: false` + `json_schema`), `0600` Unix domain socket `RoomServer` + `kartol-room` (`SOCIAL_CHANNEL = 63`), and E2E mock Qwen + fast `< 1 ms` SNN offline autonomy (**20/20 tests PASS**).
-- **Phase 5 (Implemented — `KRTLCHK2` Cognitive Continuity):** Pure-Rust atomic checkpoint v2 (`KRTLCHK2`, FNV-1a checksum, `.tmp` + `sync_all()` + `rename()`) extending the `KRTLCHK1` core payload with the six Phase 4 cognitive structures; `kartol-daemon` `--checkpoint` / `--resume` lifecycle now persists and restores the full Phase 4 cognitive state (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, contextual D1/D2) with monotonic `t_ms` continuation and backward-compatible v1 loading (**4/4 tests PASS**).
+- **Phase 1A (`f38a077` — Implemented):** Pure-Rust CPU/AVX2 zero-heap neural engine, 10 core modules, `Exp A–F`, Criterion benchmarks.
+- **Phase 1B (`28aa61b` — Implemented):** Soft-bounded STDP (`w_max = 20.0`), zero-heap `apply_multiplicative_scaling`, 10-minute stability (`Exp G`).
+- **Phase 2 (`8824d5c` — Implemented):** Zero-alloc `/proc` observer, raw `libc` `inotify` transducer (50 ms coalescing), headless `kartol-daemon` with JSONL heartbeats and `SIGINT`/`SIGTERM` shutdown.
+- **Phase 3 (`318eaa3`, `d5f8ce0` — Implemented):** Atomic `KRTLCHK1` binary checkpointing (`58 ms` load, FNV-1a checksum), dynamic `dlopen` NVML observer, isolated `kartol-gpu-worker`, and `RegimeManager` (`0 MiB` VRAM delta across 50 handovers).
+- **Phase 4 (`c2e005d` — Implemented):** Inside-Out `ContingencyTracker` + `SensoryLexicon`, contextual D1/D2 reinforcement, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` (`Exp H`), regime-aware `HardwareGovernor`, autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default + optional `--sandbox-readonly`) with `SelfWrite` corollary discharge, 2-stage non-blocking `LlmOrgan`, and `0600` Unix socket `kartol-room`.
+- **Phase 5 (In Progress — Cognitive Continuity & Live `Qwen4-35B-A3B` Operation):**
+  - *Part 1 (Implemented):* `KRTLCHK2` pure-Rust binary persistence extending atomic checkpoints and `kartol-daemon --resume` to preserve all Phase 4 cognitive structures (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, contextual D1/D2) with `KRTLCHK1` backward compatibility.
+  - *Part 2 (In Progress):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`<think>`/fence stripping, HTTP error/timeout handling), Regime B exponential `LlmBackoff` + `Braked` guard, resilient interactive `kartol-room` session (`/status`, auto-reconnect), and endurance soak testing.
 
 ---
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — Engineering constitution and invariant rules for contributors and coding agents
-- [docs/FEASIBILITY.md](docs/FEASIBILITY.md) — Full technical, scientific, and hardware feasibility study
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, 8 architectural boundaries, 3-class event queue, Regime A/B lifecycle
-- [docs/MATHEMATICS.md](docs/MATHEMATICS.md) — Exact equations mapped to source variables
-- [docs/EXPERIMENTS_PHASE1A.md](docs/EXPERIMENTS_PHASE1A.md) — Phase 1A experimental protocol, results, and calibration findings
-- [docs/DAEMON_AND_SENSORY_PHASE2.md](docs/DAEMON_AND_SENSORY_PHASE2.md) — Phase 2 Linux `/proc` observer, `inotify` transducer, `kartol-daemon` usage, and storm test results
-- [docs/PERSISTENCE_PHASE3.md](docs/PERSISTENCE_PHASE3.md) — Phase 3.1 `KRTLCHK1` binary checkpoint format, atomic crash recovery, and daemon `--resume` lifecycle
-- [LICENSE](LICENSE) — MIT License
+- [AGENTS.md](AGENTS.md) — Engineering constitution and 8 invariant rules for contributors and coding agents
+- [docs/FEASIBILITY.md](https://www.google.com/search?q=docs%2FFEASIBILITY.md) — Full technical, scientific, and hardware feasibility study
+- [docs/ARCHITECTURE.md](https://www.google.com/search?q=docs%2FARCHITECTURE.md) — Module map, 8 architectural boundaries, 3-class event queue, Regime A/B lifecycle
+- [docs/MATHEMATICS.md](https://www.google.com/search?q=docs%2FMATHEMATICS.md) — Exact equations mapped to source variables
+- [docs/EXPERIMENTS\_PHASE1A.md](https://www.google.com/search?q=docs%2FEXPERIMENTS_PHASE1A.md) — Phase 1A experimental protocol, results, and calibration findings
+- [docs/DAEMON\_AND\_SENSORY\_PHASE2.md](https://www.google.com/search?q=docs%2FDAEMON_AND_SENSORY_PHASE2.md) — Phase 2 Linux `/proc` observer, `inotify` transducer, `kartol-daemon` usage, and storm test results
+- [docs/PERSISTENCE\_PHASE3.md](https://www.google.com/search?q=docs%2FPERSISTENCE_PHASE3.md) — Atomic `KRTLCHK1` / `KRTLCHK2` binary checkpoint format, crash recovery, and daemon `--resume` lifecycle
+- [LICENSE](https://www.google.com/search?q=LICENSE) — MIT License

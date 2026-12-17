@@ -2,8 +2,8 @@ pub mod llm_organ;
 pub mod tool_broker;
 
 pub use llm_organ::{
-    post_chat_completions, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,
-    LlmWorkerHandle, VerdictKind,
+    post_chat_completions, sanitize_llm_json_payload, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest,
+    LlmResponse, LlmVerdict, LlmWorkerHandle, VerdictKind,
 };
 pub use tool_broker::{
     tools_schema_json, HostToolBroker, ToolPolicy, MAX_SESSION_EVIDENCE_BYTES,

@@ -41,7 +41,7 @@ This document is the binding reference for all coding agents and human contribut
 | `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1` / `KRTLCHK2`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
 | `regime` | `src/regime/mod.rs` | `RegimeManager` (`RegimeAOffline` $\leftrightarrow$ `RegimeBLlmActive`, zero-zombie worker shutdown, VRAM gate) |
 | `cognition` | `src/cognition/contingency.rs`, `epistemic_bridge.rs` | Inside-Out `ContingencyTracker`, `SensoryLexicon`, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` |
-| `bridge` | `src/bridge/tool_broker.rs`, `llm_organ.rs` | Autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default: open read/write/`run_command`; optional `--sandbox-readonly`) + non-blocking 2-stage `LlmOrgan` |
+| `bridge` | `src/bridge/tool_broker.rs`, `llm_organ.rs` | Autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default: open read/write/`run_command`; optional `--sandbox-readonly`) + non-blocking 2-stage `LlmOrgan`; resilient Stage B parsing via `sanitize_llm_json_payload` (strips leaked thinking blocks, markdown fences, prose) + strict HTTP status rejection (non-200 → clean `Offline` error, no panic) |
 | `ipc` | `src/ipc/room_socket.rs` | Non-blocking `0600` Unix domain socket `RoomServer` (`SOCIAL_CHANNEL = 63`) + `insights.jsonl` |
 | `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs`, `kartol-room.rs` | Headless daemon (`--room`/`--llm-endpoint`/`--sandbox-readonly`), isolated GPU worker, and shared room client |
 

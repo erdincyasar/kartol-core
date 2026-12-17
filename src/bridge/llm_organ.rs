@@ -190,16 +190,15 @@ impl LlmOrgan {
             return LlmOutcome::ProtocolError("missing choices[0].message.content".to_string());
         };
 
-        // Handle responses wrapped in markdown fences or extra prose gracefully.
-        let json_slice = match (content.find('{'), content.rfind('}')) {
-            (Some(s), Some(e)) if e > s => &content[s..=e],
-            _ => {
-                return LlmOutcome::ProtocolError(format!(
-                    "Stage B content is not a JSON object: {}",
-                    truncate_utf8(content, 160)
-                ));
-            }
-        };
+        // Handle responses wrapped in markdown fences, leaked thinking blocks,
+        // or extra prose gracefully (real llama-server behavior).
+        let json_slice = sanitize_llm_json_payload(&content);
+        if !json_slice.starts_with('{') || !json_slice.ends_with('}') {
+            return LlmOutcome::ProtocolError(format!(
+                "Stage B content is not a JSON object: {}",
+                truncate_utf8(content, 160)
+            ));
+        }
 
         let verdict_str = extract_json_str(json_slice, "verdict")
             .unwrap_or_else(|| "INCONCLUSIVE".to_string());
@@ -292,7 +291,56 @@ impl LlmWorkerHandle {
     }
 }
 
+/// Sanitize a raw LLM text payload into a clean JSON-object slice.
+///
+/// Real `llama-server` responses may leak `</think>...` thinking blocks even with
+/// `enable_thinking: false`, wrap JSON in ```` ```json ```` markdown fences, or add
+/// surrounding prose. This helper strips all of that and returns the first
+/// `{`..last `}` slice (or the trimmed input if no braces are present). Pure and
+/// allocation-free; safe to call on any `&str`.
+pub fn sanitize_llm_json_payload(raw: &str) -> &str {
+    let mut s = raw.trim();
+
+    // 1) Drop every complete ``...`` thinking block (there may be several).
+    const THINK_OPEN: &str = "<</think>";
+    const THINK_CLOSE: &str = "</think>";
+    while let Some(start) = s.find(THINK_OPEN) {
+        match s[start + THINK_OPEN.len()..].find(THINK_CLOSE) {
+            Some(end) => {
+                let after = start + THINK_OPEN.len() + end + THINK_CLOSE.len();
+                s = s[after..].trim_start();
+            }
+            // Unclosed thinking block: nothing usable after it; fall through
+            // to the brace slice, which recovers any JSON leaked inside.
+            None => break,
+        }
+    }
+
+    // 2) Strip a leading ```json / ``` fence line and a trailing ``` fence.
+    if let Some(rest) = s
+        .strip_prefix("```json")
+        .or_else(|| s.strip_prefix("```"))
+    {
+        if let Some(nl) = rest.find('\n') {
+            s = rest[nl + 1..].trim_start();
+        }
+    }
+    if let Some(stripped) = s.strip_suffix("```") {
+        s = stripped.trim_end();
+    }
+
+    // 3) Keep the first `{` .. last `}` slice when present.
+    match (s.find('{'), s.rfind('}')) {
+        (Some(a), Some(b)) if b > a => &s[a..=b],
+        _ => s,
+    }
+}
+
 /// Pure-Rust HTTP/1.1 `POST /v1/chat/completions` over `std::net::TcpStream`.
+///
+/// `timeout` is applied as both read and write timeout; the TCP connect phase
+/// uses a fixed 2 s budget (matches `LlmConfig` default `connect_timeout_ms`)
+/// so an unreachable endpoint fails fast without stalling the SNN poll loop.
 pub fn post_chat_completions(
     endpoint: &str,
     body: &str,
@@ -358,10 +406,16 @@ pub fn post_chat_completions(
 
     let header_str = String::from_utf8_lossy(header_bytes);
     let status_line = header_str.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+    let status_code = status_line.split_whitespace().nth(1).unwrap_or("???");
+    if status_code != "200" {
+        let reason = status_line
+            .split_whitespace()
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join(" ");
         return Err(io::Error::new(
             io::ErrorKind::Other,
-            format!("HTTP error: {}", status_line),
+            format!("HTTP {} {}", status_code, truncate_utf8(reason, 80)),
         ));
     }
 
