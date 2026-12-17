@@ -681,6 +681,9 @@ impl SynapticTagRing {
                 *s = get_u32(bytes, cursor)?;
             }
             t.n_synapses = get_u8(bytes, cursor)?;
+            if t.n_synapses as usize > MAX_TAG_SYNAPSES {
+                return Err("truncated");
+            }
             match get_u8(bytes, cursor)? {
                 0 => t.rule_id = None,
                 1 => t.rule_id = Some(get_u16(bytes, cursor)?),

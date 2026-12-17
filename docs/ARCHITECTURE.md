@@ -47,8 +47,8 @@ src/
     ├── proc_observer.rs          # Zero-alloc /proc/stat & /proc/meminfo -> HardwareGovernor
     ├── inotify_transducer.rs     # Raw libc inotify -> FNV-1a sensory neurons (Telemetry, 50 ms coalescing + SensoryLexicon)
     └── nvml_observer.rs          # Dynamic dlopen NVML GPU VRAM/temp -> HardwareGovernor (zero-alloc sample)
-└── persistence/                  # Phase 3.1 (Implemented): Atomic binary checkpoint & crash recovery
-    └── checkpoint.rs             # KRTLCHK1 little-endian format, FNV-1a checksum, .tmp + sync_all + rename
+└── persistence/                  # Phase 3.1 / Phase 5 (Implemented): Atomic binary checkpoint & crash recovery
+    └── checkpoint.rs             # KRTLCHK1 / KRTLCHK2 little-endian format, FNV-1a checksum, .tmp + sync_all + rename
 └── regime/                       # Phase 3.2 (Implemented): Regime A <-> B child-process VRAM isolation
     └── mod.rs                    # RegimeManager, RegimeState, RegimeError (SIGTERM + wait + VRAM gate)
 └── cognition/                    # Phase 4.1 (Implemented): Inside-Out Contingency & Epistemic Bridge
@@ -122,7 +122,7 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
 |---|---|
 | `/status` | Prints the last 3 non-empty lines of the daemon's `insights.jsonl` (default: socket dir; override with `--insights`); `henuz kayit yok` when absent |
 | `/quit`, `/exit` | Clean exit (code 0) |
-| Auto-reconnect | Re-attempts the `0600` Unix socket every 1 s while the daemon is down; bounded by `--reconnect-retries N` (unbounded by default) |
+| Auto-reconnect | Re-attempts the `0600` Unix socket every 1 s while the daemon is down (bounded by `--reconnect-retries N`, unbounded by default) and forwards the triggering input line once reconnected |
 | Instant daemon output | Reader thread prints every broadcast as `[kartol] <text>` (extracts the JSON `text` field when the line starts with `{`) |
 | Legacy modes | `--say` / `--wait-ms` one-shot and `--say`-only loop preserved byte-for-byte (raw output, no prefix) |
 

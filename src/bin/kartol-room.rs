@@ -266,13 +266,16 @@ fn interactive(path: &Path, insights: &Path, max_retries: Option<u32>) -> io::Re
             || writeln!(stream, "{}", trimmed).is_err()
             || stream.flush().is_err()
         {
-            // Daemon restarted (or socket dropped): reconnect without panicking.
+            // Daemon restarted (or socket dropped): reconnect without panicking
+            // and deliver the pending utterance to the fresh socket.
             eprintln!("[kartol] baglanti koptu, yeniden baglaniliyor...");
             stream = connect_with_retry(path, max_retries, &mut attempt)?;
             let fresh = Arc::new(AtomicBool::new(false));
             spawn_reader(stream.try_clone()?, Arc::clone(&fresh));
             // The old reader thread only touches its own Arc, so no race.
             disconnected = fresh;
+            writeln!(stream, "{}", trimmed)?;
+            stream.flush()?;
         }
     }
 

@@ -293,7 +293,7 @@ impl LlmWorkerHandle {
 
 /// Sanitize a raw LLM text payload into a clean JSON-object slice.
 ///
-/// Real `llama-server` responses may leak `</think>...` thinking blocks even with
+/// Real `llama-server` responses may leak `<think>...</think>` thinking blocks even with
 /// `enable_thinking: false`, wrap JSON in ```` ```json ```` markdown fences, or add
 /// surrounding prose. This helper strips all of that and returns the first
 /// `{`..last `}` slice (or the trimmed input if no braces are present). Pure and
@@ -301,8 +301,8 @@ impl LlmWorkerHandle {
 pub fn sanitize_llm_json_payload(raw: &str) -> &str {
     let mut s = raw.trim();
 
-    // 1) Drop every complete ``...`` thinking block (there may be several).
-    const THINK_OPEN: &str = "<</think>";
+    // 1) Drop every complete `<think>...</think>` thinking block (there may be several).
+    const THINK_OPEN: &str = "<think>";
     const THINK_CLOSE: &str = "</think>";
     while let Some(start) = s.find(THINK_OPEN) {
         match s[start + THINK_OPEN.len()..].find(THINK_CLOSE) {

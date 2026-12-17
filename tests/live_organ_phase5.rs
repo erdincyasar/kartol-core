@@ -109,18 +109,18 @@ fn test_sanitize_llm_json_payload_handles_think_and_fences() {
     assert_eq!(sanitize_llm_json_payload(&fenced), verdict);
 
     // Leaked thinking block followed by fenced JSON.
-    let leaked = format!("<</think>dusunce</think>\n```json\n{}\n```", verdict);
+    let leaked = format!("<think>dusunce</think>\n```json\n{}\n```", verdict);
     assert_eq!(sanitize_llm_json_payload(&leaked), verdict);
 
-    // Think block + markdown fence together, plus surrounding prose.
+    // Think block containing braces + markdown fence together, plus surrounding prose.
     let mixed = format!(
-        "Bazi govde metni <</think>dusunce</think>\n```json\n{}\n``` sonraki metin",
+        "Bazi govde metni <think>ignore {{fake}}</think>\n```json\n{}\n``` sonraki metin",
         verdict
     );
     assert_eq!(sanitize_llm_json_payload(&mixed), verdict);
 
     // Multiple think blocks.
-    let multi = format!("<</think>bir</think><</think>iki</think>plain {}", verdict);
+    let multi = format!("<think>bir</think><think>iki</think>plain {}", verdict);
     assert_eq!(sanitize_llm_json_payload(&multi), verdict);
 
     // Already-clean input passes through unchanged.
@@ -154,7 +154,7 @@ fn test_llm_organ_handles_http_503_without_panic() {
 #[test]
 fn test_llm_organ_handles_malformed_json_and_think_leak() {
     let dirty_content = format!(
-        "<</think>verdict thinking</think>\n```json\n{{\"verdict\":\"SUPPORTED\",\"confidence\":0.9,\"utterance\":\"mock tamam\",\"evidence_summary\":\"mock\"}}\n```",
+        "<think>verdict thinking {{not json}}</think>\n```json\n{{\"verdict\":\"SUPPORTED\",\"confidence\":0.9,\"utterance\":\"mock tamam\",\"evidence_summary\":\"mock\"}}\n```",
     );
     let addr = spawn_mock_server(http_200_response(&dirty_content), 2);
 
@@ -296,6 +296,88 @@ fn test_kartol_room_interactive_quit_and_status() {
         *got_utterance.lock().unwrap(),
         "RoomServer did not receive 'merhaba oda'"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kartol_room_resends_message_after_reconnect() {
+    use std::process::{Command, Stdio};
+
+    use kartol_core::ipc::{RoomInbound, RoomServer};
+
+    let dir = temp_dir("room_reconn");
+    let sock = dir.join("room.sock");
+    let mut srv1 = RoomServer::bind(&sock, None).unwrap();
+
+    let room_bin = env!("CARGO_BIN_EXE_kartol-room");
+    let mut child = Command::new(room_bin)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--reconnect-retries")
+        .arg("10")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("kartol-room spawn failed");
+    let mut stdin = child.stdin.take().unwrap();
+
+    // Wait for initial connection to register on srv1.
+    let mut buf = Vec::new();
+    let mut connected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        buf.clear();
+        srv1.poll_inbound(&mut buf);
+        if buf
+            .iter()
+            .any(|ev| matches!(ev, RoomInbound::PeerEntered))
+        {
+            connected = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(connected, "kartol-room failed to connect to srv1");
+
+    // Simulate daemon restart: drop srv1, let reader hit EOF, then bind srv2.
+    drop(srv1);
+    thread::sleep(Duration::from_millis(150));
+    let mut srv2 = RoomServer::bind(&sock, None).unwrap();
+
+    // First line typed while disconnected must trigger reconnect AND be delivered.
+    stdin
+        .write_all(b"yeniden baglaninca gitmeli\n")
+        .unwrap();
+    stdin.flush().unwrap();
+
+    let mut delivered = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        buf.clear();
+        srv2.poll_inbound(&mut buf);
+        if buf.iter().any(|ev| {
+            matches!(ev, RoomInbound::HumanUtterance(t) if t == "yeniden baglaninca gitmeli")
+        }) {
+            delivered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        delivered,
+        "kartol-room dropped line instead of resending after reconnect"
+    );
+
+    stdin.write_all(b"/quit\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("[ROOM-RECONNECT] stdout:\n{}", stdout);
+    assert!(out.status.success(), "room exit non-zero: {:?}", out.status);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

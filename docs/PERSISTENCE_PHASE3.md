@@ -71,11 +71,11 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 
 ## Phase 5 (Tamamlandı): KRTLCHK2 Atomik Checkpoint v2 Formatı
 
-- **Format (`KRTLCHK2`, version 2):** 36 baytlık başlık (`CHECKPOINT_MAGIC_V2 = b"KRTLCHK2"`, `CHECKPOINT_VERSION_V2 = 2`, `t_us`, `payload_len`, `fnv1a_64(payload)`) + payload: mevcut v1 çekirdek payload'ı (NeuronArena, SynapseSlabAllocator, NeuromodulatorBus, EpisodicBuffer) + sırasıyla `contingency`, `lexicon`, `chunker`, `rules`, `tags`, `action_selection` `encode_binary` çıktıları. Yazma yolu aynı: `<path>.tmp` + `sync_all()` + atomik `rename()`.
+- **Format (`KRTLCHK2`, version 2):** 36 baytlık başlık (`CHECKPOINT_MAGIC_V2 = b"KRTLCHK2"`, `CHECKPOINT_VERSION_V2 = 2`, `t_us`, `payload_len`, `fnv1a_64(payload)`) + payload: mevcut v1 çekirdek payload'ı (NeuronArena, SynapseSlabAllocator, NeuromodulatorBus, EpisodicBuffer) + sırasıyla `contingency`, `lexicon`, `chunker`, `rules`, `tags`, `action_selection` `encode_binary` çıktıları. `SynapticTagRing::decode_binary`, `n_synapses <= MAX_TAG_SYNAPSES` sınır denetimi uygular (`truncated` hatası ile olası bozuk payload paniklerini engeller). Yazma yolu aynı: `<path>.tmp` + `sync_all()` + atomik `rename()`.
 - **API:** `save_checkpoint_v2_atomic(path, t_us, arena, slabs, bus, dmn, CognitiveStateRef)` ve `load_checkpoint_v2(path, arena, slabs, bus, dmn, CognitiveStateMut)`. v2 yüklemesinde 6 bilişsel yapı önce geçici değişkenlere çözülür; hepsi hatasız çözülüp `cursor == payload.len()` olunca hedef struct'lara atanır. Bozuk checksum / kırpılmış veri / geçersiz magic durumunda hedef struct'lara hiç dokunulmaz.
 - **Geriye dönük uyumluluk:** `load_checkpoint_v2`, `KRTLCHK1` (version 1) dosyaları kabul eder: çekirdek durum yüklenir, `cog` alanlarına dokunulmadan `Ok(t_us)` döner.
 - **Doğrulanmış test sonuçları (`tests/persistence_phase5.rs`, 4/4 PASS):**
-  - `test_krtlchk2_roundtrip_and_speed`: çekirdek + 6 bilişsel yapı roundtrip'i (`.tmp` kalmadı), ölçülen yükleme süresi **`45 ms`** (< 1000 ms eşiği).
+  - `test_krtlchk2_roundtrip_and_speed`: çekirdek + 6 bilişsel yapı roundtrip'i (`.tmp` kalmadı), ölçülen yükleme süresi **`43–45 ms`** (< 1000 ms eşiği).
   - `test_krtlchk2_corruption_guard`: payload'da 1 bayt flip → `CheckpointError::ChecksumMismatch`, hedefler bozulmadı.
   - `test_krtlchk2_loads_legacy_v1_cleanly`: `save_checkpoint_atomic` (KRTLCHK1) dosyası `load_checkpoint_v2` ile temiz yüklendi, `cog` default kaldı.
   - `test_daemon_krtlchk2_resume_preserves_cognition`: daemon `--checkpoint` ile 2 sn çalıştı → dosya ilk 8 baytı `KRTLCHK2`; `load_checkpoint_v2` (2048 slab kapasitesi) ile `SensoryLexicon`'da sıfırdan farklı kayıt doğrulandı; `--resume` çalıştırması exit `0` ve `t_ms` monoton devam (`run1 son = 1500` → `run2 ilk = 2501`).
@@ -87,5 +87,5 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 
 ## Phase 5 (Tamamlandı): LLM Organ Parser Dayanıklılığı ve Regime B Backoff
 
-- **`sanitize_llm_json_payload` (`src/bridge/llm_organ.rs`, `3998f52`):** Ham LLM çıktısından `<thinking>...</thinking>` bloklarını, ```json çitlerini ve prosa metnini temizleyip yalnızca `{`..`}` JSON dilimini döndürür; panic yok, bozuk girdide `None`/hata yolu. `tests/live_organ_phase5.rs` 3/3 PASS (sanitizer, HTTP 503 no-panic, malformed JSON + think leak).
+- **`sanitize_llm_json_payload` (`src/bridge/llm_organ.rs`, `3998f52` + `<think>` düzeltmesi):** Ham LLM çıktısından `<think>...</think>` bloklarını (içlerinde süslü parantez geçse bile), ```json çitlerini ve prosa metnini temizleyip yalnızca `{`..`}` JSON dilimini döndürür; panic yok, bozuk girdide `None`/hata yolu. `tests/live_organ_phase5.rs` 6/6 PASS (sanitizer, HTTP 503 no-panic, malformed JSON + `<think>` leak, `kartol-room` interactive/status, `kartol-room` reconnect resend, daemon offline backoff).
 - **`LlmBackoff` + `Braked` guard (`src/regime/mod.rs`, `64bf0ec`):** Her `N_SUMMON_LLM` çağrısını üstel backoff ile kapılar (2 s → 4 s → … 60 s tavan, başarıda sıfırlanır); `HardwareGovernor` `Braked` (termal/RAM) iken summon tamamen atlanır. Regime A otonomisi `< 1 ms` sıcak döngüde kesintisiz.

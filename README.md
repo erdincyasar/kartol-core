@@ -142,18 +142,18 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 - **Phase 4 (`c2e005d` — Implemented):** Inside-Out `ContingencyTracker` + `SensoryLexicon`, contextual D1/D2 reinforcement, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` (`Exp H`), regime-aware `HardwareGovernor`, autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default + optional `--sandbox-readonly`) with `SelfWrite` corollary discharge, 2-stage non-blocking `LlmOrgan`, and `0600` Unix socket `kartol-room`.
 - **Phase 5 (Implemented — Cognitive Continuity & Live `Qwen4-35B-A3B` Operation):**
   - *Part 1 (Implemented):* `KRTLCHK2` pure-Rust binary persistence extending atomic checkpoints and `kartol-daemon --resume` to preserve all Phase 4 cognitive structures (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, contextual D1/D2) with `KRTLCHK1` backward compatibility.
-  - *Part 2 (Implemented):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`sanitize_llm_json_payload`: `<thinking>`/fence/prose stripping, HTTP error/timeout handling — `3998f52`), Regime B exponential `LlmBackoff` + `Braked` guard (`64bf0ec`), resilient interactive `kartol-room` session (`/status`, `/quit`, auto-reconnect — `00438ab`), and 10 s endurance soak test with `KRTLCHK2` resume continuity (`tests/soak_phase5.rs`). Suite total: **33 tests, 32 passing** (1 pre-existing environment-dependent failure: `regime_phase3` `GovernorBraked` on real GPU). Live operation guide: [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md).
+  - *Part 2 (Implemented):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`sanitize_llm_json_payload`: `<think>`/fence/prose stripping, HTTP error/timeout handling — `3998f52`), Regime B exponential `LlmBackoff` + `Braked` guard (`64bf0ec`), resilient interactive `kartol-room` session (`/status`, `/quit`, auto-reconnect with line resend — `00438ab`), and 10 s endurance soak test with `KRTLCHK2` resume continuity (`tests/soak_phase5.rs`). Suite total: **36/36 tests passing** across unit and integration suites. Live operation guide: [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md).
 
 ---
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — Engineering constitution and 8 invariant rules for contributors and coding agents
-- [docs/FEASIBILITY.md](https://www.google.com/search?q=docs%2FFEASIBILITY.md) — Full technical, scientific, and hardware feasibility study
-- [docs/ARCHITECTURE.md](https://www.google.com/search?q=docs%2FARCHITECTURE.md) — Module map, 8 architectural boundaries, 3-class event queue, Regime A/B lifecycle
-- [docs/MATHEMATICS.md](https://www.google.com/search?q=docs%2FMATHEMATICS.md) — Exact equations mapped to source variables
-- [docs/EXPERIMENTS\_PHASE1A.md](https://www.google.com/search?q=docs%2FEXPERIMENTS_PHASE1A.md) — Phase 1A experimental protocol, results, and calibration findings
-- [docs/DAEMON\_AND\_SENSORY\_PHASE2.md](https://www.google.com/search?q=docs%2FDAEMON_AND_SENSORY_PHASE2.md) — Phase 2 Linux `/proc` observer, `inotify` transducer, `kartol-daemon` usage, and storm test results
-- [docs/PERSISTENCE\_PHASE3.md](https://www.google.com/search?q=docs%2FPERSISTENCE_PHASE3.md) — Atomic `KRTLCHK1` / `KRTLCHK2` binary checkpoint format, crash recovery, and daemon `--resume` lifecycle
+- [docs/FEASIBILITY.md](docs/FEASIBILITY.md) — Full technical, scientific, and hardware feasibility study
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, 8 architectural boundaries, 3-class event queue, Regime A/B lifecycle
+- [docs/MATHEMATICS.md](docs/MATHEMATICS.md) — Exact equations mapped to source variables
+- [docs/EXPERIMENTS_PHASE1A.md](docs/EXPERIMENTS_PHASE1A.md) — Phase 1A experimental protocol, results, and calibration findings
+- [docs/DAEMON_AND_SENSORY_PHASE2.md](docs/DAEMON_AND_SENSORY_PHASE2.md) — Phase 2 Linux `/proc` observer, `inotify` transducer, `kartol-daemon` usage, and storm test results
+- [docs/PERSISTENCE_PHASE3.md](docs/PERSISTENCE_PHASE3.md) — Atomic `KRTLCHK1` / `KRTLCHK2` binary checkpoint format, crash recovery, and daemon `--resume` lifecycle
 - [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md) — Live `Qwen4-35B-A3B` + `kartol-daemon` + `kartol-room` runbook (RTX 4060 flags, troubleshooting)
-- [LICENSE](https://www.google.com/search?q=LICENSE) — MIT License
+- [LICENSE](LICENSE) — MIT License
