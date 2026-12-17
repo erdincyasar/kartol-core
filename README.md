@@ -47,6 +47,11 @@ cargo build --release --bins
 > `Authorization: Bearer` başlığına yazılır; hiçbir log, JSONL çıktısı ya da hata mesajına
 > sızdırılmaz. Ayrıntı: `docs/LIVE_OPERATION_PHASE5.md`.
 
+> **Sticky VRAM muafiyeti (`ea19b82`):** `--llm-endpoint` verildiğinde Regime B'nin ~7.5 GB'lık
+> VRAM muafiyeti tüm çalışma boyunca sabit açık kalır; paylaşılan `llama-server`'ın VRAM'i
+> çekirdeği tekrar `Braked`'e kilitlemez. GPU termal freni (`>= 92 C`) ve CPU/RAM korumaları
+> aynen sıkıdır. Doğrulama: `tests/governor_sticky.rs`.
+
 ---
 
 ## Architecture & Regime A / B Dataflow
@@ -150,7 +155,7 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 - **Phase 4 (`c2e005d` — Implemented):** Inside-Out `ContingencyTracker` + `SensoryLexicon`, contextual D1/D2 reinforcement, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` (`Exp H`), regime-aware `HardwareGovernor`, autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default + optional `--sandbox-readonly`) with `SelfWrite` corollary discharge, 2-stage non-blocking `LlmOrgan`, and `0600` Unix socket `kartol-room`.
 - **Phase 5 (Implemented — Cognitive Continuity & Live `Qwen4-35B-A3B` Operation):**
   - *Part 1 (Implemented):* `KRTLCHK2` pure-Rust binary persistence extending atomic checkpoints and `kartol-daemon --resume` to preserve all Phase 4 cognitive structures (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, contextual D1/D2) with `KRTLCHK1` backward compatibility.
-  - *Part 2 (Implemented):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`sanitize_llm_json_payload`: `<think>`/fence/prose stripping, HTTP error/timeout handling — `3998f52`), Regime B exponential `LlmBackoff` + `Braked` guard (`64bf0ec`), resilient interactive `kartol-room` session (`/status`, `/quit`, auto-reconnect with line resend — `00438ab`), and 10 s endurance soak test with `KRTLCHK2` resume continuity (`tests/soak_phase5.rs`). Suite total: **36/36 tests passing** across unit and integration suites. Live operation guide: [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md).
+  - *Part 2 (Implemented):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`sanitize_llm_json_payload`: `<think>`/fence/prose stripping, HTTP error/timeout handling — `3998f52`), Regime B exponential `LlmBackoff` + `Braked` guard (`64bf0ec`), resilient interactive `kartol-room` session (`/status`, `/quit`, auto-reconnect with line resend — `00438ab`), and 10 s endurance soak test with `KRTLCHK2` resume continuity (`tests/soak_phase5.rs`), sticky Regime-B VRAM exemption for shared `--llm-endpoint` (`ea19b82`, `tests/governor_sticky.rs`). Suite total: **39/40 tests passing** (1 env-dependent failure: `regime_phase3` GovernorBraked on a loaded GPU). Live operation guide: [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md).
 
 ---
 

@@ -84,7 +84,7 @@ An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both a
 | **P1** | Atomic binary checkpoint & crash recovery (`KRTLCHK1`, FNV-1a checksum, daemon `--resume`) | **Implemented (3.1)** | `src/persistence/checkpoint.rs`, `src/bin/kartol-daemon.rs` |
 | **P1** | Dynamic NVML GPU telemetry feed (`NvmlObserver`) + `HardwareGovernor::can_enter_regime_b` | **Implemented (3.2)** | `src/sensory/nvml_observer.rs`, `src/governor/mod.rs` |
 | **P2** | Child-process `kartol-gpu-worker` & `RegimeManager` VRAM handoff (50-handover `0 MiB` delta verified) | **Implemented (3.2)** | `src/bin/kartol-gpu-worker.rs`, `src/regime/mod.rs` |
-| **P2** | Regime-aware `HardwareGovernor` (`7.5 GB` Regime B VRAM thermal-only exemption) | **Implemented (4.2)** | `src/governor/mod.rs`, `src/regime/mod.rs` |
+| **P2** | Regime-aware `HardwareGovernor` (`7.5 GB` Regime B VRAM thermal-only exemption; sticky when daemon shares `--llm-endpoint`, `ea19b82`) | **Implemented (4.2)** | `src/governor/mod.rs`, `src/regime/mod.rs` |
 | **P2** | Autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default: `write_file`/`append_file`/`run_command`, optional `--sandbox-readonly`), non-blocking 2-stage `LlmOrgan`, `0600` Unix room socket (`kartol-room`) | **Implemented (4.2)** | `src/bridge/`, `src/ipc/`, `src/bin/kartol-room.rs` |
 | **P2** | Inside-Out `ContingencyTracker`, BECCA `FeatureChunker`, CLARION RER `RuleTable`, STC `SynapticTagRing` | **Implemented (4.1)** | `src/cognition/` |
 

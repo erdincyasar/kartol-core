@@ -41,6 +41,12 @@ Tam otonom mod:
 > uyumluluğu). Anahtar yalnızca `Authorization: Bearer` HTTP başlığına yazılır; hiçbir log, JSONL
 > çıktısı ya da hata mesajına asla sızdırılmaz. Doğrulama: `test_llm_organ_bearer_auth_header_optional`.
 
+> **Sticky VRAM muafiyeti (`ea19b82`):** `--llm-endpoint` verildiğinde `HardwareGovernor.regime_b_sticky`
+> açılır ve ~7.5 GB'lık Regime B VRAM muafiyeti tüm çalışma boyunca sabit kalır: paylaşılan
+> `llama-server`'ın VRAM'i yüzünden LLM yanıtı döndükten sonra çekirdek tekrar `Braked`'e kilitlenmez.
+> GPU termal freni (`>= 92 C`) ile CPU/RAM korumaları aynen sıkı uygulanmaya devam eder.
+> Doğrulama: `tests/governor_sticky.rs` (4 test).
+
 Güvenli test modu (dosya yazma kilitli, `run_command` salt-okunur):
 
 ```bash
@@ -64,7 +70,7 @@ Daemon çöküp yeniden başlatılırsa aynı `--checkpoint` dosyasıyla `--resu
 ## Sorun Giderme
 
 1. **`llama-server` kapalıyken `LlmBackoff`:** `N_SUMMON_LLM` çağrıları üstel backoff'a girer (2 s → 4 s → … 60 s tavan), başarıda sıfırlanır. Regime A otonomisi (`< 1 ms` SNN döngüsü) kesintisiz sürer; daemon çökmez.
-2. **GPU `>= 92 C` termal fren:** `HardwareGovernor` `Braked` durumuna geçer (`metabolic_throttle = 0.1`) ve summon tamamen atlanır; soğuyunca `Recovering` ile kademeli geri döner. Fan/termal durumu `nvidia-smi -q -d TEMPERATURE` ile izleyin.
+2. **GPU `>= 92 C` termal fren:** `HardwareGovernor` `Braked` durumuna geçer (`metabolic_throttle = 0.1`) ve summon tamamen atlanır; soğuyunca `Recovering` ile kademeli geri döner. Fan/termal durumu `nvidia-smi -q -d TEMPERATURE` ile izleyin. Not: paylaşılan `--llm-endpoint` modunda VRAM muafiyeti sticky'dir (`ea19b82`) — yalnızca termal/CPU/RAM frenleri devreye girer; VRAM doluluğu tek başına çekirdeği durdurmaz.
 3. **`KRTLCHK1 -> KRTLCHK2` yükseltme:** Eski v1 checkpoint dosyaları `--resume` ile temiz şekilde v2'ye yüklenir (legacy uyumluluk testi: `tests/persistence_phase5.rs`); yeni kayıtlar daima `KRTLCHK2` sihirli baytıyla yazılır.
 4. **`--sandbox-readonly` güvenli test modu:** Canlı LLM/donanım etkilemeden önce `HostToolBroker` yazma araçlarını (`write_file`, `append_file`, `run_command` yazma) kilitler; yalnızca gözlem + öğrenme döngüsü çalışır.
 

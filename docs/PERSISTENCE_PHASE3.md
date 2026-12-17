@@ -59,7 +59,7 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 ## 5. Phase 3.2 Extension: Offline GPU Worker, Dynamic NVML & Regime A $\leftrightarrow$ B Handoff (`commit d5f8ce0`)
 
 - **Checkpoint-Backed Offline Worker (`src/bin/kartol-gpu-worker.rs`):** Accepts `--checkpoint <PATH>` to load a `KRTLCHK1` snapshot, run batch `apply_multiplicative_scaling` + `prune_weak_synapses(0.05)`, and atomically save it back via `save_checkpoint_atomic`.
-- **Dynamic NVML (`src/sensory/nvml_observer.rs`):** Loads `libnvidia-ml.so.1` via `libc::dlopen`/`dlsym` (zero external crates, zero heap in `sample()`, graceful `None` fallback). Feeds `HardwareGovernor::update_gpu` (`>= 85 C` Warning, `>= 92 C` Braked) and `can_enter_regime_b(min_free_vram_bytes)` without touching `serotonin`.
+- **Dynamic NVML (`src/sensory/nvml_observer.rs`):** Loads `libnvidia-ml.so.1` via `libc::dlopen`/`dlsym` (zero external crates, zero heap in `sample()`, graceful `None` fallback). Feeds `HardwareGovernor::update_gpu` (`>= 85 C` Warning, `>= 92 C` Braked) and `can_enter_regime_b(min_free_vram_bytes)` without touching `serotonin`. With `regime_b_sticky` set (daemon shares `--llm-endpoint`), the ~7.5 GB Regime B VRAM exemption stays open for the whole run (`ea19b82`).
 - **Regime Manager (`src/regime/mod.rs`):** Enforces deterministic `SIGTERM` + `wait()` (fallback `SIGKILL` + `wait()`) on `kartol-gpu-worker` before admitting Regime B.
 - **Verified RTX 4060 Hardware Results (`tests/regime_phase3.rs`, 15/15 PASS):**
   - Live NVML: `total = 8188 MiB`, `used = 382 MiB`, `free = 7805 MiB`, `temp = 36 C`.
