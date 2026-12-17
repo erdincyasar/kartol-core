@@ -5,7 +5,7 @@ This document is the binding reference for all coding agents and human contribut
 ## 1. Project Identity
 - **KARTOL-CC** is an event-driven, developmental Spiking Neural Network (SNN) cognitive core written in pure Rust (Phase 1A).
 - It is **not** an LLM orchestration framework, RAG pipeline, or prompt router.
-- `Qwen4-35B-A3B` (`llama.cpp`, *Planned — Phase 3/4*) is an external specialist organ invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia competition — never the central controller.
+- `Qwen4-35B-A3B` (`llama.cpp`, *Implemented — Phase 5 live operation*) is an external specialist organ invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia competition — never the central controller.
 - Do not claim subjective consciousness; the engineering goal is functional autonomy and continuous structural adaptation.
 
 ## 2. Eight Invariant Architectural Boundaries

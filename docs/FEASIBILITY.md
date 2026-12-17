@@ -20,9 +20,9 @@ Feasibility for Phases 1B–4 is **conditional** on:
 | Resource | Specification | Engineering Implication |
 |---|---|---|
 | **CPU** | AMD Ryzen 7 7735HS (Zen 3+, 8C/16T) | **AVX2 only (no AVX-512)**. `512 KiB` L2 per core, `32 MiB` shared L3. |
-| **RAM** | 48 GB DDR5-4800 | Ample host memory for pre-allocated SoA arenas, slab pools, and host-side `llama.cpp` KV/layer offload (*Planned — Phase 4*). |
-| **GPU** | NVIDIA RTX 4060 Laptop (8 GB VRAM, 75 W) | Not used in Phase 1A. Tight 8 GB ceiling requires strict Regime A/B process-level VRAM handoff (*Planned — Phase 3/4*). |
-| **OS** | Pop!_OS 22.04 LTS | Linux `inotify` / `/proc` sensory feeds and NVML telemetry (*Planned — Phase 2*). |
+| **RAM** | 48 GB DDR5-4800 | Ample host memory for pre-allocated SoA arenas, slab pools, and host-side `llama.cpp` KV/layer offload (*Implemented — Phase 4/5*). |
+| **GPU** | NVIDIA RTX 4060 Laptop (8 GB VRAM, 75 W) | Not used in Phase 1A. Tight 8 GB ceiling requires strict Regime A/B process-level VRAM handoff (*Implemented — Phases 3–5*). |
+| **OS** | Pop!_OS 22.04 LTS | Linux `inotify` / `/proc` sensory feeds and NVML telemetry (*Implemented — Phase 2*). |
 
 ---
 
@@ -60,14 +60,14 @@ Per synapse slot (`u32` sources & targets; `u16` forbidden):
 
 ---
 
-## 4. 8 GB VRAM & Regime A / B Isolation Analysis *(Planned — Phases 3–4)*
+## 4. 8 GB VRAM & Regime A / B Isolation Analysis *(Implemented — Phases 3–5)*
 
 An NVIDIA RTX 4060 Laptop GPU provides **8 GB (8,192 MiB) VRAM**. Running both an SNN CUDA context and a quantized `Qwen4-35B-A3B` (`llama.cpp`, MoE partial GPU offload) inside the same process risks `~300–500 MiB` of persistent CUDA context fragmentation and OOM contention.
 
 **Architectural Mitigation (Child-Process Isolation):**
 - **Phase 1A (Current):** Zero GPU/CUDA dependencies in `Cargo.toml`. `GpuWorkerController` (`src/runtime/mod.rs`) defines the trait boundary (`submit`, `poll`, `shutdown`) for an isolated child process.
-- **Regime A (Autonomous SNN — Planned Phase 3):** `kartol-gpu-worker` runs as a separate OS child process for optional batch acceleration while `llama.cpp` is offline.
-- **Regime B (Specialist Summon — Planned Phase 4):** When `ActionCore::N_SUMMON_LLM` wins D1/D2 competition, the host calls `GpuWorkerController::shutdown()`, waiting for `kartol-gpu-worker` to `exit` so the OS/driver reclaims 100% of its CUDA context before invoking `llama.cpp`.
+- **Regime A (Autonomous SNN — Implemented Phase 3):** `kartol-gpu-worker` runs as a separate OS child process for optional batch acceleration while `llama.cpp` is offline.
+- **Regime B (Specialist Summon — Implemented Phases 4–5):** When `ActionCore::N_SUMMON_LLM` wins D1/D2 competition, the host calls `GpuWorkerController::shutdown()`, waiting for `kartol-gpu-worker` to `exit` so the OS/driver reclaims 100% of its CUDA context before invoking `llama.cpp`.
 
 ---
 

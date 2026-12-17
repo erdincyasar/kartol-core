@@ -6,7 +6,7 @@
 
 ### The 8 Invariant Architectural Boundaries
 1. **Hardware Safety ≠ Serotonin:** `HardwareGovernor` (`src/governor/mod.rs`) is strictly isolated from `NeuromodulatorBus` (`src/modulator/bus.rs`) and holds absolute priority.
-2. **`Qwen4` Is Not the Controller:** Any external LLM (*Planned — Phase 3/4*) is an optional specialist organ, never the executive loop.
+2. **`Qwen4` Is Not the Controller:** Any external LLM (*Implemented — Phase 5 live operation*) is an optional specialist organ, never the executive loop.
 3. **Endogenous Autonomy (Regime A):** With external input at `0` and any LLM offline, `EndogenousPacemaker` sustains discrete `EventSource::Internal` waves (`SO = 1.5 Hz`, `Spindle = 12 Hz`, `SEED_COUNT = 16`, no continuous current injection) alongside `DMN` replay and local STDP.
 4. **Storage ≠ Learning:** Writing traces into `EpisodicBuffer` is memory storage; learning requires synaptic weight/structural updates (`ThreeFactorStdp`, `rewire_synapses`, neurogenesis).
 5. **Gated Silent-Synapse Neurogenesis:** Spawning immature neurons (`mature = false`) is gated by high prediction error AND mean metaplasticity `mean_mu > 0.75` (`MU_NEUROGENESIS_GATE`).
@@ -99,7 +99,7 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
 
 ---
 
-## 5. Regime A / Regime B Lifecycle *(Planned — Phases 3–4)*
+## 5. Regime A / Regime B Lifecycle *(Implemented — Phases 3–5)*
 
 1. **Regime A (Default Autonomous Operation):**
    - `kartol-core` runs continuously on CPU/AVX2.
