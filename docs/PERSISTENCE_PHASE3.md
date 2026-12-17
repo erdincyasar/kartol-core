@@ -64,3 +64,6 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 - **Verified RTX 4060 Hardware Results (`tests/regime_phase3.rs`, 15/15 PASS):**
   - Live NVML: `total = 8188 MiB`, `used = 382 MiB`, `free = 7805 MiB`, `temp = 36 C`.
   - 50 consecutive Regime A (`--probe-cuda` 32 MiB VRAM) $\leftrightarrow$ B handovers: `after_5 = 7805 MiB`, `after_50 = 7805 MiB`, **`delta = 0 MiB`**, 0 zombie processes.
+
+## Phase 5 (In Progress): KRTLCHK2 Cognitive Codec
+`ContingencyTracker` ve `SensoryLexicon` için saf Rust little-endian ikili codec (`encode_binary` / `decode_binary`) eklendi; dış crate yok, sıcak yollar (zero-heap) değişmedi. Birim testler (`cognition::contingency::tests`: roundtrip + truncated-buffer) 2/2 PASS.

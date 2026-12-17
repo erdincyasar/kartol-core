@@ -296,3 +296,224 @@ impl ContingencyTracker {
         self.channels.get(channel)
     }
 }
+
+// ---------------------------------------------------------------------------
+// KRTLCHK2: pure-Rust little-endian binary codec (cold path only; zero-heap
+// hot loops are untouched). No external crates — std + to_le_bytes only.
+// ---------------------------------------------------------------------------
+
+fn put_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(if v { 1u8 } else { 0u8 });
+}
+
+fn put_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_bits().to_le_bytes());
+}
+
+fn get_u8(bytes: &[u8], cur: &mut usize) -> Result<u8, &'static str> {
+    if *cur + 1 > bytes.len() {
+        return Err("truncated");
+    }
+    let v = bytes[*cur];
+    *cur += 1;
+    Ok(v)
+}
+
+fn get_u32(bytes: &[u8], cur: &mut usize) -> Result<u32, &'static str> {
+    if *cur + 4 > bytes.len() {
+        return Err("truncated");
+    }
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&bytes[*cur..*cur + 4]);
+    *cur += 4;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn get_u64(bytes: &[u8], cur: &mut usize) -> Result<u64, &'static str> {
+    if *cur + 8 > bytes.len() {
+        return Err("truncated");
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&bytes[*cur..*cur + 8]);
+    *cur += 8;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn get_bool(bytes: &[u8], cur: &mut usize) -> Result<bool, &'static str> {
+    let v = get_u8(bytes, cur)?;
+    Ok(v != 0)
+}
+
+fn get_f32(bytes: &[u8], cur: &mut usize) -> Result<f32, &'static str> {
+    Ok(f32::from_bits(get_u32(bytes, cur)?))
+}
+
+fn get_action_kind(bytes: &[u8], cur: &mut usize) -> Result<ActionKind, &'static str> {
+    match get_u8(bytes, cur)? {
+        0 => Ok(ActionKind::SelfWrite),
+        1 => Ok(ActionKind::SaccadeInspect),
+        2 => Ok(ActionKind::VocalProbe),
+        _ => Err("invalid enum tag"),
+    }
+}
+
+impl SensoryLexicon {
+    /// Serialize all 64 slots in fixed little-endian layout (cold path).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for s in self.slots.iter() {
+            out.extend_from_slice(&s.label);
+            put_u8(out, s.len);
+            put_u32(out, s.mask);
+            put_u64(out, s.last_t_us);
+            put_u64(out, s.hits);
+        }
+    }
+
+    /// Deserialize from `bytes` starting at `cursor`; `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        let mut lex = SensoryLexicon::new();
+        for s in lex.slots.iter_mut() {
+            if *cursor + SYMBOL_BYTES > bytes.len() {
+                return Err("truncated");
+            }
+            s.label.copy_from_slice(&bytes[*cursor..*cursor + SYMBOL_BYTES]);
+            *cursor += SYMBOL_BYTES;
+            s.len = get_u8(bytes, cursor)?;
+            s.mask = get_u32(bytes, cursor)?;
+            s.last_t_us = get_u64(bytes, cursor)?;
+            s.hits = get_u64(bytes, cursor)?;
+        }
+        Ok(lex)
+    }
+}
+
+impl ContingencyTracker {
+    /// Serialize traces + channel stats in fixed little-endian layout (cold path).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for tr in self.traces.iter() {
+            put_bool(out, tr.active);
+            put_u8(out, tr.kind as u8);
+            put_u64(out, tr.t_us);
+            put_u64(out, tr.responded_mask);
+        }
+        for ch in self.channels.iter() {
+            for &t in ch.trials.iter() {
+                put_u32(out, t);
+            }
+            for &h in ch.hits.iter() {
+                put_u32(out, h);
+            }
+            put_u32(out, ch.bg_events);
+            put_u32(out, ch.bg_windows);
+            put_f32(out, ch.mean_latency_ms);
+            put_f32(out, ch.novelty_ema);
+            put_u64(out, ch.last_payload_sig);
+            put_bool(out, ch.has_payload);
+            put_u32(out, ch.total_events);
+        }
+    }
+
+    /// Deserialize from `bytes` starting at `cursor`; `Err("truncated")` / `Err("invalid enum tag")`.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        let mut t = ContingencyTracker::new();
+        for tr in t.traces.iter_mut() {
+            tr.active = get_bool(bytes, cursor)?;
+            tr.kind = get_action_kind(bytes, cursor)?;
+            tr.t_us = get_u64(bytes, cursor)?;
+            tr.responded_mask = get_u64(bytes, cursor)?;
+        }
+        for ch in t.channels.iter_mut() {
+            for dst in ch.trials.iter_mut() {
+                *dst = get_u32(bytes, cursor)?;
+            }
+            for dst in ch.hits.iter_mut() {
+                *dst = get_u32(bytes, cursor)?;
+            }
+            ch.bg_events = get_u32(bytes, cursor)?;
+            ch.bg_windows = get_u32(bytes, cursor)?;
+            ch.mean_latency_ms = get_f32(bytes, cursor)?;
+            ch.novelty_ema = get_f32(bytes, cursor)?;
+            ch.last_payload_sig = get_u64(bytes, cursor)?;
+            ch.has_payload = get_bool(bytes, cursor)?;
+            ch.total_events = get_u32(bytes, cursor)?;
+        }
+        Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_contingency_tracker_binary_roundtrip() {
+        let mut t = ContingencyTracker::new();
+        t.record_action(ActionKind::SelfWrite, 1_000);
+        t.record_action(ActionKind::VocalProbe, 2_000);
+        t.observe_sensory(3, 3_000, 0xAA);
+        t.observe_sensory(3, 50_000, 0xBB);
+        t.observe_sensory(7, 60_000, 0xCC);
+        t.tick_background_window();
+        t.expire_due(CONTINGENCY_WINDOW_US + 1);
+
+        let mut buf = Vec::new();
+        t.encode_binary(&mut buf);
+        let mut cur = 0usize;
+        let d = ContingencyTracker::decode_binary(&buf, &mut cur).expect("decode");
+        assert_eq!(cur, buf.len());
+
+        for ch in 0..MAX_CHANNELS {
+            let a = t.stats(ch).unwrap();
+            let b = d.stats(ch).unwrap();
+            assert_eq!(a.trials, b.trials);
+            assert_eq!(a.hits, b.hits);
+            assert_eq!(a.bg_events, b.bg_events);
+            assert_eq!(a.bg_windows, b.bg_windows);
+            assert_eq!(a.mean_latency_ms.to_bits(), b.mean_latency_ms.to_bits());
+            assert_eq!(a.novelty_ema.to_bits(), b.novelty_ema.to_bits());
+            assert_eq!(a.last_payload_sig, b.last_payload_sig);
+            assert_eq!(a.has_payload, b.has_payload);
+            assert_eq!(a.total_events, b.total_events);
+        }
+
+        let mut cur = 0usize;
+        assert!(ContingencyTracker::decode_binary(&buf[..buf.len() - 1], &mut cur).is_err());
+    }
+
+    #[test]
+    fn test_sensory_lexicon_binary_roundtrip() {
+        let mut lex = SensoryLexicon::new();
+        lex.bind(0, b"input_node_0", 0x0000_0080, 1_000);
+        lex.bind(1, b"watchdog", 0x0000_0002, 2_000);
+        lex.bind(63, b"deep_slot", 0xFFFF_FFFF, 3_000);
+
+        let mut buf = Vec::new();
+        lex.encode_binary(&mut buf);
+        let mut cur = 0usize;
+        let d = SensoryLexicon::decode_binary(&buf, &mut cur).expect("decode");
+        assert_eq!(cur, buf.len());
+
+        for i in 0..LEXICON_SLOTS {
+            assert_eq!(lex.slots[i].label, d.slots[i].label);
+            assert_eq!(lex.slots[i].len, d.slots[i].len);
+            assert_eq!(lex.slots[i].mask, d.slots[i].mask);
+            assert_eq!(lex.slots[i].last_t_us, d.slots[i].last_t_us);
+            assert_eq!(lex.slots[i].hits, d.slots[i].hits);
+        }
+
+        let mut cur = 0usize;
+        assert!(SensoryLexicon::decode_binary(&buf[..buf.len() - 1], &mut cur).is_err());
+    }
+}
