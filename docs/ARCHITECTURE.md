@@ -62,7 +62,7 @@ src/
 └── bin/
     ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, --checkpoint/--resume, --room, --llm-endpoint, --sandbox-readonly
     ├── kartol-gpu-worker.rs      # Isolated Regime A child worker: --probe-cuda, --checkpoint, --hold-until-signal
-    └── kartol-room.rs            # Shared room terminal presence client (--socket, --say, --wait-ms)
+    └── kartol-room.rs            # Shared room client: REPL (/status, /quit), auto-reconnect, --insights, --reconnect-retries; legacy --say/--wait-ms
 ```
 
 ### Region Identifiers (`src/arena/neuron_arena.rs`)
@@ -111,3 +111,21 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
 3. **Transition B $\rightarrow$ A:**
    - `llama.cpp` releases VRAM; `kartol-core` integrates the returned evidence via `EventQueue` and resumes Regime A (spawning `kartol-gpu-worker` again only if needed).
    - **Offline resilience:** `LlmBackoff` (regime layer) gates every `N_SUMMON_LLM` submit with exponential backoff (2 s → 4 s → … capped at 60 s, reset on success), and the summon is skipped entirely while `HardwareGovernor` is `Braked` (thermal/RAM). The SNN hot loop keeps running at `< 1 ms` latency with Regime A autonomy unblocked.
+
+---
+
+## 6. `kartol-room` Resilient Interactive Session *(Implemented — Task 07)*
+
+`src/bin/kartol-room.rs` runs as an interactive REPL when invoked without `--say`/`--wait-ms`:
+
+| Feature | Behavior |
+|---|---|
+| `/status` | Prints the last 3 non-empty lines of the daemon's `insights.jsonl` (default: socket dir; override with `--insights`); `henuz kayit yok` when absent |
+| `/quit`, `/exit` | Clean exit (code 0) |
+| Auto-reconnect | Re-attempts the `0600` Unix socket every 1 s while the daemon is down; bounded by `--reconnect-retries N` (unbounded by default) |
+| Instant daemon output | Reader thread prints every broadcast as `[kartol] <text>` (extracts the JSON `text` field when the line starts with `{`) |
+| Legacy modes | `--say` / `--wait-ms` one-shot and `--say`-only loop preserved byte-for-byte (raw output, no prefix) |
+
+Design notes:
+- `RoomServer` remains **broadcast-only** (no request/response protocol); `/status` is resolved client-side by reading the file the daemon already writes, so no protocol change is needed and **Boundary 7** holds (no task/reward remote-control commands; `SOCIAL_CHANNEL = 63`).
+- Integration test: `tests/live_organ_phase5.rs::test_kartol_room_interactive_quit_and_status` (REPL `/status` + message round-trip through a live `RoomServer`).
