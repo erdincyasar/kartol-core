@@ -18,7 +18,8 @@ use kartol_core::arena::neuron_arena::{
 };
 use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
 use kartol_core::bridge::{
-    LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, PolicyConfig, ToolPolicy, VerdictKind,
+    sanitize_room_utterance, LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, PolicyConfig,
+    ToolPolicy, VerdictKind,
 };
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, FeatureChunker, RuleTable,
@@ -540,6 +541,14 @@ fn main() -> io::Result<()> {
                 match ev {
                     RoomInbound::PeerEntered => {
                         contingency.observe_sensory(SOCIAL_CHANNEL, now_us, 1);
+                        if let Some(ref mut room) = room_server {
+                            room.broadcast_system(now_us / 1_000, "oda üyesi girdi (peer bağlandı)");
+                        }
+                    }
+                    RoomInbound::PeerLeft => {
+                        if let Some(ref mut room) = room_server {
+                            room.broadcast_system(now_us / 1_000, "oda üyesi ayrıldı (peer bağlantısı kapandı)");
+                        }
                     }
                     RoomInbound::HumanUtterance(text) => {
                         let sig = fnv1a_64(text.as_bytes());
@@ -594,14 +603,22 @@ fn main() -> io::Result<()> {
                         );
                     }
                     if !v.utterance.is_empty() {
+                        let clean = sanitize_room_utterance(&v.utterance);
                         if let Some(ref mut room) = room_server {
-                            room.broadcast_utterance(
-                                now_us / 1_000,
-                                v.verdict.as_str(),
-                                v.confidence,
-                                &v.utterance,
-                                &v.evidence_summary,
-                            );
+                            if clean.is_empty() {
+                                room.broadcast_system(
+                                    now_us / 1_000,
+                                    "LLM çıktısı dejenerate bulundu, yayınlandığı filtreledi",
+                                );
+                            } else {
+                                room.broadcast_utterance(
+                                    now_us / 1_000,
+                                    v.verdict.as_str(),
+                                    v.confidence,
+                                    &clean,
+                                    &v.evidence_summary,
+                                );
+                            }
                         }
                     }
                 } else {

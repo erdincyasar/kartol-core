@@ -366,6 +366,130 @@ pub fn sanitize_llm_json_payload(raw: &str) -> &str {
     }
 }
 
+/// Clean a raw LLM utterance before it is shown in the shared room.
+///
+/// Real llama-server responses sometimes leak chat-template special tokens
+/// (`<|...|>`), angle-bracket pseudo-tokens (`⟨5⟩⟨6⟩...`) or collapse into
+/// degenerate symbol repetition. This filter:
+/// - strips `<|...|>` special-token sequences;
+/// - strips runs of angle-bracket tokens;
+/// - drops isolated stray `{`/`}` fragments at the edges;
+/// - returns an empty string when the text is degenerate (a short pattern
+///   repeated many times, or mostly non-alphanumeric noise) so callers can
+///   filter the utterance instead of broadcasting model garbage.
+pub fn sanitize_room_utterance(raw: &str) -> String {
+    let mut s = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && raw[i..].starts_with("<|") {
+            if let Some(end) = raw[i..].find("|>") {
+                i += end + 2;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        let w = ch.len_utf8();
+        // Angle-bracket pseudo-token runs: ⟨N⟩ / 〈N⟩ style.
+        if matches!(ch, '⟨' | '〉' | '〈' | '⟩' | '❬' | '❭') {
+            i += w;
+            while i < bytes.len() {
+                let c2 = raw[i..].chars().next().unwrap();
+                if matches!(c2, '⟨' | '〉' | '〈' | '⟩' | '❬' | '❭' | '0'..='9' | ' ') {
+                    i += c2.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        s.push(ch);
+        i += w;
+    }
+
+    // Drop isolated stray braces at the edges (e.g. a leaked `}` prefix).
+    let trimmed = s.trim();
+    let core = trimmed
+        .trim_start_matches(['{', ' ', '\t'])
+        .trim_end_matches(['}', ' ', '\t']);
+    let core = core.trim();
+
+    if is_degenerate_text(core) {
+        return String::new();
+    }
+    core.to_string()
+}
+
+/// Degenerate-repeat / symbol-noise detector for room utterances.
+fn is_degenerate_text(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return true;
+    }
+
+    // Mostly-symbol noise: very little alphanumeric content.
+    let alnum = chars.iter().filter(|c| c.is_alphanumeric()).count();
+    if alnum * 4 < n && n > 8 {
+        return true;
+    }
+
+    // Repeated short pattern: find the longest run where a pattern of
+    // length 1..=8 repeats consecutively many times.
+    let mut best_run = 0usize;
+    for plen in 1..=8usize {
+        if plen > n {
+            break;
+        }
+        let mut i = 0usize;
+        while i + plen <= n {
+            let mut reps = 1usize;
+            while i + (reps + 1) * plen <= n
+                && chars[i + reps * plen..i + (reps + 1) * plen] == chars[i..i + plen]
+            {
+                reps += 1;
+            }
+            let run = reps * plen;
+            if run >= 12 && run > best_run {
+                best_run = run;
+            }
+            i += plen;
+        }
+    }
+    best_run * 2 >= n && best_run >= 12
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_room_utterance;
+
+    #[test]
+    fn keeps_normal_turkish_utterance() {
+        let ok = "Sistem şu an derin bir kararlılık modunda. Sürpriz seviyesi normal sınırlar içinde.";
+        assert_eq!(sanitize_room_utterance(ok), ok);
+    }
+
+    #[test]
+    fn strips_special_and_angle_tokens() {
+        let raw = "Merhaba <|confidence|> dünya ⟨5⟩⟨6⟩⟨7⟩ buradayım";
+        // The angle-token run also consumes its trailing space.
+        assert_eq!(sanitize_room_utterance(raw), "Merhaba  dünya buradayım");
+    }
+
+    #[test]
+    fn filters_degenerate_repetition() {
+        let garbage = "}⟨5⟩⟨6⟩⟨7⟩⟨8⟩⟨9⟩⟨0⟩⟨1⟩⟨2⟩⟨3⟩⟨4⟩⟨5⟩⟨6⟩⟨7⟩⟨8⟩⟨9⟩";
+        assert!(sanitize_room_utterance(garbage).is_empty());
+        let rep = "abcabcabcabcabcabcabcabcabcabc";
+        assert!(sanitize_room_utterance(rep).is_empty());
+    }
+
+    #[test]
+    fn filters_symbol_noise() {
+        assert!(sanitize_room_utterance("}}}{{{]]][[>>><<<").is_empty());
+    }
+}
+
 /// Pure-Rust HTTP/1.1 `POST /v1/chat/completions` over `std::net::TcpStream`.
 ///
 /// `timeout` is applied as both read and write timeout; the TCP connect phase

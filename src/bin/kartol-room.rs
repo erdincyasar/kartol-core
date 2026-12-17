@@ -161,7 +161,7 @@ fn connect_with_retry(
                     }
                 }
                 eprintln!(
-                    "[kartol] daemon baglantisi yok (deneme {}), 1 sn sonra tekrar denenecek: {}",
+                    "[system] daemon baglantisi yok (deneme {}), 1 sn sonra tekrar denenecek: {}",
                     attempt, e
                 );
                 thread::sleep(Duration::from_secs(1));
@@ -184,7 +184,27 @@ fn print_status(insights: &Path) {
     }
 }
 
-/// Render an incoming room line: JSON frames show their `text` field readably.
+/// Extract the `"from"` field value from a JSON room frame (fallback `kartol`).
+fn extract_from(t: &str) -> String {
+    const KEY: &str = "\"from\":\"";
+    if let Some(idx) = t.find(KEY) {
+        let rest = &t[idx + KEY.len()..];
+        let mut out = String::new();
+        for ch in rest.chars() {
+            if ch == '"' {
+                break;
+            }
+            out.push(ch);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    "kartol".to_string()
+}
+
+/// Render an incoming room line: JSON frames show `text` prefixed with the
+/// sender label from `from` (fallback `kartol`); raw lines get `[kartol]`.
 fn display_line(raw: &str) -> String {
     let t = raw.trim();
     if t.starts_with('{') {
@@ -208,7 +228,7 @@ fn display_line(raw: &str) -> String {
                 out.push(ch);
             }
             if !out.is_empty() {
-                return format!("[kartol] {}", out);
+                return format!("[{}] {}", extract_from(t), out);
             }
         }
     }
@@ -268,7 +288,7 @@ fn interactive(path: &Path, insights: &Path, max_retries: Option<u32>) -> io::Re
         {
             // Daemon restarted (or socket dropped): reconnect without panicking
             // and deliver the pending utterance to the fresh socket.
-            eprintln!("[kartol] baglanti koptu, yeniden baglaniliyor...");
+            eprintln!("[system] baglanti koptu, yeniden baglaniliyor...");
             stream = connect_with_retry(path, max_retries, &mut attempt)?;
             let fresh = Arc::new(AtomicBool::new(false));
             spawn_reader(stream.try_clone()?, Arc::clone(&fresh));
@@ -277,6 +297,8 @@ fn interactive(path: &Path, insights: &Path, max_retries: Option<u32>) -> io::Re
             writeln!(stream, "{}", trimmed)?;
             stream.flush()?;
         }
+        println!("[user] {}", trimmed);
+        let _ = io::stdout().flush();
     }
 
     Ok(())

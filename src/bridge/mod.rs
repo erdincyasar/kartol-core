@@ -3,8 +3,8 @@ pub mod policy;
 pub mod tool_broker;
 
 pub use llm_organ::{
-    post_chat_completions, sanitize_llm_json_payload, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest,
-    LlmResponse, LlmVerdict, LlmWorkerHandle, VerdictKind,
+    post_chat_completions, sanitize_llm_json_payload, sanitize_room_utterance, LlmConfig,
+    LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict, LlmWorkerHandle, VerdictKind,
 };
 pub use policy::{expand_tilde, PolicyConfig};
 pub use tool_broker::{

@@ -30,6 +30,7 @@ pub fn default_socket_path() -> PathBuf {
 #[derive(Clone, Debug)]
 pub enum RoomInbound {
     PeerEntered,
+    PeerLeft,
     HumanUtterance(String),
 }
 
@@ -148,13 +149,16 @@ impl RoomServer {
             }
             if disconnected {
                 self.peers.swap_remove(idx);
+                out.push(RoomInbound::PeerLeft);
             } else {
                 idx += 1;
             }
         }
     }
 
-    /// Broadcast an autonomous utterance from `kartol` to all peers and `insights.jsonl`.
+    /// Broadcast an autonomous utterance from the `llm` organ to all peers and
+    /// `insights.jsonl`. The `from` field carries the sender identity so room
+    /// clients can label each line (`llm`, `system`, ...).
     pub fn broadcast_utterance(
         &mut self,
         t_ms: u64,
@@ -164,12 +168,38 @@ impl RoomServer {
         summary: &str,
     ) {
         let mut frame = String::with_capacity(utterance.len() + summary.len() + 128);
-        let _ = write!(frame, "{{\"t_ms\":{},\"from\":\"kartol\",\"verdict\":\"", t_ms);
+        let _ = write!(frame, "{{\"t_ms\":{},\"from\":\"llm\",\"verdict\":\"", t_ms);
         push_escaped(&mut frame, verdict);
         let _ = write!(frame, "\",\"confidence\":{:.3},\"text\":\"", confidence);
         push_escaped(&mut frame, utterance);
         frame.push_str("\",\"summary\":\"");
         push_escaped(&mut frame, summary);
+        frame.push_str("\"}\n");
+
+        let bytes = frame.as_bytes();
+        let mut i = 0usize;
+        while i < self.peers.len() {
+            if self.peers[i].stream.write_all(bytes).is_err()
+                || self.peers[i].stream.flush().is_err()
+            {
+                self.peers.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+
+        if let Some(ref mut w) = self.insights {
+            let _ = w.write_all(bytes);
+            let _ = w.flush();
+        }
+    }
+
+    /// Broadcast a `system` event (peer presence, filtered LLM output, ...) to
+    /// all peers and `insights.jsonl` with its own sender header.
+    pub fn broadcast_system(&mut self, t_ms: u64, text: &str) {
+        let mut frame = String::with_capacity(text.len() + 64);
+        let _ = write!(frame, "{{\"t_ms\":{},\"from\":\"system\",\"text\":\"", t_ms);
+        push_escaped(&mut frame, text);
         frame.push_str("\"}\n");
 
         let bytes = frame.as_bytes();
