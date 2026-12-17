@@ -96,3 +96,26 @@ fn test_sticky_keeps_cpu_ram_brakes() {
     assert_ne!(g.state, SafetyMachine::Braked);
     assert!(g.regime_b_active, "exemption must remain open throughout");
 }
+
+/// Daemon startup wiring regression: with a shared `--llm-endpoint`, the
+/// exemption must be live from the very first moment (sticky AND active set
+/// at startup). Otherwise a pre-saturated shared VRAM brakes the core before
+/// the first LLM summon, and `can_enter_regime_b` ("not Braked") can never be
+/// satisfied again — a permanent deadlock with zero insights.
+#[test]
+fn test_sticky_startup_exemption_prevents_vram_deadlock() {
+    let mut g = HardwareGovernor::default();
+    // Mirror of the daemon startup wiring (kartol-daemon.rs):
+    // regime_b_sticky = regime_b_active = llm_endpoint.is_some().
+    g.regime_b_sticky = true;
+    g.regime_b_active = true;
+
+    // Shared llama-server already saturates VRAM (~273 MiB free of 8 GiB).
+    let m = gpu(8 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024 - 273 * 1024 * 1024, 56);
+    for _ in 0..20 {
+        g.update_gpu(m);
+        g.update(0.65, 0.42, 1.0); // cpu/ram within limits, raw gpu saturated
+        assert_ne!(g.state, SafetyMachine::Braked, "shared VRAM must not brake the core");
+    }
+    assert!(g.can_enter_regime_b(0), "first LLM summon must stay admissible");
+}
