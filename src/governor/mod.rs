@@ -33,6 +33,12 @@ pub struct HardwareGovernor {
     /// When true (Regime B LLM loaded), static ~7.5 GB VRAM utilization is
     /// exempted while GPU temperature and host CPU/RAM remain strictly gated.
     pub regime_b_active: bool,
+    /// When true, `set_regime_b_active(false)` is a no-op: the VRAM exemption
+    /// stays open for the whole run. Used by the daemon when an external
+    /// llama-server is shared via `--llm-endpoint`, so a completed LLM response
+    /// cannot re-brake the core on shared VRAM. GPU temperature (>= brake
+    /// threshold) and CPU/RAM limits keep gating exactly as before.
+    pub regime_b_sticky: bool,
 }
 
 impl Default for HardwareGovernor {
@@ -50,15 +56,20 @@ impl Default for HardwareGovernor {
             last_gpu_free_bytes: None,
             last_gpu_temp_c: None,
             regime_b_active: false,
+            regime_b_sticky: false,
         }
     }
 }
 
 impl HardwareGovernor {
     /// Mark whether Regime B (Qwen4 in VRAM) is currently active.
+    /// With `regime_b_sticky` set, deactivation is ignored (exemption is
+    /// permanent for the run); activation always applies.
     #[inline]
     pub fn set_regime_b_active(&mut self, active: bool) {
-        self.regime_b_active = active;
+        if active || !self.regime_b_sticky {
+            self.regime_b_active = active;
+        }
     }
 
     /// Deterministic update from the current hardware loads (fractions).

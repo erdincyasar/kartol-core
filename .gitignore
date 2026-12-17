@@ -3,3 +3,5 @@
 perf.data
 *.profdata
 /docs/work_qwen4
+# Yerel kişisel çalıştırma scriptleri (repoya commit edilmez)
+local-run/

@@ -246,6 +246,10 @@ fn main() -> io::Result<()> {
     let stdp = ThreeFactorStdp::default();
     let mut bus = NeuromodulatorBus::default();
     let mut governor = HardwareGovernor::default();
+    // --llm-endpoint varsa VRAM muafiyeti tüm çalışma boyunca sabit açık kalır:
+    // LLM yanıtı dönünce set_regime_b_active(false) çekirdeği tekrar Braked'e
+    // kilitlemez. GPU sıcaklık (>= 92°C) ve CPU/RAM korumaları aynen geçerlidir.
+    governor.regime_b_sticky = cfg.llm_endpoint.is_some();
     let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
     let mut action_sel = ActionSelection::default();
     let mut queue = EventQueue::new(4096);
