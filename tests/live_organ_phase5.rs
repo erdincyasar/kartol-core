@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::net::TcpListener;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kartol_core::bridge::{
     sanitize_llm_json_payload, HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, VerdictKind,
@@ -221,6 +221,81 @@ fn test_daemon_offline_backoff_and_fast_autonomy() {
         );
     }
     println!("[DAEMON-BACKOFF] {} heartbeat satırı, kapalı port {}", lines.len(), dead_port);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kartol_room_interactive_quit_and_status() {
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    use kartol_core::ipc::{RoomInbound, RoomServer};
+
+    let dir = temp_dir("room_interactive");
+    let sock = dir.join("room.sock");
+    let insights = dir.join("insights.jsonl");
+    std::fs::write(
+        &insights,
+        "{\"t_ms\":1,\"from\":\"kartol\",\"verdict\":\"SUPPORTED\",\"confidence\":0.900,\"text\":\"eski mesaj 1\",\"summary\":\"s1\"}\n\
+         {\"t_ms\":2,\"from\":\"kartol\",\"verdict\":\"SUPPORTED\",\"confidence\":0.800,\"text\":\"eski mesaj 2\",\"summary\":\"s2\"}\n",
+    )
+    .unwrap();
+
+    // RoomServer with pre-seeded insights file; capture the human utterance.
+    let sock2 = sock.clone();
+    let insights2 = insights.clone();
+    let got_utterance = Arc::new(Mutex::new(false));
+    let got2 = Arc::clone(&got_utterance);
+    let server = thread::spawn(move || {
+        let mut srv = RoomServer::bind(&sock2, Some(&insights2)).unwrap();
+        let mut buf = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            buf.clear();
+            srv.poll_inbound(&mut buf);
+            for ev in buf.drain(..) {
+                if let RoomInbound::HumanUtterance(t) = ev {
+                    if t == "merhaba oda" {
+                        *got2.lock().unwrap() = true;
+                        return;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let room_bin = env!("CARGO_BIN_EXE_kartol-room");
+    let mut child = Command::new(room_bin)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--insights")
+        .arg(&insights)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("kartol-room spawn failed");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"/status\nmerhaba oda\n/quit\n").unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let _ = server.join();
+
+    println!("[ROOM-INTERACTIVE] stdout:\n{}", stdout);
+    assert!(out.status.success(), "room exit non-zero: {:?}", out.status);
+    assert!(
+        stdout.contains("eski mesaj 1") && stdout.contains("eski mesaj 2"),
+        "insights.jsonl tail not shown by /status"
+    );
+    assert!(
+        *got_utterance.lock().unwrap(),
+        "RoomServer did not receive 'merhaba oda'"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
