@@ -128,4 +128,147 @@ impl ActionSelection {
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // KRTLCHK2 step 2: pure-Rust little-endian binary codec (cold path only;
+    // same style as cognition::contingency). No external crates.
+    // -------------------------------------------------------------------------
+
+    fn put_f32(out: &mut Vec<u8>, v: f32) {
+        out.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+
+    fn get_f32(bytes: &[u8], cur: &mut usize) -> Result<f32, &'static str> {
+        if *cur + 4 > bytes.len() {
+            return Err("truncated");
+        }
+        let mut b = [0u8; 4];
+        b.copy_from_slice(&bytes[*cur..*cur + 4]);
+        *cur += 4;
+        Ok(f32::from_bits(u32::from_le_bytes(b)))
+    }
+
+    fn put_action_core(out: &mut Vec<u8>, v: ActionCore) {
+        out.push(v as u8);
+    }
+
+    fn get_action_core(bytes: &[u8], cur: &mut usize) -> Result<ActionCore, &'static str> {
+        if *cur + 1 > bytes.len() {
+            return Err("truncated");
+        }
+        let tag = bytes[*cur];
+        *cur += 1;
+        match tag {
+            0 => Ok(ActionCore::N_OBSERVE),
+            1 => Ok(ActionCore::N_EXPLORE),
+            2 => Ok(ActionCore::N_CONSOLIDATE),
+            3 => Ok(ActionCore::N_SUMMON_LLM),
+            _ => Err("invalid enum tag"),
+        }
+    }
+
+    /// Serialize D1/D2 weights, contextual matrices, scores and last choice
+    /// in fixed little-endian layout (cold path).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for &w in self.d1_weights.iter() {
+            Self::put_f32(out, w);
+        }
+        for &w in self.d2_weights.iter() {
+            Self::put_f32(out, w);
+        }
+        for row in self.ctx_d1.iter() {
+            for &w in row.iter() {
+                Self::put_f32(out, w);
+            }
+        }
+        for row in self.ctx_d2.iter() {
+            for &w in row.iter() {
+                Self::put_f32(out, w);
+            }
+        }
+        for &s in self.scores.iter() {
+            Self::put_f32(out, s);
+        }
+        match self.last_choice {
+            Some(c) => {
+                out.push(1);
+                Self::put_action_core(out, c);
+            }
+            None => out.push(0),
+        }
+    }
+
+    /// Deserialize from `bytes` starting at `cursor`; `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        let mut s = ActionSelection::default();
+        for w in s.d1_weights.iter_mut() {
+            *w = Self::get_f32(bytes, cursor)?;
+        }
+        for w in s.d2_weights.iter_mut() {
+            *w = Self::get_f32(bytes, cursor)?;
+        }
+        for row in s.ctx_d1.iter_mut() {
+            for w in row.iter_mut() {
+                *w = Self::get_f32(bytes, cursor)?;
+            }
+        }
+        for row in s.ctx_d2.iter_mut() {
+            for w in row.iter_mut() {
+                *w = Self::get_f32(bytes, cursor)?;
+            }
+        }
+        for sc in s.scores.iter_mut() {
+            *sc = Self::get_f32(bytes, cursor)?;
+        }
+        if *cursor >= bytes.len() {
+            return Err("truncated");
+        }
+        let has_choice = bytes[*cursor];
+        *cursor += 1;
+        match has_choice {
+            0 => s.last_choice = None,
+            1 => s.last_choice = Some(Self::get_action_core(bytes, cursor)?),
+            _ => return Err("invalid enum tag"),
+        }
+        Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_action_selection_binary_roundtrip() {
+        let mut bg = ActionSelection::default();
+        bg.reinforce_context([0.5, 1.0, 0.2, 0.0], ActionCore::N_EXPLORE, 0.3, 0.15);
+        bg.reinforce_context([0.0, 0.8, 0.1, 0.4], ActionCore::N_CONSOLIDATE, -0.2, 0.1);
+        let choice = bg.select([0.1, 0.5, 0.2, 0.0], 0.7);
+
+        let mut buf = Vec::new();
+        bg.encode_binary(&mut buf);
+        let mut cur = 0usize;
+        let mut d = ActionSelection::decode_binary(&buf, &mut cur).expect("decode");
+        assert_eq!(cur, buf.len());
+
+        for i in 0..N_CORES {
+            assert_eq!(bg.d1_weights[i].to_bits(), d.d1_weights[i].to_bits());
+            assert_eq!(bg.d2_weights[i].to_bits(), d.d2_weights[i].to_bits());
+            assert_eq!(bg.scores[i].to_bits(), d.scores[i].to_bits());
+        }
+        for c in 0..N_CONTEXTS {
+            for i in 0..N_CORES {
+                assert_eq!(bg.ctx_d1[c][i].to_bits(), d.ctx_d1[c][i].to_bits());
+                assert_eq!(bg.ctx_d2[c][i].to_bits(), d.ctx_d2[c][i].to_bits());
+            }
+        }
+        assert_eq!(bg.last_choice, d.last_choice);
+
+        // select() output must be identical on the decoded instance.
+        let choice2 = d.select([0.1, 0.5, 0.2, 0.0], 0.7);
+        assert_eq!(choice, choice2);
+
+        let mut cur = 0usize;
+        assert!(ActionSelection::decode_binary(&buf[..buf.len() - 1], &mut cur).is_err());
+    }
 }

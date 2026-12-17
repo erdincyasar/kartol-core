@@ -449,3 +449,340 @@ pub fn format_epistemic_packet_json(
     debug_assert!(out.len() <= MAX_PACKET_BYTES);
     out
 }
+
+// ---------------------------------------------------------------------------
+// KRTLCHK2 step 2: pure-Rust little-endian binary codecs (cold path only;
+// same style as cognition::contingency). No external crates.
+// ---------------------------------------------------------------------------
+
+fn put_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(if v { 1u8 } else { 0u8 });
+}
+
+fn put_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_bits().to_le_bytes());
+}
+
+fn get_u8(bytes: &[u8], cur: &mut usize) -> Result<u8, &'static str> {
+    if *cur + 1 > bytes.len() {
+        return Err("truncated");
+    }
+    let v = bytes[*cur];
+    *cur += 1;
+    Ok(v)
+}
+
+fn get_u16(bytes: &[u8], cur: &mut usize) -> Result<u16, &'static str> {
+    if *cur + 2 > bytes.len() {
+        return Err("truncated");
+    }
+    let mut b = [0u8; 2];
+    b.copy_from_slice(&bytes[*cur..*cur + 2]);
+    *cur += 2;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn get_u32(bytes: &[u8], cur: &mut usize) -> Result<u32, &'static str> {
+    if *cur + 4 > bytes.len() {
+        return Err("truncated");
+    }
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&bytes[*cur..*cur + 4]);
+    *cur += 4;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn get_u64(bytes: &[u8], cur: &mut usize) -> Result<u64, &'static str> {
+    if *cur + 8 > bytes.len() {
+        return Err("truncated");
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&bytes[*cur..*cur + 8]);
+    *cur += 8;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn get_bool(bytes: &[u8], cur: &mut usize) -> Result<bool, &'static str> {
+    Ok(get_u8(bytes, cur)? != 0)
+}
+
+fn get_f32(bytes: &[u8], cur: &mut usize) -> Result<f32, &'static str> {
+    Ok(f32::from_bits(get_u32(bytes, cur)?))
+}
+
+fn get_rule_status(bytes: &[u8], cur: &mut usize) -> Result<RuleStatus, &'static str> {
+    match get_u8(bytes, cur)? {
+        0 => Ok(RuleStatus::Observational),
+        1 => Ok(RuleStatus::Verified),
+        2 => Ok(RuleStatus::Refuted),
+        _ => Err("invalid enum tag"),
+    }
+}
+
+fn get_action_core(bytes: &[u8], cur: &mut usize) -> Result<ActionCore, &'static str> {
+    match get_u8(bytes, cur)? {
+        0 => Ok(ActionCore::N_OBSERVE),
+        1 => Ok(ActionCore::N_EXPLORE),
+        2 => Ok(ActionCore::N_CONSOLIDATE),
+        3 => Ok(ActionCore::N_SUMMON_LLM),
+        _ => Err("invalid enum tag"),
+    }
+}
+
+fn put_action_core(out: &mut Vec<u8>, v: ActionCore) {
+    put_u8(out, v as u8);
+}
+
+fn put_rule_status(out: &mut Vec<u8>, v: RuleStatus) {
+    let tag = match v {
+        RuleStatus::Observational => 0u8,
+        RuleStatus::Verified => 1,
+        RuleStatus::Refuted => 2,
+    };
+    put_u8(out, tag);
+}
+
+impl FeatureChunker {
+    /// Serialize chunks + meta in fixed little-endian layout (cold path).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for c in self.chunks.iter() {
+            put_u16(out, c.id);
+            put_u32(out, c.n_a);
+            put_u32(out, c.n_b);
+            put_u32(out, c.co_count);
+            put_bool(out, c.promoted);
+        }
+        put_u64(out, self.len as u64);
+        match self.last_neuron {
+            Some(n) => {
+                put_u8(out, 1);
+                put_u32(out, n);
+            }
+            None => put_u8(out, 0),
+        }
+        put_u64(out, self.last_t_us);
+    }
+
+    /// Deserialize from `bytes` starting at `cursor`; `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        let mut f = FeatureChunker::new();
+        for c in f.chunks.iter_mut() {
+            c.id = get_u16(bytes, cursor)?;
+            c.n_a = get_u32(bytes, cursor)?;
+            c.n_b = get_u32(bytes, cursor)?;
+            c.co_count = get_u32(bytes, cursor)?;
+            c.promoted = get_bool(bytes, cursor)?;
+        }
+        let len = get_u64(bytes, cursor)?;
+        if len > MAX_FEATURES as u64 {
+            return Err("truncated");
+        }
+        f.len = len as usize;
+        match get_u8(bytes, cursor)? {
+            0 => f.last_neuron = None,
+            1 => f.last_neuron = Some(get_u32(bytes, cursor)?),
+            _ => return Err("invalid enum tag"),
+        }
+        f.last_t_us = get_u64(bytes, cursor)?;
+        Ok(f)
+    }
+}
+
+impl RuleTable {
+    /// Serialize rules + len in fixed little-endian layout (cold path).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for r in self.rules.iter() {
+            put_u16(out, r.id);
+            put_u16(out, r.pre_feature);
+            put_u16(out, r.post_feature);
+            put_u32(out, r.obs_count);
+            put_u32(out, r.success_count);
+            put_rule_status(out, r.status);
+            put_u64(out, r.last_t_us);
+        }
+        put_u64(out, self.len as u64);
+    }
+
+    /// Deserialize from `bytes` starting at `cursor`; `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        let mut t = RuleTable::new();
+        for r in t.rules.iter_mut() {
+            r.id = get_u16(bytes, cursor)?;
+            r.pre_feature = get_u16(bytes, cursor)?;
+            r.post_feature = get_u16(bytes, cursor)?;
+            r.obs_count = get_u32(bytes, cursor)?;
+            r.success_count = get_u32(bytes, cursor)?;
+            r.status = get_rule_status(bytes, cursor)?;
+            r.last_t_us = get_u64(bytes, cursor)?;
+        }
+        let len = get_u64(bytes, cursor)?;
+        if len > MAX_RULES as u64 {
+            return Err("truncated");
+        }
+        t.len = len as usize;
+        Ok(t)
+    }
+}
+
+impl SynapticTagRing {
+    /// Serialize tags + ring meta in fixed little-endian layout (cold path).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for t in self.tags.iter() {
+            put_u64(out, t.tag_id);
+            put_u64(out, t.t_us);
+            put_action_core(out, t.action);
+            for &x in t.ctx_features.iter() {
+                put_f32(out, x);
+            }
+            for &s in t.synapses.iter() {
+                put_u32(out, s);
+            }
+            put_u8(out, t.n_synapses);
+            match t.rule_id {
+                Some(id) => {
+                    put_u8(out, 1);
+                    put_u16(out, id);
+                }
+                None => put_u8(out, 0),
+            }
+            put_bool(out, t.active);
+        }
+        put_u64(out, self.head as u64);
+        put_u64(out, self.next_id);
+    }
+
+    /// Deserialize from `bytes` starting at `cursor`; `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        let mut r = SynapticTagRing::new();
+        for t in r.tags.iter_mut() {
+            t.tag_id = get_u64(bytes, cursor)?;
+            t.t_us = get_u64(bytes, cursor)?;
+            t.action = get_action_core(bytes, cursor)?;
+            for x in t.ctx_features.iter_mut() {
+                *x = get_f32(bytes, cursor)?;
+            }
+            for s in t.synapses.iter_mut() {
+                *s = get_u32(bytes, cursor)?;
+            }
+            t.n_synapses = get_u8(bytes, cursor)?;
+            match get_u8(bytes, cursor)? {
+                0 => t.rule_id = None,
+                1 => t.rule_id = Some(get_u16(bytes, cursor)?),
+                _ => return Err("invalid enum tag"),
+            }
+            t.active = get_bool(bytes, cursor)?;
+        }
+        let head = get_u64(bytes, cursor)?;
+        if head >= STC_CAPACITY as u64 {
+            return Err("truncated");
+        }
+        r.head = head as usize;
+        r.next_id = get_u64(bytes, cursor)?;
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_epistemic_bridge_binary_roundtrip() {
+        // FeatureChunker with real chunk data.
+        let mut fc = FeatureChunker::new();
+        let mut t = 100u64;
+        for n in [7u32, 9, 7, 11, 9] {
+            fc.observe_sensory_spike(n, t, 500, 2);
+            t += 100;
+        }
+        let mut buf = Vec::new();
+        fc.encode_binary(&mut buf);
+        let mut cur = 0usize;
+        let fc2 = FeatureChunker::decode_binary(&buf, &mut cur).expect("decode chunker");
+        assert_eq!(cur, buf.len());
+        assert_eq!(fc.len, fc2.len);
+        assert_eq!(fc.last_neuron, fc2.last_neuron);
+        assert_eq!(fc.last_t_us, fc2.last_t_us);
+        for i in 0..fc.len {
+            assert_eq!(fc.chunks[i].id, fc2.chunks[i].id);
+            assert_eq!(fc.chunks[i].n_a, fc2.chunks[i].n_a);
+            assert_eq!(fc.chunks[i].n_b, fc2.chunks[i].n_b);
+            assert_eq!(fc.chunks[i].co_count, fc2.chunks[i].co_count);
+            assert_eq!(fc.chunks[i].promoted, fc2.chunks[i].promoted);
+        }
+        let mut cur = 0usize;
+        assert!(FeatureChunker::decode_binary(&buf[..buf.len() - 1], &mut cur).is_err());
+
+        // RuleTable with real rules.
+        let mut rt = RuleTable::new();
+        for i in 0..8u16 {
+            rt.record_outcome(i, i + 1, i % 2 == 0, 1_000 + u64::from(i));
+        }
+        let mut buf = Vec::new();
+        rt.encode_binary(&mut buf);
+        let mut cur = 0usize;
+        let rt2 = RuleTable::decode_binary(&buf, &mut cur).expect("decode rules");
+        assert_eq!(cur, buf.len());
+        assert_eq!(rt.len, rt2.len);
+        for i in 0..rt.len {
+            assert_eq!(rt.rules[i].id, rt2.rules[i].id);
+            assert_eq!(rt.rules[i].pre_feature, rt2.rules[i].pre_feature);
+            assert_eq!(rt.rules[i].post_feature, rt2.rules[i].post_feature);
+            assert_eq!(rt.rules[i].obs_count, rt2.rules[i].obs_count);
+            assert_eq!(rt.rules[i].success_count, rt2.rules[i].success_count);
+            assert_eq!(rt.rules[i].status, rt2.rules[i].status);
+            assert_eq!(rt.rules[i].last_t_us, rt2.rules[i].last_t_us);
+        }
+        let mut cur = 0usize;
+        assert!(RuleTable::decode_binary(&buf[..buf.len() - 1], &mut cur).is_err());
+
+        // SynapticTagRing with real tags.
+        let mut ring = SynapticTagRing::new();
+        ring.tag_episode(
+            5_000,
+            ActionCore::N_EXPLORE,
+            [0.1, 0.9, 0.0, 0.5],
+            &[1, 2, 3],
+            Some(4),
+        );
+        ring.tag_episode(6_000, ActionCore::N_OBSERVE, [0.0; N_CONTEXTS], &[], None);
+        let mut buf = Vec::new();
+        ring.encode_binary(&mut buf);
+        let mut cur = 0usize;
+        let ring2 = SynapticTagRing::decode_binary(&buf, &mut cur).expect("decode ring");
+        assert_eq!(cur, buf.len());
+        assert_eq!(ring.head, ring2.head);
+        assert_eq!(ring.next_id, ring2.next_id);
+        for i in 0..STC_CAPACITY {
+            let (a, b) = (&ring.tags[i], &ring2.tags[i]);
+            assert_eq!(a.tag_id, b.tag_id);
+            assert_eq!(a.t_us, b.t_us);
+            assert_eq!(a.action, b.action);
+            for j in 0..N_CONTEXTS {
+                assert_eq!(a.ctx_features[j].to_bits(), b.ctx_features[j].to_bits());
+            }
+            assert_eq!(a.synapses, b.synapses);
+            assert_eq!(a.n_synapses, b.n_synapses);
+            assert_eq!(a.rule_id, b.rule_id);
+            assert_eq!(a.active, b.active);
+        }
+        let mut cur = 0usize;
+        assert!(SynapticTagRing::decode_binary(&buf[..buf.len() - 1], &mut cur).is_err());
+    }
+}

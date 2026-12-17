@@ -67,3 +67,4 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 
 ## Phase 5 (In Progress): KRTLCHK2 Cognitive Codec
 `ContingencyTracker` ve `SensoryLexicon` için saf Rust little-endian ikili codec (`encode_binary` / `decode_binary`) eklendi; dış crate yok, sıcak yollar (zero-heap) değişmedi. Birim testler (`cognition::contingency::tests`: roundtrip + truncated-buffer) 2/2 PASS.
+`FeatureChunker`, `RuleTable`, `SynapticTagRing` (epistemic bridge) ve `ActionSelection` (D1/D2 bağlamsal matrisler) için aynı little-endian ikili codec'ler eklendi; `select` matematiği ve sıcak döngü değişmedi. Roundtrip + truncated-buffer testleri PASS.
