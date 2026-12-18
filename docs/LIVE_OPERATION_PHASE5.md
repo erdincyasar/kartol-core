@@ -45,12 +45,17 @@ Full autonomous mode:
 > is enabled and the ~7.5 GB Regime B VRAM exemption stays fixed for the entire run: because of the shared
 > `llama-server`'s VRAM, the core is not locked back into `Braked` after an LLM response returns.
 > The GPU thermal brake (`>= 92 C`) and CPU/RAM protections continue to be enforced strictly as before.
-> Verification: `tests/governor_sticky.rs` (4 tests).
+> The `can_enter_regime_b` admission gate applies the same exemption: while `regime_b_active` is true, the
+> free-VRAM check is skipped (shared VRAM is already resident); the Braked and thermal gates always apply.
+> Verification: `tests/governor_sticky.rs` (4 tests) + `src/governor/mod.rs` unit tests.
 
 > **Autonomous Discovery & `policy.conf` (Task 12):** By default, `kartol-daemon` runs with full open
 > autonomous discovery (`daily_budget = 500`, `0` = unlimited; `max_tool_steps = 12`, `http_timeout = 60 s`,
 > `wall_timeout = 180 s`), and accumulates endogenous curiosity even when `--watch` is empty so insights
-> continue flowing into `insights.jsonl`. To add optional path/command/budget restrictions, create
+> continue flowing into `insights.jsonl`. Endogenous curiosity summons are rate-limited by a refractory
+> cooldown (`--curiosity-cooldown-secs <N>`, default 45; `0` = off): after an autonomous summon,
+> `intrinsic_curiosity` stays at `0.0` until the cooldown elapses, so silent rooms cannot trigger summon
+> cascades. Human room messages bypass the cooldown and summon immediately. To add optional path/command/budget restrictions, create
 > `~/.config/kartol/policy.conf` (auto-loaded) or pass `--policy <PATH>`. Ready-to-copy template:
 > [docs/policy.conf.example](policy.conf.example). Verification: `tests/policy_discovery_phase5.rs` (3 tests;
 > full suite total: 46 tests).
@@ -81,6 +86,7 @@ If the daemon crashes and is restarted, add `--resume` with the same `--checkpoi
 2. **GPU `>= 92 C` thermal brake:** `HardwareGovernor` switches to `Braked` state (`metabolic_throttle = 0.1`) and summon is skipped entirely; once cooled, it returns gradually via `Recovering`. Monitor fan/thermal state with `nvidia-smi -q -d TEMPERATURE`. Note: in shared `--llm-endpoint` mode the VRAM exemption is sticky (`ea19b82`) — only thermal/CPU/RAM brakes engage; VRAM fullness alone does not halt the core.
 3. **`KRTLCHK1 -> KRTLCHK2` upgrade:** Old v1 checkpoint files are loaded cleanly into v2 via `--resume` (legacy compatibility test: `tests/persistence_phase5.rs`); new records are always written with the `KRTLCHK2` magic bytes.
 4. **`--sandbox-readonly` safe test mode:** Before live LLM/hardware interaction, `HostToolBroker` locks the write tools (`write_file`, `append_file`, `run_command` writes); only the observation + learning loop runs.
+5. **Endogenous summon cascades in silent rooms:** curiosity-driven `N_SUMMON_LLM` submits now start a refractory cooldown (`--curiosity-cooldown-secs`, default 45 s; `0` = off) during which `intrinsic_curiosity` stays `0.0`. Human messages are never gated — they summon immediately (`summon_evidence = 2.8`). The social-credit timeout (`--social-timeout-ms`) is only armed for human-initiated summons whose utterance was actually broadcast.
 
 ---
 

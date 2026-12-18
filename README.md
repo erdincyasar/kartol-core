@@ -52,15 +52,19 @@ cargo build --release --bins
 
 > **Sticky VRAM muafiyeti (`ea19b82`):** `--llm-endpoint` verildiğinde Regime B'nin ~7.5 GB'lık
 > VRAM muafiyeti tüm çalışma boyunca sabit açık kalır; paylaşılan `llama-server`'ın VRAM'i
-> çekirdeği tekrar `Braked`'e kilitlemez. GPU termal freni (`>= 92 C`) ve CPU/RAM korumaları
-> aynen sıkıdır. Doğrulama: `tests/governor_sticky.rs`.
+> çekirdeği tekrar `Braked`'e kilitlemez. `can_enter_regime_b` giriş kapısı da `regime_b_active`
+> true iken boş-VRAM kontrolünü atlar (paylaşılan VRAM zaten yerleşik); termal fren (`>= 92 C`)
+> ve CPU/RAM korumaları aynen sıkıdır. Doğrulama: `tests/governor_sticky.rs` +
+> `src/governor/mod.rs` birim testleri.
 
 > **Otonom Keşif & `policy.conf` (Görev 12):** Varsayılan olarak tüm araçlar ve kökler açıktır
 > (`daily_budget = 500`, `0` = sınırsız; `max_tool_steps = 12`, `http_timeout = 60 s`,
 > `wall_timeout = 180 s`), boş `--watch` dizininde bile içsel merak birikimiyle keşif akar.
-> İsteğe bağlı yol/komut kısıtlamaları `~/.config/kartol/policy.conf` veya `--policy <PATH>`
-> ile eklenebilir (şablon: [docs/policy.conf.example](docs/policy.conf.example)). Doğrulama:
-> `tests/policy_discovery_phase5.rs`.
+> İçsel merak çağrıları `--curiosity-cooldown-secs <N>` (varsayılan: 45; `0` = kapalı) refrakter
+> soğuma süresine tabidir; insan mesajları (`summon_evidence = 2.8`) bu kapıyı hiç görmez ve
+> her zaman anında çağrılır. İsteğe bağlı yol/komut kısıtlamaları `~/.config/kartol/policy.conf`
+> veya `--policy <PATH>` ile eklenebilir (şablon: [docs/policy.conf.example](docs/policy.conf.example)).
+> Doğrulama: `tests/policy_discovery_phase5.rs`.
 
 ---
 
@@ -165,7 +169,7 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 - **Phase 4 (`c2e005d` — Implemented):** Inside-Out `ContingencyTracker` + `SensoryLexicon`, contextual D1/D2 reinforcement, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` (`Exp H`), regime-aware `HardwareGovernor`, autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default + optional `--sandbox-readonly`) with `SelfWrite` corollary discharge, 2-stage non-blocking `LlmOrgan`, and `0600` Unix socket `kartol-room`.
 - **Phase 5 (Implemented — Cognitive Continuity & Live `Qwen4-35B-A3B` Operation):**
   - *Part 1 (Implemented):* `KRTLCHK2` pure-Rust binary persistence extending atomic checkpoints and `kartol-daemon --resume` to preserve all Phase 4 cognitive structures (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, contextual D1/D2) with `KRTLCHK1` backward compatibility.
-  - *Part 2 (Implemented):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`sanitize_llm_json_payload`: `<think>`/fence/prose stripping, HTTP error/timeout handling — `3998f52`), Regime B exponential `LlmBackoff` + `Braked` guard (`64bf0ec`), resilient interactive `kartol-room` session (`/status`, `/quit`, auto-reconnect with line resend — `00438ab`), 10 s endurance soak test with `KRTLCHK2` resume continuity (`tests/soak_phase5.rs`), sticky Regime-B VRAM exemption for shared `--llm-endpoint` (`ea19b82`, `tests/governor_sticky.rs`), and autonomous discovery limits + pure-Rust `policy.conf` guardrails (`--policy` / `~/.config/kartol/policy.conf`, `tests/policy_discovery_phase5.rs`). Suite total: **45/46 tests passing** (1 env-dependent failure: `regime_phase3` `GovernorBraked` on a GPU with shared VRAM loaded). Live operation guide: [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md).
+  - *Part 2 (Implemented):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`sanitize_llm_json_payload`: `<think>`/fence/prose stripping, HTTP error/timeout handling — `3998f52`), Regime B exponential `LlmBackoff` + `Braked` guard (`64bf0ec`), resilient interactive `kartol-room` session (`/status`, `/quit`, auto-reconnect with line resend — `00438ab`), 10 s endurance soak test with `KRTLCHK2` resume continuity (`tests/soak_phase5.rs`), sticky Regime-B VRAM exemption for shared `--llm-endpoint` (`ea19b82`, `tests/governor_sticky.rs`), and autonomous discovery limits + pure-Rust `policy.conf` guardrails (`--policy` / `~/.config/kartol/policy.conf`, `tests/policy_discovery_phase5.rs`). Hardening: endogenous curiosity refractory cooldown (`--curiosity-cooldown-secs`, default 45 s; human messages bypass it) and Regime-B shared-VRAM admission exemption (`can_enter_regime_b` skips the free-VRAM check while `regime_b_active`; unit tests in `src/governor/mod.rs` and `src/bin/kartol-daemon.rs`). Suite total: **45/46 tests passing** (1 env-dependent failure: `regime_phase3` `GovernorBraked` on a GPU with shared VRAM loaded). Live operation guide: [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md).
 
 ---
 

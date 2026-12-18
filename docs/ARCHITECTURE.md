@@ -60,7 +60,7 @@ src/
 └── ipc/                          # Phase 4.2 (Implemented): Shared Room Unix Socket
     └── room_socket.rs            # 0600 Unix domain socket RoomServer (SOCIAL_CHANNEL=63) + insights.jsonl
 └── bin/
-    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, --checkpoint/--resume, --room, --llm-endpoint, --sandbox-readonly
+    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, --checkpoint/--resume, --room, --llm-endpoint, --sandbox-readonly, --curiosity-cooldown-secs
     ├── kartol-gpu-worker.rs      # Isolated Regime A child worker: --probe-cuda, --checkpoint, --hold-until-signal
     └── kartol-room.rs            # Shared room client: REPL (/status, /quit), auto-reconnect, --insights, --reconnect-retries; legacy --say/--wait-ms
 ```
@@ -97,6 +97,8 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
 
 `NeuromodulatorBus` (`serotonin`, `dopamine`, `noradrenaline`, `acetylcholine`) is never read by `HardwareGovernor`.
 
+**Regime-B admission gate** (`can_enter_regime_b`): admits `N_SUMMON_LLM` only when the governor is not `Braked`, GPU temperature is below the brake threshold, and free VRAM is at least `min_free_vram_bytes` (when telemetry is present). When `regime_b_active` is already true (shared external `llama-server` via `--llm-endpoint`), the free-VRAM check is skipped — the LLM's VRAM is already resident — while the Braked and thermal gates always apply.
+
 ---
 
 ## 5. Regime A / Regime B Lifecycle *(Implemented — Phases 3–5)*
@@ -111,6 +113,7 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
 3. **Transition B $\rightarrow$ A:**
    - `llama.cpp` releases VRAM; `kartol-core` integrates the returned evidence via `EventQueue` and resumes Regime A (spawning `kartol-gpu-worker` again only if needed).
    - **Offline resilience:** `LlmBackoff` (regime layer) gates every `N_SUMMON_LLM` submit with exponential backoff (2 s → 4 s → … capped at 60 s, reset on success), and the summon is skipped entirely while `HardwareGovernor` is `Braked` (thermal/RAM). The SNN hot loop keeps running at `< 1 ms` latency with Regime A autonomy unblocked.
+   - **Endogenous refractory cooldown:** curiosity-driven `N_SUMMON_LLM` submits stamp `last_endogenous_summon_us` (stack-only `Option<u64>`) and hold `intrinsic_curiosity` at `0.0` until `--curiosity-cooldown-secs` (default 45; `0` = off) have elapsed, so autonomous summons cannot cascade during silence. Human room messages (`summon_evidence = 2.8`) bypass the cooldown entirely.
 
 ---
 

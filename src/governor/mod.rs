@@ -138,7 +138,11 @@ impl HardwareGovernor {
 
     /// Regime B admission gate: requires non-Braked governor, safe GPU
     /// temperature, and at least `min_free_vram_bytes` available (when GPU
-    /// telemetry is present).
+    /// telemetry is present). When `regime_b_active` is already true (e.g. a
+    /// shared external `llama-server` via `--llm-endpoint`), the free-VRAM
+    /// check is skipped: the LLM's VRAM is already resident, so low free-VRAM
+    /// readings must not re-block admission. The Braked and thermal gates
+    /// always apply, even under the exemption.
     pub fn can_enter_regime_b(&self, min_free_vram_bytes: u64) -> bool {
         if self.state == SafetyMachine::Braked {
             return false;
@@ -148,11 +152,60 @@ impl HardwareGovernor {
                 return false;
             }
         }
-        if let Some(free) = self.last_gpu_free_bytes {
-            if free < min_free_vram_bytes {
-                return false;
+        if !self.regime_b_active {
+            if let Some(free) = self.last_gpu_free_bytes {
+                if free < min_free_vram_bytes {
+                    return false;
+                }
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HardwareGovernor, SafetyMachine};
+
+    #[test]
+    fn low_free_vram_blocks_admission_when_regime_b_inactive() {
+        let mut gov = HardwareGovernor::default();
+        gov.last_gpu_free_bytes = Some(512 * 1024 * 1024);
+        gov.last_gpu_temp_c = Some(60);
+        assert!(!gov.can_enter_regime_b(4 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn low_free_vram_admitted_when_regime_b_active_shared_vram() {
+        // Shared-VRAM exemption: with Regime B already active (external
+        // llama-server), low free VRAM must not block admission; temperature
+        // stays safe here.
+        let mut gov = HardwareGovernor::default();
+        gov.regime_b_active = true;
+        gov.last_gpu_free_bytes = Some(512 * 1024 * 1024);
+        gov.last_gpu_temp_c = Some(56);
+        assert!(gov.can_enter_regime_b(4 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn thermal_gate_never_bypassed_by_vram_exemption() {
+        // The thermal gate always applies, even with regime_b_active. The
+        // brake threshold is configurable (default 92 C); pin it to 85 C and
+        // verify a reading at the threshold blocks admission.
+        let mut gov = HardwareGovernor::default();
+        gov.regime_b_active = true;
+        gov.gpu_temp_brake_c = 85;
+        gov.last_gpu_temp_c = Some(85);
+        gov.last_gpu_free_bytes = Some(16 * 1024 * 1024 * 1024);
+        assert!(!gov.can_enter_regime_b(4 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn braked_state_blocks_admission_even_with_vram_exemption() {
+        let mut gov = HardwareGovernor::default();
+        gov.state = SafetyMachine::Braked;
+        gov.regime_b_active = true;
+        gov.last_gpu_free_bytes = Some(16 * 1024 * 1024 * 1024);
+        assert!(!gov.can_enter_regime_b(4 * 1024 * 1024 * 1024));
     }
 }

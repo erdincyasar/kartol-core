@@ -77,6 +77,7 @@ struct Config {
     llm_model: Option<String>,
     llm_api_key: Option<String>,
     social_timeout_ms: u64,
+    curiosity_cooldown_secs: u64,
     sandbox_readonly: bool,
     policy_path: Option<PathBuf>,
 }
@@ -97,6 +98,7 @@ fn parse_args() -> Config {
         llm_model: None,
         llm_api_key: None,
         social_timeout_ms: 15_000,
+        curiosity_cooldown_secs: 45,
         sandbox_readonly: false,
         policy_path: None,
     };
@@ -180,6 +182,13 @@ fn parse_args() -> Config {
                     }
                 }
             }
+            "--curiosity-cooldown-secs" => {
+                if let Some(v) = args.next() {
+                    if let Ok(s) = v.parse::<u64>() {
+                        cfg.curiosity_cooldown_secs = s;
+                    }
+                }
+            }
             "--sandbox-readonly" => {
                 cfg.sandbox_readonly = true;
             }
@@ -215,6 +224,7 @@ fn print_usage() {
     println!("                          KARTOL_LLM_API_KEY veya OPENAI_API_KEY (CLI > bu ikisi > yok);");
     println!("                          anahtar değeri hiçbir log/JSONL çıktısına yazılmaz.");
     println!("  --social-timeout-ms <N> Oda sosyal zaman aşımı (varsayılan: 15000)");
+    println!("  --curiosity-cooldown-secs <N> İçsel merak çağrısı refrakter bekleme (varsayılan: 45; 0 = kapalı)");
     println!("  --sandbox-readonly      LLM araç politikasını salt-okunur yap");
     println!("  --policy <PATH>         policy.conf dosya yolu (varsayılan: ~/.config/kartol/policy.conf)");
 }
@@ -230,6 +240,20 @@ fn should_arm_social_credit_timer(was_human_initiated: bool, utterance_broadcast
 /// `saturating_sub` keeps this safe if `now_us` ever precedes `emitted_t_us`.
 fn social_timeout_expired(emitted_t_us: u64, now_us: u64, timeout_us: u64) -> bool {
     now_us.saturating_sub(emitted_t_us) >= timeout_us
+}
+
+/// Pure predicate: refractory cooldown for endogenous (curiosity-driven) LLM
+/// summons. `None` (no endogenous summon yet) is always ready, so the very
+/// first awakening discovery still happens within ~3-5 s. Once an endogenous
+/// summon has been submitted, curiosity may only grow again after
+/// `cooldown_us` have elapsed. Human-initiated summons bypass this gate
+/// entirely (the `summon_evidence = 2.8` path is never gated). `saturating_sub`
+/// keeps this safe if `now_us` ever precedes the recorded summon time.
+fn endogenous_curiosity_ready(last_endogenous_us: Option<u64>, now_us: u64, cooldown_us: u64) -> bool {
+    match last_endogenous_us {
+        None => true,
+        Some(prev) => now_us.saturating_sub(prev) >= cooldown_us,
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -472,6 +496,11 @@ fn main() -> io::Result<()> {
     let mut last_ctx_features = [0.0f32; 4];
     let mut last_surprise_z = 0.0f32;
     let social_timeout_us = cfg.social_timeout_ms.saturating_mul(1_000);
+    // Refractory cooldown for endogenous (curiosity-driven) LLM summons:
+    // stack-only tracking (zero heap). `None` until the first endogenous
+    // summon; human-initiated summons never stamp it.
+    let mut last_endogenous_summon_us: Option<u64> = None;
+    let curiosity_cooldown_us = cfg.curiosity_cooldown_secs.saturating_mul(1_000_000);
 
     let start = Instant::now();
     let duration_us = cfg.duration_secs.map(|s| s.saturating_mul(1_000_000));
@@ -776,7 +805,10 @@ fn main() -> io::Result<()> {
             let dt_cog_s = now_us.saturating_sub(last_cog_us) as f32 / 1_000_000.0;
             last_cog_us = now_us;
 
-            if !llm_busy && governor.state != SafetyMachine::Braked {
+            if !llm_busy
+                && governor.state != SafetyMachine::Braked
+                && endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us)
+            {
                 if burst_evidence < 0.05 {
                     let dmn_boost = if _n_links > 0 { 1.25 } else { 1.0 };
                     let mod_boost = (1.0 + bus.hawkes_lambda * 0.2).min(1.5);
@@ -881,6 +913,11 @@ fn main() -> io::Result<()> {
                                 // summon; the social-credit timer is armed in
                                 // the try_poll arm, at broadcast time.
                                 inflight_had_human_msg = had_human_msg;
+                                // Start the refractory cooldown only for
+                                // endogenous summons; human messages bypass it.
+                                if !had_human_msg {
+                                    last_endogenous_summon_us = Some(now_us);
+                                }
                             }
                         }
                     }
@@ -1003,7 +1040,7 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_arm_social_credit_timer, social_timeout_expired};
+    use super::{endogenous_curiosity_ready, should_arm_social_credit_timer, social_timeout_expired};
 
     #[test]
     fn endogenous_summon_does_not_arm_social_timer() {
@@ -1040,5 +1077,33 @@ mod tests {
         // now_us < emitted_t_us must not panic or wrap: saturating_sub keeps
         // elapsed at 0, so nothing is expired.
         assert!(!social_timeout_expired(20_000, 10_000, 15_000));
+    }
+
+    #[test]
+    fn endogenous_curiosity_none_is_always_ready() {
+        // No endogenous summon yet: the very first awakening discovery must
+        // fire immediately (keeps tests/policy_discovery_phase5.rs passing).
+        assert!(endogenous_curiosity_ready(None, 1_000_000, 45_000_000));
+    }
+
+    #[test]
+    fn endogenous_curiosity_within_cooldown_is_blocked() {
+        // Endogenous summon at t=0, now at t=44 s: still inside the 45 s
+        // refractory window, curiosity must not grow.
+        assert!(!endogenous_curiosity_ready(Some(0), 44_000_000, 45_000_000));
+    }
+
+    #[test]
+    fn endogenous_curiosity_at_or_after_cooldown_is_ready() {
+        // Exactly at the boundary (>=) and well beyond it: ready again.
+        assert!(endogenous_curiosity_ready(Some(0), 45_000_000, 45_000_000));
+        assert!(endogenous_curiosity_ready(Some(10_000_000), 60_000_000, 45_000_000));
+    }
+
+    #[test]
+    fn endogenous_curiosity_saturates_when_now_precedes_last() {
+        // now_us < prev must not panic or wrap: saturating_sub keeps elapsed
+        // at 0, so with a positive cooldown nothing is ready.
+        assert!(!endogenous_curiosity_ready(Some(20_000_000), 10_000_000, 45_000_000));
     }
 }
