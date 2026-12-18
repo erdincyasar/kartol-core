@@ -219,6 +219,19 @@ fn print_usage() {
     println!("  --policy <PATH>         policy.conf dosya yolu (varsayılan: ~/.config/kartol/policy.conf)");
 }
 
+/// Pure predicate: the social-credit timeout timer is armed only when the
+/// summon was human-initiated AND the LLM utterance was actually broadcast.
+fn should_arm_social_credit_timer(was_human_initiated: bool, utterance_broadcasted: bool) -> bool {
+    was_human_initiated && utterance_broadcasted
+}
+
+/// Pure predicate: elapsed time is measured strictly from the broadcast
+/// timestamp (`emitted_t_us`), never from an earlier request-submit time.
+/// `saturating_sub` keeps this safe if `now_us` ever precedes `emitted_t_us`.
+fn social_timeout_expired(emitted_t_us: u64, now_us: u64, timeout_us: u64) -> bool {
+    now_us.saturating_sub(emitted_t_us) >= timeout_us
+}
+
 fn main() -> io::Result<()> {
     install_signal_handlers();
     let cfg = parse_args();
@@ -453,6 +466,9 @@ fn main() -> io::Result<()> {
     let mut pending_human_msg: Option<String> = None;
     let mut pending_vocal_tag: Option<(u64, u64)> = None;
     let mut llm_busy = false;
+    // Set at try_submit success; consumed by the try_poll arm so the social
+    // credit timer keys off the human-initiation of the in-flight summon.
+    let mut inflight_had_human_msg = false;
     let mut last_ctx_features = [0.0f32; 4];
     let mut last_surprise_z = 0.0f32;
     let social_timeout_us = cfg.social_timeout_ms.saturating_mul(1_000);
@@ -570,7 +586,7 @@ fn main() -> io::Result<()> {
         }
         if !llm_busy {
             if let Some((_, emitted_t)) = pending_vocal_tag {
-                if now_us.saturating_sub(emitted_t) >= social_timeout_us {
+                if social_timeout_expired(emitted_t, now_us, social_timeout_us) {
                     if let Some((tid, _)) = pending_vocal_tag.take() {
                         let _ = stc.apply_delayed_credit(
                             tid,
@@ -587,6 +603,8 @@ fn main() -> io::Result<()> {
             while let Some(resp) = worker.try_poll() {
                 llm_busy = false;
                 governor.set_regime_b_active(false);
+                let was_human_initiated = inflight_had_human_msg;
+                inflight_had_human_msg = false;
                 if let LlmOutcome::Completed(v) = resp.outcome {
                     llm_backoff.record_success();
                     if v.self_actions_made > 0 {
@@ -602,6 +620,7 @@ fn main() -> io::Result<()> {
                             0.05,
                         );
                     }
+                    let mut utterance_broadcasted = false;
                     if !v.utterance.is_empty() {
                         let clean = sanitize_room_utterance(&v.utterance);
                         if let Some(ref mut room) = room_server {
@@ -618,8 +637,15 @@ fn main() -> io::Result<()> {
                                     &clean,
                                     &v.evidence_summary,
                                 );
+                                utterance_broadcasted = true;
                             }
                         }
+                    }
+                    // Arm the social-credit timeout only for human-initiated
+                    // summons whose utterance actually reached the room, and
+                    // only from the broadcast instant (not the submit time).
+                    if should_arm_social_credit_timer(was_human_initiated, utterance_broadcasted) {
+                        pending_vocal_tag = Some((resp.tag_id, now_us));
                     }
                 } else {
                     // Offline / protocol failure: back off before the next summon.
@@ -851,9 +877,10 @@ fn main() -> io::Result<()> {
                                 llm_busy = true;
                                 intrinsic_curiosity = 0.0;
                                 governor.set_regime_b_active(true);
-                                if has_peer || had_human_msg {
-                                    pending_vocal_tag = Some((tag_id, now_us));
-                                }
+                                // Remember human-initiation for the in-flight
+                                // summon; the social-credit timer is armed in
+                                // the try_poll arm, at broadcast time.
+                                inflight_had_human_msg = had_human_msg;
                             }
                         }
                     }
@@ -972,4 +999,46 @@ fn main() -> io::Result<()> {
 
     let _ = out.flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_arm_social_credit_timer, social_timeout_expired};
+
+    #[test]
+    fn endogenous_summon_does_not_arm_social_timer() {
+        // Autonomous curiosity summon with a peer connected and a broadcast
+        // utterance must NOT arm the -0.55 social-timeout penalty.
+        assert!(!should_arm_social_credit_timer(false, true));
+    }
+
+    #[test]
+    fn human_summon_filtered_utterance_does_not_arm_social_timer() {
+        // Human-initiated but the utterance was degenerate-filtered / empty
+        // (never broadcast): no social credit timer.
+        assert!(!should_arm_social_credit_timer(true, false));
+    }
+
+    #[test]
+    fn human_summon_broadcast_utterance_arms_social_timer() {
+        assert!(should_arm_social_credit_timer(true, true));
+    }
+
+    #[test]
+    fn social_timeout_measured_from_broadcast_not_submit() {
+        // Submit happened at 5_000 us, broadcast (emitted) at 10_000 us,
+        // now at 24_000 us, timeout 15_000 us: elapsed-from-broadcast is
+        // 14_000 us, so the timer must NOT have fired yet even though the
+        // request was submitted 19_000 us ago.
+        assert!(!social_timeout_expired(10_000, 24_000, 15_000));
+        // Once elapsed-from-broadcast reaches the timeout, it fires.
+        assert!(social_timeout_expired(10_000, 25_000, 15_000));
+    }
+
+    #[test]
+    fn social_timeout_saturates_when_now_precedes_emitted() {
+        // now_us < emitted_t_us must not panic or wrap: saturating_sub keeps
+        // elapsed at 0, so nothing is expired.
+        assert!(!social_timeout_expired(20_000, 10_000, 15_000));
+    }
 }
