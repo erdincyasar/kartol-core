@@ -114,6 +114,7 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
    - `llama.cpp` releases VRAM; `kartol-core` integrates the returned evidence via `EventQueue` and resumes Regime A (spawning `kartol-gpu-worker` again only if needed).
    - **Offline resilience:** `LlmBackoff` (regime layer) gates every `N_SUMMON_LLM` submit with exponential backoff (2 s → 4 s → … capped at 60 s, reset on success), and the summon is skipped entirely while `HardwareGovernor` is `Braked` (thermal/RAM). The SNN hot loop keeps running at `< 1 ms` latency with Regime A autonomy unblocked.
    - **Endogenous refractory cooldown:** curiosity-driven `N_SUMMON_LLM` submits stamp `last_endogenous_summon_us` (stack-only `Option<u64>`) and hold `intrinsic_curiosity` at `0.0` until `--curiosity-cooldown-secs` (default 45; `0` = off) have elapsed, so autonomous summons cannot cascade during silence. Human room messages (`summon_evidence = 2.8`) bypass the cooldown entirely.
+   - **First-person voice & short-term room memory:** `LlmOrgan` system prompts speak as Kartol in first person with an explicit silence rule (empty `"utterance"` when there is nothing new to report during autonomous endogenous check-ins); a bounded 6-turn `VecDeque` of recent room turns is injected as a `RECENT_ROOM_HISTORY:` section on the cold path only. Empty endogenous utterances are logged silently to `insights.jsonl` (`"from":"insight"`, `RoomServer::record_insight`) instead of being broadcast to the room.
 
 ---
 
@@ -126,7 +127,7 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
 | `/status` | Prints the last 3 non-empty lines of the daemon's `insights.jsonl` (default: socket dir; override with `--insights`); `henuz kayit yok` when absent |
 | `/quit`, `/exit` | Clean exit (code 0) |
 | Auto-reconnect | Re-attempts the `0600` Unix socket every 1 s while the daemon is down (bounded by `--reconnect-retries N`, unbounded by default) and forwards the triggering input line once reconnected |
-| Instant daemon output | Reader thread prints every broadcast as `[kartol] <text>` (extracts the JSON `text` field when the line starts with `{`) |
+| Instant daemon output | Reader thread prints every broadcast with its sender label taken from the JSON `from` field (`[kartol]` utterances, `[system]` events; fallback `kartol`), extracting the `text` field when the line starts with `{` |
 | Legacy modes | `--say` / `--wait-ms` one-shot and `--say`-only loop preserved byte-for-byte (raw output, no prefix) |
 
 Design notes:

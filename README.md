@@ -39,8 +39,9 @@ cargo build --release --bins
 # In another terminal, join the shared room (SOCIAL_CHANNEL = 63)
 # Interactive REPL: /status (tail of insights.jsonl), /quit
 # Auto-reconnects to the daemon socket every 1 s if it restarts (--reconnect-retries N)
-# Labels: [kartol] core, [llm] LLM utterance, [system] peer join/leave + filter notices, [user] your echo
+# Labels: [kartol] Kartol's utterances (LLM speech), [system] peer join/leave + filter notices, [user] your echo
 # Degenerate LLM output (pseudo-token runs like ⟨5⟩⟨6⟩...) is filtered before broadcast
+# Silent endogenous observations (empty utterance) are logged to insights.jsonl as "from":"insight" — never broadcast
 ./target/release/kartol-room
 ```
 
