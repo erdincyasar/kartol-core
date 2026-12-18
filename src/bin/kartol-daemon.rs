@@ -650,7 +650,18 @@ fn main() -> io::Result<()> {
                         );
                     }
                     let mut utterance_broadcasted = false;
-                    if !v.utterance.is_empty() {
+                    if v.utterance.trim().is_empty() {
+                        // Silent endogenous observation: log to insights.jsonl
+                        // only, never broadcast to the room.
+                        if let Some(ref mut room) = room_server {
+                            room.record_insight(
+                                now_us / 1_000,
+                                v.verdict.as_str(),
+                                v.confidence,
+                                &v.evidence_summary,
+                            );
+                        }
+                    } else {
                         let clean = sanitize_room_utterance(&v.utterance);
                         if let Some(ref mut room) = room_server {
                             if clean.is_empty() {

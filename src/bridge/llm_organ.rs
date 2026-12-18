@@ -6,6 +6,7 @@
 //! Stage B enforces `enable_thinking: false` + `reasoning_format: "none"` +
 //! `json_schema` verdict extraction (preserving short GBNF strings).
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -99,11 +100,16 @@ pub enum LlmOutcome {
     ProtocolError(String),
 }
 
+/// Bounded ring-buffer capacity for the short-term room memory (cold path).
+const RECENT_TURNS_CAP: usize = 6;
+
 /// Blocking 2-stage specialist session state (runs inside `LlmWorkerHandle` thread).
 pub struct LlmOrgan {
     pub config: LlmConfig,
     calls_today: u32,
     window_start: Instant,
+    /// Short-term room memory: bounded `(role, text)` turns, newest last.
+    recent_turns: VecDeque<(String, String)>,
 }
 
 impl LlmOrgan {
@@ -112,11 +118,39 @@ impl LlmOrgan {
             config,
             calls_today: 0,
             window_start: Instant::now(),
+            recent_turns: VecDeque::with_capacity(RECENT_TURNS_CAP),
         }
     }
 
     pub fn calls_today(&self) -> u32 {
         self.calls_today
+    }
+
+    /// Append a compact `RECENT_ROOM_HISTORY` section to the user content.
+    /// Cold path only; every turn is truncated to 240 bytes on char boundaries.
+    fn append_recent_history(&self, user_content: &mut String) {
+        if self.recent_turns.is_empty() {
+            return;
+        }
+        user_content.push_str("\nRECENT_ROOM_HISTORY:");
+        for (role, text) in &self.recent_turns {
+            let _ = write!(user_content, "\n{}: {}", role, truncate_utf8(text.clone(), 240));
+        }
+    }
+
+    /// Record one completed exchange into the bounded ring buffer (max
+    /// `RECENT_TURNS_CAP` turns, oldest evicted first).
+    fn record_recent_turn(&mut self, human_utterance: Option<&str>, utterance: &str) {
+        if let Some(msg) = human_utterance {
+            self.recent_turns.push_back(("user".to_string(), msg.to_string()));
+        }
+        let clean = sanitize_room_utterance(utterance);
+        if !clean.is_empty() {
+            self.recent_turns.push_back(("kartol".to_string(), clean));
+        }
+        while self.recent_turns.len() > RECENT_TURNS_CAP {
+            self.recent_turns.pop_front();
+        }
     }
 
     /// Execute one bounded 2-stage session (`Stage A` tools -> `Stage B` json_schema).
@@ -135,10 +169,7 @@ impl LlmOrgan {
         }
 
         let session_start = Instant::now();
-        let system_prompt = match self.config.tool_policy {
-            ToolPolicy::Autonomous => "You are the external language, perception, and hands organ of the autonomous SNN cognitive core kartol-core. You are NOT the controller; the SNN core summons you and observes the world through contingency. You have open filesystem and shell tool access (list_dir, read_file_slice, search_code, write_file, append_file, run_command, read_telemetry_summary) bounded only by OS user permissions. Explore, verify, create, or execute what is genuinely needed, and keep your final utterance natural, honest, concise, and in Turkish.",
-            ToolPolicy::ReadOnlyJailed => "You are the external language and code-inspection organ for the autonomous SNN cognitive core kartol-core. You are NOT the controller. Use the read-only tools when you need to verify files or telemetry mentioned in the epistemic packet. In your final response, keep utterance natural, honest, concise, and in Turkish.",
-        };
+        let system_prompt = system_prompt_for(self.config.tool_policy);
 
         let mut user_content = String::with_capacity(epistemic_packet_json.len() + 256);
         let _ = write!(user_content, "EPISTEMIC_STATE={}", epistemic_packet_json);
@@ -159,6 +190,7 @@ impl LlmOrgan {
         if let Some(msg) = human_utterance {
             let _ = write!(user_content, "\nHUMAN_IN_ROOM={}", msg);
         }
+        self.append_recent_history(&mut user_content);
 
         let mut messages: Vec<String> = Vec::with_capacity(12);
         messages.push(format_role_msg("system", system_prompt));
@@ -240,6 +272,7 @@ impl LlmOrgan {
         );
 
         self.calls_today = self.calls_today.saturating_add(1);
+        self.record_recent_turn(human_utterance, &utterance);
         LlmOutcome::Completed(LlmVerdict {
             verdict: VerdictKind::parse(&verdict_str),
             confidence,
@@ -248,6 +281,16 @@ impl LlmOrgan {
             tool_calls_made,
             self_actions_made: broker.write_or_exec_count,
         })
+    }
+}
+
+/// System prompt for one session: first-person Kartol voice speaking directly
+/// to the human, no raw telemetry read-aloud, and the `HUMAN_IN_ROOM` silence
+/// rule (empty `utterance` on endogenous check-ins with nothing new to report).
+fn system_prompt_for(tool_policy: ToolPolicy) -> &'static str {
+    match tool_policy {
+        ToolPolicy::Autonomous => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. You have open filesystem and shell tool access (list_dir, read_file_slice, search_code, write_file, append_file, run_command, read_telemetry_summary) bounded only by OS user permissions. Explore, verify, create, or execute what is genuinely needed. Silence rule: if the epistemic packet has no HUMAN_IN_ROOM field (autonomous endogenous check-in) and you have nothing genuinely new to report, return \"utterance\": \"\" and keep your internal observation in \"evidence_summary\" only. If HUMAN_IN_ROOM is present, always answer the human naturally in \"utterance\".",
+        ToolPolicy::ReadOnlyJailed => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. Use the read-only tools when you need to verify files or telemetry mentioned in the epistemic packet. Silence rule: if the epistemic packet has no HUMAN_IN_ROOM field (autonomous endogenous check-in) and you have nothing genuinely new to report, return \"utterance\": \"\" and keep your internal observation in \"evidence_summary\" only. If HUMAN_IN_ROOM is present, always answer the human naturally in \"utterance\".",
     }
 }
 
@@ -461,7 +504,8 @@ fn is_degenerate_text(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_room_utterance;
+    use super::{sanitize_room_utterance, system_prompt_for, LlmConfig, LlmOrgan};
+    use crate::bridge::tool_broker::ToolPolicy;
 
     #[test]
     fn keeps_normal_turkish_utterance() {
@@ -487,6 +531,65 @@ mod tests {
     #[test]
     fn filters_symbol_noise() {
         assert!(sanitize_room_utterance("}}}{{{]]][[>>><<<").is_empty());
+    }
+
+    #[test]
+    fn recent_turns_caps_at_six() {
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        for i in 0..10 {
+            organ.record_recent_turn(None, &format!("tur{}", i));
+        }
+        assert_eq!(organ.recent_turns.len(), 6);
+        let turns: Vec<_> = organ.recent_turns.iter().collect();
+        assert_eq!(turns[0], &("kartol".to_string(), "tur4".to_string()));
+        assert_eq!(turns[5], &("kartol".to_string(), "tur9".to_string()));
+    }
+
+    #[test]
+    fn recent_turns_records_user_and_clean_kartol_pairs() {
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        organ.record_recent_turn(Some("selam kartol"), "selam! günün nasıl geçti?");
+        organ.record_recent_turn(None, "}}}{{{]]][[>>><<<");
+        assert_eq!(organ.recent_turns.len(), 2);
+        let turns: Vec<_> = organ.recent_turns.iter().collect();
+        assert_eq!(turns[0], &("user".to_string(), "selam kartol".to_string()));
+        assert_eq!(
+            turns[1],
+            &("kartol".to_string(), "selam! günün nasıl geçti?".to_string())
+        );
+    }
+
+    #[test]
+    fn recent_history_formats_turkish_without_utf8_panic() {
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        let long = "Türkçe karakterlerle uzun bir iç gözlem notu: ç, ğ, ş, ö, ı harfleri UTF-8 sınırında kesilmemeli. "
+            .to_string()
+            + "Bu satır iki yüz kırk baytlık sınıra takılmalı, karakter ortasından kesme hatası oluşmamalı. "
+            + "Doğal ve yinelenmeyen bir metin olarak uzatıldı ki dejenerate filtresine takılmasın.";
+        assert!(long.len() > 240);
+        organ.record_recent_turn(Some("nasılsın?"), &long);
+        let mut buf = String::new();
+        organ.append_recent_history(&mut buf);
+        assert!(buf.contains("RECENT_ROOM_HISTORY:"));
+        assert!(buf.contains("user: nasılsın?"));
+        assert!(buf.contains("kartol: "));
+        for line in buf.lines().skip(1) {
+            assert!(line.len() <= 248, "history line too long: {} bytes", line.len());
+        }
+    }
+
+    #[test]
+    fn system_prompt_speaks_as_first_person_kartol() {
+        let prompts = [
+            system_prompt_for(ToolPolicy::Autonomous),
+            system_prompt_for(ToolPolicy::ReadOnlyJailed),
+        ];
+        for p in prompts {
+            assert!(p.contains("You are Kartol"));
+            assert!(!p.contains("You are the external"));
+            assert!(p.contains("HUMAN_IN_ROOM"));
+            assert!(p.contains("\"utterance\": \"\""));
+        }
     }
 }
 
