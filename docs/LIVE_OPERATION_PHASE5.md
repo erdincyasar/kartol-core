@@ -68,6 +68,8 @@ Full autonomous mode:
 > The public `run_session` API is unchanged; the context variant is an internal helper. LLM session failures
 > (offline / protocol errors) are now logged to stderr (`daemon.err.log`) as `warn: llm session failed: ...`.
 
+> **Retry-once human-message protection & natural `PeerEntered` initiative:** A human utterance whose in-flight summon fails transiently (timeout / backoff / offline / protocol error) is restored exactly once onto the pending queue (`inflight_human_msg` + `human_msg_retried`), so a single LLM failure never drops the user's message; on success the safety copy is cleared. When a peer connects, `PeerEntered` bumps `curiosity_evidence` (`+0.85`) and overrides the endogenous refractory cooldown for the intrinsic summon (`endogenous_summon_allowed`), so Kartol reacts naturally to a human walking into the room — event-driven only, no scripted `if/else` greetings.
+
 Safe test mode (file writes locked, `run_command` read-only):
 
 ```bash

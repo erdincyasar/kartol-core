@@ -263,6 +263,17 @@ fn endogenous_curiosity_ready(last_endogenous_us: Option<u64>, now_us: u64, cool
     }
 }
 
+/// Pure predicate: gate for the intrinsic (endogenous) `N_SUMMON_LLM` drive.
+/// The refractory cooldown normally suppresses D1/D2 competition, but a peer
+/// that just entered the room (`peer_just_entered`) wins over it: the startup
+/// bootstrap cooldown must not mute Kartol right when a human walks into the
+/// room. This is event-driven social initiative — no scripted `if/else`
+/// greeting exists anywhere; the action still goes through
+/// `action_sel.select_contextual(...)`.
+fn endogenous_summon_allowed(cooldown_ready: bool, peer_just_entered: bool) -> bool {
+    cooldown_ready || peer_just_entered
+}
+
 /// Event window (microseconds) for pending epistemic expectations swept by
 /// [`EpistemicPredictionEngine::step`].
 const EPISTEMIC_EVENT_WINDOW_US: u64 = 2_000_000;
@@ -509,6 +520,11 @@ fn main() -> io::Result<()> {
     // Set at try_submit success; consumed by the try_poll arm so the social
     // credit timer keys off the human-initiation of the in-flight summon.
     let mut inflight_had_human_msg = false;
+    // Retry-once protection: the human message is kept here while its summon
+    // is in flight, so a single transient LLM failure (timeout/backoff) never
+    // drops the user's text. `human_msg_retried` guarantees at most one restore.
+    let mut inflight_human_msg: Option<String> = None;
+    let mut human_msg_retried = false;
     let mut last_ctx_features = [0.0f32; 4];
     let mut last_surprise_z = 0.0f32;
     let social_timeout_us = cfg.social_timeout_ms.saturating_mul(1_000);
@@ -674,6 +690,11 @@ fn main() -> io::Result<()> {
                             drive: 1.2,
                         });
                         burst_evidence = (burst_evidence + 0.35).min(1.8);
+                        // Event-driven social curiosity: a natural PeerEntered
+                        // initiative that feeds the D1/D2 competition through
+                        // the same evidence channel — no scripted if/else
+                        // greeting anywhere.
+                        curiosity_evidence = (curiosity_evidence + 0.85).min(2.2);
                         peer_just_entered = true;
                         if let Some(ref mut room) = room_server {
                             room.broadcast_system(now_us / 1_000, "oda üyesi girdi (peer bağlandı)");
@@ -737,6 +758,9 @@ fn main() -> io::Result<()> {
                 inflight_had_human_msg = false;
                 if let LlmOutcome::Completed(v) = resp.outcome {
                     llm_backoff.record_success();
+                    // Summon delivered: drop the retry-once safety copy.
+                    inflight_human_msg = None;
+                    human_msg_retried = false;
                     if v.self_actions_made > 0 {
                         contingency.record_action(ActionKind::SelfWrite, now_us);
                     }
@@ -792,6 +816,15 @@ fn main() -> io::Result<()> {
                     // Offline / protocol failure: back off before the next summon.
                     eprintln!("warn: llm session failed: {:?}", resp.outcome);
                     llm_backoff.record_failure(now_us);
+                    // Retry-once protection: a single transient timeout/backoff
+                    // must never drop the user's message — restore it exactly
+                    // once onto the pending queue.
+                    if pending_human_msg.is_none() && !human_msg_retried {
+                        pending_human_msg = inflight_human_msg.take();
+                        human_msg_retried = true;
+                    } else {
+                        inflight_human_msg = None;
+                    }
                 }
             }
         }
@@ -925,7 +958,7 @@ fn main() -> io::Result<()> {
             if slabs.alive[syn_idx] {
                 stdp.apply(&mut slabs, syn_idx as u32, 20.0, bus.dopamine, bus.noradrenaline, 1.0);
             }
-            let _n_links = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
+            let n_links = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
 
             let social_prof = contingency.profile(SOCIAL_CHANNEL);
             let has_peer = room_server.as_ref().map(|r| r.peer_count() > 0).unwrap_or(false);
@@ -954,6 +987,17 @@ fn main() -> io::Result<()> {
                 curiosity_evidence = 0.0;
             }
 
+            // DMN replay -> internal associative curiosity spark: freshly
+            // replayed association links subtly raise epistemic drive, feeding
+            // the D1/D2 competition through the same evidence channel.
+            if n_links > 0
+                && !llm_busy
+                && governor.state != SafetyMachine::Braked
+                && endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us)
+            {
+                curiosity_evidence = (curiosity_evidence + 0.04 * (n_links.min(4) as f32)).min(2.2);
+            }
+
             last_ctx_features = [
                 (burst_evidence * 0.5).clamp(0.0, 1.0),
                 if !has_peer { 1.0 } else { 0.0 },
@@ -968,9 +1012,10 @@ fn main() -> io::Result<()> {
             let can_summon = !llm_busy && llm_worker.is_some() && llm_backoff.can_attempt(now_us);
             let explore_evidence = burst_evidence.max(curiosity_evidence.min(0.85));
             let intrinsic_summon =
-                if can_summon
-                    && endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us)
-                {
+                if can_summon && endogenous_summon_allowed(
+                    endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us),
+                    peer_just_entered,
+                ) {
                     (curiosity_evidence - 0.45).max(0.0) * 1.4
                 } else {
                     0.0
@@ -1001,6 +1046,12 @@ fn main() -> io::Result<()> {
                             && llm_backoff.can_attempt(now_us)
                         {
                             let had_human_msg = pending_human_msg.is_some();
+                            if had_human_msg {
+                                // Retry-once protection: keep a copy of the
+                                // user's text (cold path) for one restore if
+                                // this summon fails transiently.
+                                inflight_human_msg = pending_human_msg.clone();
+                            }
                             contingency.record_action(ActionKind::VocalProbe, now_us);
                             let mut tagged_syns = [0u32; 4];
                             let mut n_tag = 0usize;
@@ -1038,7 +1089,6 @@ fn main() -> io::Result<()> {
                                 has_peer,
                                 if peer_just_entered { "peer_entered" } else { "none" }
                             );
-                            peer_just_entered = false;
                             if worker.try_submit(LlmRequest {
                                 tag_id,
                                 epistemic_packet_json: packet,
@@ -1048,6 +1098,9 @@ fn main() -> io::Result<()> {
                                 llm_busy = true;
                                 curiosity_evidence = 0.0;
                                 governor.set_regime_b_active(true);
+                                // Clear the peer-entered social initiative only
+                                // once the summon actually submitted.
+                                peer_just_entered = false;
                                 // Remember human-initiation for the in-flight
                                 // summon; the social-credit timer is armed in
                                 // the try_poll arm, at broadcast time.
@@ -1181,7 +1234,7 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{endogenous_curiosity_ready, should_arm_social_credit_timer, social_timeout_expired};
+    use super::{endogenous_curiosity_ready, endogenous_summon_allowed, should_arm_social_credit_timer, social_timeout_expired};
 
     #[test]
     fn endogenous_summon_does_not_arm_social_timer() {
@@ -1246,5 +1299,20 @@ mod tests {
         // now_us < prev must not panic or wrap: saturating_sub keeps elapsed
         // at 0, so with a positive cooldown nothing is ready.
         assert!(!endogenous_curiosity_ready(Some(20_000_000), 10_000_000, 45_000_000));
+    }
+
+    #[test]
+    fn endogenous_summon_allowed_peer_entry_overrides_cooldown() {
+        // A peer just entered: D1/D2 competition stays allowed even while the
+        // refractory cooldown is active (natural social initiative, no scripted
+        // greeting — the action still goes through select_contextual).
+        assert!(endogenous_summon_allowed(false, true));
+    }
+
+    #[test]
+    fn endogenous_summon_allowed_respects_cooldown_without_peer() {
+        // No peer-entry event: the cooldown gate is respected as-is.
+        assert!(!endogenous_summon_allowed(false, false));
+        assert!(endogenous_summon_allowed(true, false));
     }
 }

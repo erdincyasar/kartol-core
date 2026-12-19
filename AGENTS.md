@@ -46,7 +46,7 @@ This document is the binding reference for all coding agents and human contribut
 | `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs`, `kartol-room.rs` | Headless daemon (`--room`/`--llm-endpoint`/`--policy`/`--sandbox-readonly`/`--no-desktop-sensory`), isolated GPU worker, and shared room client |
 
 ## 5. Mandatory Verification Before Commit
-Every change must pass (currently 87 tests total across unit and integration suites; 86/87 pass — the env-dependent `persistence_phase3` checkpoint/resume lifecycle test fails on a GPU already loaded with shared VRAM):
+Every change must pass (currently 82 tests total across unit and integration suites; 81/82 pass — an env-dependent GPU lifecycle test (`regime_phase3` handover or `persistence_phase3` checkpoint/resume) fails on a GPU already loaded with shared VRAM):
 ```bash
 cargo check
 cargo test -- --nocapture
