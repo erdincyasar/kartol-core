@@ -1,0 +1,374 @@
+//! Phase 6 / Faz 3A — Zero-Heap Epistemic Prediction Engine.
+//!
+//! Computes bounded numeric epistemic signals ([`EpistemicSignal`]) from the
+//! explicit symbolic rule layer ([`RuleTable`](super::epistemic_bridge::RuleTable)).
+//! The signals measure surprise (prediction error), failed expectations
+//! (omission), and model uncertainty so they can feed the existing Basal
+//! Ganglia D1/D2 competition as event-driven curiosity drive.
+//!
+//! Invariants:
+//! - 100% zero-heap: every state lives in `Copy` / stack arrays.
+//! - No action selection here: only bounded `f32` signals are produced.
+
+use super::epistemic_bridge::{RuleStatus, RuleTable};
+
+/// Maximum number of simultaneously tracked learned expectations.
+pub const MAX_PENDING_EXPECTATIONS: usize = 16;
+
+/// Prediction-error penalty charged per violated (mismatched or omitted) rule expectation.
+pub const EXPECTATION_VIOLATION_PENALTY: f32 = 1.0;
+
+/// Upper bound of the combined epistemic curiosity drive.
+pub const DRIVE_MAX: f32 = 2.2;
+
+// Compile-time zero-heap / bounded-size guarantees.
+const _: () = assert!(core::mem::size_of::<EpistemicSignal>() <= 32);
+const _: () = assert!(core::mem::size_of::<PendingExpectation>() <= 16);
+
+/// Bounded epistemic signal emitted for one event or one expiry sweep.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EpistemicSignal {
+    /// Surprise excess + violated rule expectation (`>= 0.0`).
+    pub prediction_error: f32,
+    /// `0.0` or `1.0`: learned expectation failed to arrive within event window.
+    pub omission: f32,
+    /// `0.0..=1.0`: `1.0 - confidence` of best matching rule.
+    pub uncertainty: f32,
+    /// `0.0..=2.2`: combined event-driven epistemic curiosity drive.
+    pub drive: f32,
+    /// `(pre_feature, expected_post_feature)` when mismatch/omission occurs.
+    pub violated_rule: Option<(u16, u16)>,
+}
+
+impl EpistemicSignal {
+    /// Combine the numeric channels into the bounded curiosity drive.
+    #[inline]
+    fn finalize(mut self) -> Self {
+        self.prediction_error = self.prediction_error.max(0.0).min(DRIVE_MAX);
+        self.uncertainty = self.uncertainty.clamp(0.0, 1.0);
+        self.drive = (self.prediction_error + self.omission + self.uncertainty).clamp(0.0, DRIVE_MAX);
+        self
+    }
+}
+
+/// A learned expectation: feature `pre_feature` should be followed by
+/// `expected_post_feature` within `window_us`.
+#[derive(Clone, Copy, Debug)]
+struct PendingExpectation {
+    pre_feature: u16,
+    expected_post: u16,
+    deadline_us: u64,
+    active: bool,
+}
+
+impl Default for PendingExpectation {
+    fn default() -> Self {
+        Self {
+            pre_feature: 0,
+            expected_post: 0,
+            deadline_us: 0,
+            active: false,
+        }
+    }
+}
+
+/// Zero-heap epistemic prediction engine over the explicit rule table.
+pub struct EpistemicPredictionEngine {
+    rules: RuleTable,
+    pending: [PendingExpectation; MAX_PENDING_EXPECTATIONS],
+    window_us: u64,
+}
+
+impl Default for EpistemicPredictionEngine {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl EpistemicPredictionEngine {
+    /// Create an engine with the given event-window duration (microseconds).
+    pub fn new(window_us: u64) -> Self {
+        Self {
+            rules: RuleTable::new(),
+            pending: [PendingExpectation::default(); MAX_PENDING_EXPECTATIONS],
+            window_us,
+        }
+    }
+
+    #[inline]
+    pub fn rules(&self) -> &RuleTable {
+        &self.rules
+    }
+
+    #[inline]
+    pub fn rules_mut(&mut self) -> &mut RuleTable {
+        &mut self.rules
+    }
+
+    #[inline]
+    pub fn window_us(&self) -> u64 {
+        self.window_us
+    }
+
+    /// Register a learned expectation: after `pre_feature`, feature
+    /// `expected_post` is expected within the event window. If all slots are
+    /// busy, the entry with the nearest deadline is replaced.
+    pub fn expect(&mut self, pre_feature: u16, expected_post: u16, now_us: u64) {
+        let deadline = now_us.saturating_add(self.window_us);
+        let mut slot = None;
+        for (i, p) in self.pending.iter().enumerate() {
+            if !p.active {
+                slot = Some(i);
+                break;
+            }
+            if p.pre_feature == pre_feature && p.expected_post == expected_post {
+                // Refresh the existing expectation.
+                self.pending[i].deadline_us = deadline;
+                return;
+            }
+        }
+        let idx = match slot {
+            Some(i) => i,
+            None => {
+                let mut nearest = 0usize;
+                for i in 1..MAX_PENDING_EXPECTATIONS {
+                    if self.pending[i].active
+                        && self.pending[i].deadline_us < self.pending[nearest].deadline_us
+                    {
+                        nearest = i;
+                    }
+                }
+                nearest
+            }
+        };
+        self.pending[idx] = PendingExpectation {
+            pre_feature,
+            expected_post,
+            deadline_us: deadline,
+            active: true,
+        };
+    }
+
+    /// Observe an actual transition `pre_feature -> post_feature` at `t_us`.
+    ///
+    /// Records the outcome in the rule table (matched = true) and resolves any
+    /// pending expectation for `pre_feature`:
+    /// - expected post arrives  -> satisfied, no error;
+    /// - a different post arrives -> mismatch violation (omission + prediction error).
+    pub fn observe_transition(&mut self, pre_feature: u16, post_feature: u16, t_us: u64) -> EpistemicSignal {
+        self.rules.record_outcome(pre_feature, post_feature, true, t_us);
+
+        let mut signal = EpistemicSignal::default();
+        if let Some(idx) = self.find_pending(pre_feature, post_feature) {
+            // Expectation satisfied exactly: clear it silently.
+            self.pending[idx].active = false;
+        } else if let Some(idx) = self.find_expectation_for(pre_feature) {
+            // Mismatch: the expected post did not arrive.
+            let p = self.pending[idx];
+            self.pending[idx].active = false;
+            signal.prediction_error += EXPECTATION_VIOLATION_PENALTY;
+            signal.omission = 1.0;
+            signal.violated_rule = Some((p.pre_feature, p.expected_post));
+            // Refute the violated expectation in the rule layer.
+            self.rules.record_outcome(p.pre_feature, p.expected_post, false, t_us);
+        }
+
+        signal.uncertainty = self.uncertainty_for(pre_feature);
+        signal.finalize()
+    }
+
+    /// Sweep expired expectations at `now_us`. Each expectation whose deadline
+    /// has passed is treated as an omission: prediction error is charged, the
+    /// rule is refuted, and `violated_rule` reports the first violation found.
+    pub fn step(&mut self, now_us: u64) -> EpistemicSignal {
+        let mut signal = EpistemicSignal::default();
+        for i in 0..MAX_PENDING_EXPECTATIONS {
+            let p = self.pending[i];
+            if !p.active || now_us < p.deadline_us {
+                continue;
+            }
+            self.pending[i].active = false;
+            signal.prediction_error += EXPECTATION_VIOLATION_PENALTY;
+            signal.omission = 1.0;
+            if signal.violated_rule.is_none() {
+                signal.violated_rule = Some((p.pre_feature, p.expected_post));
+            }
+            self.rules
+                .record_outcome(p.pre_feature, p.expected_post, false, p.deadline_us);
+        }
+        // Uncertainty reflects the best matching rule across all observed pre-features.
+        let mut worst: f32 = 0.0;
+        for i in 0..self.rules.len {
+            let u = 1.0 - self.rules.rules[i].confidence();
+            if u > worst {
+                worst = u;
+            }
+        }
+        signal.uncertainty = if self.rules.len == 0 { 1.0 } else { worst };
+        signal.finalize()
+    }
+
+    /// `1.0 - confidence` of the best (highest-confidence, non-refuted) rule
+    /// whose `pre_feature` matches; `1.0` when no rule matches at all.
+    #[inline]
+    pub fn uncertainty_for(&self, pre_feature: u16) -> f32 {
+        let mut best: Option<f32> = None;
+        for i in 0..self.rules.len {
+            let r = &self.rules.rules[i];
+            if r.pre_feature != pre_feature || r.status == RuleStatus::Refuted {
+                continue;
+            }
+            let c = r.confidence();
+            if best.map_or(true, |b| c > b) {
+                best = Some(c);
+            }
+        }
+        best.map_or(1.0, |c| (1.0 - c).clamp(0.0, 1.0))
+    }
+
+    /// Best matching (highest-confidence, non-refuted) rule for `pre_feature`.
+    #[inline]
+    pub fn best_match(&self, pre_feature: u16) -> Option<&super::epistemic_bridge::TransitionRule> {
+        let mut best: Option<&super::epistemic_bridge::TransitionRule> = None;
+        for i in 0..self.rules.len {
+            let r = &self.rules.rules[i];
+            if r.pre_feature != pre_feature || r.status == RuleStatus::Refuted {
+                continue;
+            }
+            if best.map_or(true, |b| r.confidence() > b.confidence()) {
+                best = Some(r);
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn find_pending(&self, pre_feature: u16, post_feature: u16) -> Option<usize> {
+        (0..MAX_PENDING_EXPECTATIONS).find(|&i| {
+            let p = &self.pending[i];
+            p.active && p.pre_feature == pre_feature && p.expected_post == post_feature
+        })
+    }
+
+    #[inline]
+    fn find_expectation_for(&self, pre_feature: u16) -> Option<usize> {
+        (0..MAX_PENDING_EXPECTATIONS).find(|&i| {
+            let p = &self.pending[i];
+            p.active && p.pre_feature == pre_feature
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine() -> EpistemicPredictionEngine {
+        EpistemicPredictionEngine::new(1_000)
+    }
+
+    #[test]
+    fn default_signal_is_zero() {
+        let s = EpistemicSignal::default();
+        assert_eq!(s.prediction_error, 0.0);
+        assert_eq!(s.omission, 0.0);
+        assert_eq!(s.uncertainty, 0.0);
+        assert_eq!(s.drive, 0.0);
+        assert!(s.violated_rule.is_none());
+    }
+
+    #[test]
+    fn unknown_pre_feature_is_maximally_uncertain() {
+        let e = engine();
+        assert_eq!(e.uncertainty_for(7), 1.0);
+        assert!(e.best_match(7).is_none());
+    }
+
+    #[test]
+    fn satisfied_expectation_emits_no_error() {
+        let mut e = engine();
+        e.expect(5, 9, 0);
+        let s = e.observe_transition(5, 9, 100);
+        assert_eq!(s.prediction_error, 0.0);
+        assert_eq!(s.omission, 0.0);
+        assert!(s.violated_rule.is_none());
+    }
+
+    #[test]
+    fn mismatched_post_charges_violation_and_omission() {
+        let mut e = engine();
+        e.expect(5, 9, 0);
+        let s = e.observe_transition(5, 11, 100);
+        assert!(s.prediction_error >= EXPECTATION_VIOLATION_PENALTY);
+        assert_eq!(s.omission, 1.0);
+        assert_eq!(s.violated_rule, Some((5, 9)));
+    }
+
+    #[test]
+    fn expired_expectation_triggers_omission_in_step() {
+        let mut e = engine();
+        e.expect(3, 4, 0);
+        let s = e.step(1_500); // window is 1_000us -> expired
+        assert_eq!(s.omission, 1.0);
+        assert!(s.prediction_error >= EXPECTATION_VIOLATION_PENALTY);
+        assert_eq!(s.violated_rule, Some((3, 4)));
+    }
+
+    #[test]
+    fn step_before_deadline_is_quiet() {
+        let mut e = engine();
+        e.expect(3, 4, 0);
+        let s = e.step(500);
+        assert_eq!(s.omission, 0.0);
+        assert_eq!(s.prediction_error, 0.0);
+        assert!(s.violated_rule.is_none());
+    }
+
+    #[test]
+    fn violated_expectation_penalizes_rule_confidence() {
+        let mut e = engine();
+        // Learn rule 5->9 twice (verified), then expect and violate it.
+        e.observe_transition(5, 9, 0);
+        e.observe_transition(5, 9, 10);
+        let conf_before = e.best_match(5).map_or(0.0, |r| r.confidence());
+        e.expect(5, 9, 20);
+        let s = e.step(2_000); // never arrives -> omission + violation
+        assert_eq!(s.omission, 1.0);
+        assert_eq!(s.violated_rule, Some((5, 9)));
+        // The rule layer must register the failed expectation: either the rule
+        // is refuted outright or its confidence drops below its verified level.
+        let r = e.best_match(5);
+        assert!(r.is_none() || r.unwrap().status == RuleStatus::Refuted || r.unwrap().confidence() < conf_before);
+    }
+
+    #[test]
+    fn uncertainty_reflects_best_rule_confidence() {
+        let mut e = engine();
+        // One success out of one observation -> confidence 2/3.
+        e.observe_transition(5, 9, 0);
+        let u = e.uncertainty_for(5);
+        assert!((u - (1.0 - 2.0 / 3.0)).abs() < 1e-6);
+        assert!(u >= 0.0 && u <= 1.0);
+    }
+
+    #[test]
+    fn drive_is_bounded_by_max() {
+        let mut e = engine();
+        // Saturate the pending slots with distinct expectations, then expire all at once.
+        for i in 0..MAX_PENDING_EXPECTATIONS {
+            e.expect(i as u16, (i + 100) as u16, 0);
+        }
+        let s = e.step(10_000);
+        assert!(s.drive <= DRIVE_MAX);
+        assert!(s.prediction_error >= 0.0 && s.prediction_error <= DRIVE_MAX);
+        assert!(s.omission == 0.0 || s.omission == 1.0);
+    }
+
+    #[test]
+    fn engine_is_stack_bounded() {
+        // Zero-heap sanity: the whole engine lives in a fixed-size stack frame.
+        const _: () = assert!(core::mem::size_of::<EpistemicPredictionEngine>() < 8192);
+        let e = engine();
+        assert_eq!(e.rules().len, 0);
+    }
+}

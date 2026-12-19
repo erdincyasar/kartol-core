@@ -1,5 +1,6 @@
 pub mod contingency;
 pub mod epistemic_bridge;
+pub mod epistemic_prediction;
 pub mod population_encoder;
 
 pub use contingency::{
@@ -11,6 +12,10 @@ pub use epistemic_bridge::{
     format_epistemic_packet_json, FeatureChunk, FeatureChunker, RuleStatus, RuleTable,
     SynapticTag, SynapticTagRing, TransitionRule, MAX_FEATURES, MAX_PACKET_BYTES, MAX_RULES,
     STC_CAPACITY,
+};
+pub use epistemic_prediction::{
+    EpistemicPredictionEngine, EpistemicSignal, DRIVE_MAX, EXPECTATION_VIOLATION_PENALTY,
+    MAX_PENDING_EXPECTATIONS,
 };
 pub use population_encoder::{
     PopulationEncoder, Sdr2048, DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,

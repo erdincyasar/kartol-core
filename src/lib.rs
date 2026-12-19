@@ -43,7 +43,8 @@ pub use persistence::{
 };
 pub use regime::{RegimeError, RegimeManager, RegimeState};
 pub use cognition::{
-    format_epistemic_packet_json, ActionKind, ContingencyProfile, ContingencyTracker, FeatureChunk,
+    format_epistemic_packet_json, ActionKind, ContingencyProfile, ContingencyTracker, EpistemicPredictionEngine,
+    EpistemicSignal, FeatureChunk,
     FeatureChunker, PopulationEncoder, Sdr2048, DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
     RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,
     TransitionRule,
