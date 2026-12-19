@@ -26,6 +26,18 @@
 > $\bar{\mu} > 0.75$ (invariant 5), and both `active_neurons` and the new `mean_mu` heartbeat field are observable
 > in `daemon.jsonl`. Zero heap allocation in the hot loop; `KRTLCHK2` checkpoint format unchanged.
 
+> **Phase 7B — Behavioral Timescale Synaptic Plasticity (`kartol-daemon`):** BTSP (Madar et al., Journal of
+> Neuroscience, Nov 2025) bridges behavioral delays of 1–4 s that millisecond STDP cannot bind in one shot.
+> `BtspRule` (`src/plasticity/btsp.rs`) stamps a slow synapse-local eligibility trace (`slabs.eligibility`,
+> $\tau_{\text{elig}} = 3\,000\ \text{ms}$, capped at 2.0) on every mature pre-synaptic spike, and an occasional
+> dendritic plateau signal — a genuine high epistemic prediction error ($\ge 0.65$) or delayed human social
+> feedback (0.85) — triggers a strong one-shot weight update ($\eta = 0.25$) gated by
+> $(1 - \mu_{ij}) \cdot \text{AstrocyteGate.plasticity\_gate}(i)$ with the same soft $w_{\max} = 20$ bound as
+> three-factor STDP. Traces are partially consumed ($\times 0.25$) and reinforced synapses accumulate a
+> metaplasticity lock ($+0.05$, capped at 0.95); eligibility decays on the ~160 ms cognitive cycle. The
+> remodeled-synapse counter is observable as the `btsp_updates` heartbeat field in `daemon.jsonl`. Zero heap
+> allocation in the hot loop; `KRTLCHK2` checkpoint format unchanged.
+
 ---
 
 ## 2. Module Map (Exact Phase 1A Implementation)
@@ -43,6 +55,7 @@ src/
 ├── pacemaker/
 │   └── endogenous.rs             # EndogenousPacemaker (SO 1.5 Hz + Spindle 12 Hz, SEED_COUNT=16)
 ├── plasticity/
+│   ├── btsp.rs                   # BtspRule — behavioral-timescale eligibility trace + one-shot plateau remodeling (Phase 7B)
 │   └── stdp_three_factor.rs      # ThreeFactorStdp, AstrocyteGate (4th factor), metaplasticity relaxation, silent neurogenesis
 ├── modulator/
 │   └── bus.rs                    # NeuromodulatorBus (DA/NA/ACh/5-HT, O(1) Hawkes, Welford surprise)

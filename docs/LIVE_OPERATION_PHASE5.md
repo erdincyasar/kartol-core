@@ -49,6 +49,14 @@ Full autonomous mode:
 > zero-heap 8-slot young-neuron queue) grows or prunes `active_neurons` live. A rising `mean_mu` followed by a
 > rising `active_neurons` is the signature of a healthy neurogenesis episode.
 
+> **Phase 7B telemetry (`btsp_updates`):** the `daemon.jsonl` heartbeat now carries a `btsp_updates` field — the
+> cumulative count of synapses remodeled by behavioral-timescale plasticity (BTSP). Mature spikes stamp a slow
+> eligibility trace ($\tau_{\text{elig}} = 3\,000\ \text{ms}$, capped at 2.0); dendritic plateaus — genuine
+> epistemic prediction errors $\ge 0.65$ or delayed human social feedback (0.85) — bind that trace in one shot
+> ($\eta = 0.25$, gated by $(1-\mu)\cdot$ astrocyte gate, soft $w_{\max} = 20$ bound), and the trace partially
+> decays on the ~160 ms cognitive cycle. A steadily rising `btsp_updates` alongside `mean_mu` is the signature of
+> seconds-scale event binding — e.g., a human reply crediting an utterance the daemon made seconds earlier.
+
 > **Sticky VRAM exemption (`ea19b82`):** When `--llm-endpoint` is provided, `HardwareGovernor.regime_b_sticky`
 > is enabled and the ~7.5 GB Regime B VRAM exemption stays fixed for the entire run: because of the shared
 > `llama-server`'s VRAM, the core is not locked back into `Braked` after an LLM response returns.

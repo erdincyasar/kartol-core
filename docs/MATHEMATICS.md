@@ -100,6 +100,28 @@ plasticity factor $a_i \in [0, 1]$ tracks each neuron's recent spike history on 
 - **Telemetry (`mean_alive_metaplasticity`):** $\bar{\mu} = \frac{1}{|\text{alive}|}\sum_{s\,\in\,\text{alive}} \mu_s$
   ($0.0$ when no synapse is alive); reported live as the `mean_mu` field of the daemon heartbeat.
 
+### 4.5 Behavioral Timescale Synaptic Plasticity (`BtspRule`, Phase 7B — BTSP-inspired, Implemented)
+
+Inspired by dendritic plateau–potentiation BTSP (Madar et al., Journal of Neuroscience, Nov 2025),
+`src/plasticity/btsp.rs` binds pre/post activity separated by 1–4 s — a delay classic millisecond STDP cannot
+bridge in one shot. Zero heap allocation: the eligibility trace lives in the existing `slabs.eligibility` SoA slab.
+
+- **Eligibility stamp (`mark_presynaptic_spike`):** for every alive synapse $s$ with $\text{source}(s) = i$:
+  $e_s \leftarrow \min(2.0,\; e_s + \text{strength})$ (the daemon stamps $\text{strength} = 0.5$ per mature spike).
+- **Slow decay (`decay_eligibility`):** $e_s \leftarrow e_s \cdot e^{-\Delta t_{\text{ms}} / \tau_{\text{elig}}}$ with
+  $\tau_{\text{elig}} = 3\,000\ \text{ms}$ (applied once per ~160 ms cognitive cycle, $\Delta t_{\text{ms}} = 160$).
+- **Plateau trigger (`apply_plateau`):** fires only when $|\pi| \ge \theta_{\text{plateau}}\ (0.65)$; otherwise
+  returns 0 and leaves all weights untouched.
+- **One-shot remodeling:** for every alive synapse with $e_s > 0.05$:
+  $$g_s = \max(0,\; 1 - \mu_s) \cdot g_{\text{astro}}(i), \qquad \Delta w_{\text{raw}} = \eta \cdot \pi \cdot e_s \cdot g_s$$
+  with $\eta = 0.25$, then the same soft bound as §4.1 with $w_{\max} = 20$:
+  $\Delta w = \Delta w_{\text{raw}} \cdot \max(0,\, 1 - w/w_{\max})$ (or $\cdot \max(0,\, w/w_{\max})$ when
+  $\Delta w_{\text{raw}} < 0$), and $w \leftarrow \max(0,\, w + \Delta w)$.
+- **Trace consumption & metaplasticity:** whenever $|\Delta w| > 0.01$:
+  $\mu_s \leftarrow \min(0.95,\; \mu_s + 0.05)$; in either case the trace is partially consumed:
+  $e_s \leftarrow 0.25 \cdot e_s$. The daemon counts remodeled synapses per plateau as the `btsp_updates`
+  heartbeat field of `daemon.jsonl`.
+
 ---
 
 ## 5. $O(1)$ Hawkes Intensity & Welford Surprise Pre-Filter (`src/modulator/bus.rs`)

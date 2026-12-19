@@ -40,6 +40,7 @@ use kartol_core::persistence::{
     fnv1a_64, load_checkpoint_v2, save_checkpoint_v2_atomic, CognitiveStateMut,
     CognitiveStateRef,
 };
+use kartol_core::plasticity::btsp::BtspRule;
 use kartol_core::plasticity::stdp_three_factor::{
     apply_multiplicative_scaling, AstrocyteGate, mean_alive_metaplasticity, ThreeFactorStdp,
 };
@@ -389,6 +390,9 @@ fn main() -> io::Result<()> {
     // Phase 7A: zero-heap 4th-factor astrocyte gating + silent-synapse
     // neurogenesis state (all fixed-size; no heap allocation in the loop).
     let mut astro = AstrocyteGate::new();
+    // Phase 7B: behavioral timescale synaptic plasticity (BTSP) state.
+    let btsp = BtspRule::default();
+    let mut btsp_updates_acc: u64 = 0;
     // Young-neuron evaluation queue: (neuron id, deadline_us). Max 8 concurrent
     // young neurons; each gets a 10 s evaluation window before maturing or
     // being despawned.
@@ -798,6 +802,10 @@ fn main() -> io::Result<()> {
                                 &mut slabs,
                                 &mut action_sel,
                             );
+                            // Phase 7B: delayed human social feedback acts as a
+                            // dendritic plateau — bind the seconds-old eligibility
+                            // trace in one shot.
+                            btsp_updates_acc += btsp.apply_plateau(&mut slabs, 0.85, &astro) as u64;
                         }
                         // Content population: Top-4 FlyHash neurons (0..62).
                         let sdr = pop_encoder.encode_ngram_flyhash(&text);
@@ -998,6 +1006,13 @@ fn main() -> io::Result<()> {
                                 // Phase 7A: track the decaying peak prediction error
                                 // that gates silent-synapse neurogenesis.
                                 last_epistemic_err = last_epistemic_err.max(sig.prediction_error);
+                                // Phase 7B: a genuine high prediction error is a
+                                // dendritic plateau candidate — one-shot BTSP
+                                // remodeling of all eligible synapses.
+                                if sig.prediction_error >= btsp.plateau_threshold {
+                                    btsp_updates_acc +=
+                                        btsp.apply_plateau(&mut slabs, sig.prediction_error, &astro) as u64;
+                                }
                             }
                         }
                         // Register the best learned continuation out of `fid`
@@ -1013,6 +1028,9 @@ fn main() -> io::Result<()> {
                 // Phase 7A: immature young neurons stay silent — they emit no
                 // outgoing spikes until they mature via the neurogenesis window.
                 if arena.is_mature(ev.neuron) {
+                    // Phase 7B: stamp the slow eligibility trace on every synapse
+                    // driven by this mature pre-synaptic spike (tau = 3 s).
+                    btsp.mark_presynaptic_spike(&mut slabs, ev.neuron, 0.5);
                     let mut fan = 0usize;
                     for s in 0..slabs.capacity {
                         if slabs.alive[s] && slabs.sources[s] == ev.neuron {
@@ -1068,6 +1086,8 @@ fn main() -> io::Result<()> {
             bus.tick(20.0, 2_000.0);
             // Phase 7A: slow astrocyte relaxation across the ~160 ms cognitive cycle.
             astro.decay_all(160.0);
+            // Phase 7B: decay the BTSP eligibility trace on the same ~160 ms cycle.
+            btsp.decay_eligibility(&mut slabs, 160.0);
             let syn_idx = (tick_count as usize) % slabs.capacity;
             if slabs.alive[syn_idx] {
                 let gate = astro.plasticity_gate(slabs.sources[syn_idx]);
@@ -1331,10 +1351,10 @@ fn main() -> io::Result<()> {
             );
             match gpu_metrics {
                 Some(g) => {
-                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc);
+                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc);
                 }
                 None => {
-                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{}}}", desktop_events_acc);
+                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{}}}", desktop_events_acc, btsp_updates_acc);
                 }
             }
             let _ = out.flush();
