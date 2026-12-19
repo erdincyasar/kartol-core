@@ -318,6 +318,36 @@ const EPISTEMIC_EVENT_WINDOW_US: u64 = 2_000_000;
 /// no wall-clock curiosity timer anymore.
 const EPISTEMIC_BOOTSTRAP_DRIVE: f32 = 2.2;
 
+/// Idle decay factor applied to `curiosity_evidence` per cognitive cycle
+/// (~160 ms, `tick_count % 8 == 0`) outside the refractory cooldown.
+/// `0.994` gives a ~18-20 s half-life: real novel events and DMN replay
+/// links can accumulate naturally past the D1/D2 threshold, while idle
+/// cycles still decay strictly toward `0.0` (no wall-clock growth).
+const CURIOSITY_DECAY_IDLE: f32 = 0.994;
+
+/// Refractory decay factor applied during the `--curiosity-cooldown-secs`
+/// window after an endogenous summon (unchanged calibration).
+const CURIOSITY_DECAY_COOLDOWN: f32 = 0.85;
+
+/// Curiosity gain applied to real epistemic signals — novel sensory
+/// transitions (`observe_transition` drive) and expectation-sweep
+/// prediction errors/omissions. `0.70` replaces the old `0.55`: at this
+/// gain two novel transitions separated by idle cycles accumulate past the
+/// `1.093` evidence needed for `0.05 + intrinsic_curiosity_drive(c) > 0.95`
+/// to beat `N_OBSERVE` through strict D1/D2 competition.
+const EPISTEMIC_TRANSITION_GAIN: f32 = 0.70;
+
+/// Curiosity spark per freshly replayed DMN association link (capped at 4
+/// links per cognitive cycle). `0.08` replaces the old `0.04` so sustained
+/// internal associative replay can keep curiosity alive.
+const DMN_REPLAY_CURIOSITY_GAIN: f32 = 0.08;
+
+/// Episodic-trace recording stride for the DMN: every Nth spike in the
+/// window records an `EpisodicTrace`. `4` replaces the old `16`, which at
+/// calm baseline firing (~0.95 Hz) starved internal associative replay with
+/// one trace per ~17 s.
+const DMN_TRACE_SPIKE_STRIDE: u64 = 4;
+
 fn main() -> io::Result<()> {
     install_signal_handlers();
     let cfg = parse_args();
@@ -944,7 +974,7 @@ fn main() -> io::Result<()> {
                                 let sig =
                                     epistemic_engine.observe_transition(&mut rules, prev_fid, fid, ev.t_us);
                                 curiosity_evidence =
-                                    (curiosity_evidence + sig.drive * 0.55).min(2.2);
+                                    (curiosity_evidence + sig.drive * EPISTEMIC_TRANSITION_GAIN).min(2.2);
                             }
                         }
                         // Register the best learned continuation out of `fid`
@@ -978,7 +1008,7 @@ fn main() -> io::Result<()> {
                     }
                 }
                 // Record sparse episodic trace for DMN.
-                if window_spikes % 16 == 0 {
+                if window_spikes % DMN_TRACE_SPIKE_STRIDE == 0 {
                     let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
                     tr.push_node(ev.neuron);
                     tr.push_node((ev.neuron + 1) % total_neurons);
@@ -1008,17 +1038,17 @@ fn main() -> io::Result<()> {
                 // refutation (never idle wall-clock time).
                 let sweep = epistemic_engine.step(&mut rules, now_us);
                 curiosity_evidence =
-                    (curiosity_evidence + sweep.prediction_error * 0.55).min(2.2);
+                    (curiosity_evidence + sweep.prediction_error * EPISTEMIC_TRANSITION_GAIN).min(2.2);
 
                 if !epistemic_bootstrapped {
                     // One-time awakening (no wall-clock timer): stays armed
                     // until the first endogenous summon actually submits.
                     curiosity_evidence = curiosity_evidence.max(EPISTEMIC_BOOTSTRAP_DRIVE);
                 } else if !endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us) {
-                    curiosity_evidence *= 0.85;
+                    curiosity_evidence *= CURIOSITY_DECAY_COOLDOWN;
                 } else {
                     // Gentle decay per cognitive cycle.
-                    curiosity_evidence *= 0.96;
+                    curiosity_evidence *= CURIOSITY_DECAY_IDLE;
                 }
             } else if !preserve_curiosity_while_busy(
                 llm_busy,
@@ -1037,7 +1067,8 @@ fn main() -> io::Result<()> {
                 && governor.state != SafetyMachine::Braked
                 && endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us)
             {
-                curiosity_evidence = (curiosity_evidence + 0.04 * (n_links.min(4) as f32)).min(2.2);
+                curiosity_evidence =
+                    (curiosity_evidence + DMN_REPLAY_CURIOSITY_GAIN * (n_links.min(4) as f32)).min(2.2);
             }
 
             last_ctx_features = [
@@ -1276,7 +1307,7 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{endogenous_curiosity_ready, endogenous_summon_allowed, intrinsic_curiosity_drive, peer_entered_curiosity_evidence, preserve_curiosity_while_busy, should_arm_social_credit_timer, social_timeout_expired};
+    use super::{endogenous_curiosity_ready, endogenous_summon_allowed, intrinsic_curiosity_drive, peer_entered_curiosity_evidence, preserve_curiosity_while_busy, should_arm_social_credit_timer, social_timeout_expired, CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN, EPISTEMIC_TRANSITION_GAIN};
 
     #[test]
     fn endogenous_summon_does_not_arm_social_timer() {
@@ -1406,5 +1437,67 @@ mod tests {
         assert!(!preserve_curiosity_while_busy(true, true, true, true));
         // Without an LLM worker there is nothing in flight to protect.
         assert!(!preserve_curiosity_while_busy(true, true, false, false));
+    }
+
+    #[test]
+    fn two_novel_transitions_accumulate_past_n_observe_threshold() {
+        // Calibration invariant: two novel transitions (sig.drive = 1.0)
+        // separated by idle cognitive cycles must accumulate past the 1.093
+        // evidence needed for the intrinsic summon to beat N_OBSERVE (0.95)
+        // through strict D1/D2 competition — no wall-clock growth involved.
+        let mut curiosity = 0.0f32;
+        for _idle_cycle in 0..5 {
+            curiosity *= CURIOSITY_DECAY_IDLE;
+        }
+        curiosity = (curiosity + 1.0 * EPISTEMIC_TRANSITION_GAIN).min(2.2);
+        for _idle_cycle in 0..5 {
+            curiosity *= CURIOSITY_DECAY_IDLE;
+        }
+        curiosity = (curiosity + 1.0 * EPISTEMIC_TRANSITION_GAIN).min(2.2);
+        assert!(
+            curiosity > 1.093,
+            "two novel transitions must accumulate past the D1/D2 threshold (got {curiosity})"
+        );
+        let summon_evidence = 0.05 + intrinsic_curiosity_drive(curiosity);
+        assert!(
+            summon_evidence > 0.95,
+            "accumulated curiosity must clear N_OBSERVE via D1/D2 (got {summon_evidence})"
+        );
+    }
+
+    #[test]
+    fn idle_cycles_decay_curiosity_strictly_toward_zero() {
+        // Zero wall-clock drift proof: with no new transitions and no DMN
+        // links, curiosity_evidence strictly decays toward 0.0 per idle
+        // cognitive cycle (CURIOSITY_DECAY_IDLE < 1) — it never grows.
+        let mut curiosity = 1.5f32;
+        for _ in 0..800 {
+            let next = curiosity * CURIOSITY_DECAY_IDLE;
+            assert!(next < curiosity, "idle cycles must strictly decay the drive");
+            curiosity = next;
+        }
+        assert!(curiosity > 0.0 && curiosity < 0.02);
+    }
+
+    #[test]
+    fn dmn_replay_gain_is_bounded_and_monotonic() {
+        // The DMN replay spark (DMN_REPLAY_CURIOSITY_GAIN * min(n_links, 4))
+        // is monotonic in n_links and bounded by the 4-link cap.
+        let spark = |n: usize| DMN_REPLAY_CURIOSITY_GAIN * (n.min(4) as f32);
+        assert_eq!(spark(0), 0.0);
+        let mut prev = -1.0f32;
+        for n in 0..=16usize {
+            let s = spark(n);
+            assert!(s >= prev, "spark must be monotonic at n={n}");
+            assert!(
+                s <= DMN_REPLAY_CURIOSITY_GAIN * 4.0 + f32::EPSILON,
+                "spark must stay bounded by the 4-link cap at n={n}"
+            );
+            prev = s;
+        }
+        assert!((spark(4) - 0.32).abs() < f32::EPSILON);
+        // Capped: any n >= 4 yields the same maximum spark.
+        assert_eq!(spark(4), spark(9));
+        assert_eq!(spark(4), spark(16));
     }
 }

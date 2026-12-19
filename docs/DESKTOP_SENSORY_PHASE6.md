@@ -53,9 +53,10 @@ Phase 6 adds passive, privacy-preserving desktop perception and room presence as
 
 ### Faz 3B — Daemon integration (`src/bin/kartol-daemon.rs`)
 
-- The wall-clock curiosity growth timer (`dt_cog_s * 0.22 * ...`) was **removed**. `curiosity_evidence` now rises only from real prediction errors, omissions and a one-time bootstrap drive (`EPISTEMIC_BOOTSTRAP_DRIVE = 2.2`, disarmed after the first endogenous summon submits).
+- The wall-clock curiosity growth timer (`dt_cog_s * 0.22 * ...`) was **removed**. `curiosity_evidence` now rises only from real prediction errors, omissions and a one-time bootstrap drive (`EPISTEMIC_BOOTSTRAP_DRIVE = 2.2`, disarmed after the first endogenous summon submits). Novel transitions and sweep prediction errors/omissions feed it with `EPISTEMIC_TRANSITION_GAIN = 0.70` (replaces the old `0.55`).
 - Sensory spikes call `observe_transition`; violated rules are mirrored into the `RuleTable` as refutations (`record_outcome(..., false, ...)`); promoted features register new expectations via `expect`. The periodic cognitive cycle (`tick_count % 8 == 0`) runs an engine `step` sweep in place of the dt timer.
-- Gating: `llm_busy`/`Braked` resets `curiosity_evidence = 0.0`; during the `--curiosity-cooldown-secs` refractory window it decays `×0.85`, otherwise gently `×0.96`. Human messages still bypass everything (`summon_evidence = 2.8`).
+- Gating: `llm_busy`/`Braked` resets `curiosity_evidence = 0.0`; during the `--curiosity-cooldown-secs` refractory window it decays `×0.85` (`CURIOSITY_DECAY_COOLDOWN`), otherwise gently `×0.994` (`CURIOSITY_DECAY_IDLE`, ~18–20 s half-life). Human messages still bypass everything (`summon_evidence = 2.8`).
+- DMN cadence: episodic traces are recorded every `DMN_TRACE_SPIKE_STRIDE = 4` spikes (replaces the old `% 16`, which starved replay at ~1 trace / 17 s), and each cognitive cycle with fresh replayed links adds `0.08 × min(n_links, 4)` (`DMN_REPLAY_CURIOSITY_GAIN`, replaces the old `0.04`) to `curiosity_evidence`.
 - The first heartbeat is emitted immediately at startup, so even short-lived daemon runs leave at least one telemetry line.
 - Tests: 36/36 lib, 9/9 bin, 3/3 `policy_discovery_phase5` (incl. E2E discovery); zero warnings.
 

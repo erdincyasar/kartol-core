@@ -54,8 +54,12 @@ Full autonomous mode:
 > `wall_timeout = 180 s`), and accumulates endogenous curiosity even when `--watch` is empty so insights
 > continue flowing into `insights.jsonl`. Endogenous curiosity summons are rate-limited by a refractory
 > cooldown (`--curiosity-cooldown-secs <N>`, default 45; `0` = off): after an autonomous summon, the
-> accumulated `curiosity_evidence` decays while the cooldown elapses. Since Faz 3B it is purely
-> event-driven (prediction errors / omissions from the `EpistemicPredictionEngine`) and never grows from
+> accumulated `curiosity_evidence` decays while the cooldown elapses (`CURIOSITY_DECAY_COOLDOWN = 0.85`;
+> outside cooldown the calibrated gentle idle decay is `CURIOSITY_DECAY_IDLE = 0.994` per ~160 ms cognitive
+> cycle). Since Faz 3B it is purely
+> event-driven (prediction errors / omissions from the `EpistemicPredictionEngine`, transition/omission gain
+> `EPISTEMIC_TRANSITION_GAIN = 0.70`; DMN replay sparks add `0.08 × min(n_links, 4)` and episodic traces are
+> recorded every `DMN_TRACE_SPIKE_STRIDE = 4` spikes) and never grows from
 > idle wall-clock time, so silent rooms cannot trigger summon
 > cascades. Human room messages bypass the cooldown and summon immediately. To add optional path/command/budget restrictions, create
 > `~/.config/kartol/policy.conf` (auto-loaded) or pass `--policy <PATH>`. Ready-to-copy template:
