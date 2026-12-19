@@ -37,10 +37,10 @@ This document is the binding reference for all coding agents and human contribut
 | `dmn` | `src/dmn/episodic_replay.rs` | `EpisodicBuffer` (`RingBuffer<EpisodicTrace, 4096>`) + `run_dmn_replay_step` |
 | `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition + plastic contextual `[context][core]` D1/D2 reinforcement |
 | `runtime` | `src/runtime/event_queue.rs`, `mod.rs` | 4-ary Min-Heap `EventQueue` + `GpuWorkerController` trait |
-| `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs`, `nvml_observer.rs` | Zero-alloc `/proc` & dynamic `dlopen` NVML (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
+| `sensory` | `src/sensory/proc_observer.rs`, `inotify_transducer.rs`, `nvml_observer.rs`, `desktop_sensory.rs` | Zero-alloc `/proc` & dynamic `dlopen` NVML (`HardwareGovernor` only) + raw `libc` `inotify` transducer |
 | `persistence` | `src/persistence/checkpoint.rs` | Atomic little-endian binary checkpoint (`KRTLCHK1` / `KRTLCHK2`, FNV-1a checksum, `.tmp` + `sync_all` + `rename`) |
 | `regime` | `src/regime/mod.rs` | `RegimeManager` (`RegimeAOffline` $\leftrightarrow$ `RegimeBLlmActive`, zero-zombie worker shutdown, VRAM gate) |
-| `cognition` | `src/cognition/contingency.rs`, `epistemic_bridge.rs` | Inside-Out `ContingencyTracker`, `SensoryLexicon`, BECCA `FeatureChunker`, CLARION `RuleTable`, STC `SynapticTagRing` |
+| `cognition` | `src/cognition/contingency.rs`, `epistemic_bridge.rs`, `population_encoder.rs` | Inside-Out `ContingencyTracker`, `SensoryLexicon`, BECCA `FeatureChunker` (saturation eviction of lowest-`co_count` unpromoted slot), CLARION `RuleTable`, STC `SynapticTagRing`, zero-heap 2048-bit n-gram FlyHash `PopulationEncoder` (`Sdr2048`, 64 active bits, Top-8 projection onto sensory neurons `0..62`) |
 | `bridge` | `src/bridge/tool_broker.rs`, `policy.rs`, `llm_organ.rs` | Autonomous `HostToolBroker` (`ToolPolicy::Autonomous` default + pure-Rust `PolicyConfig` via `--policy` / `~/.config/kartol/policy.conf`, see `docs/policy.conf.example`) + non-blocking 2-stage `LlmOrgan` (`daily_budget = 500`, `0` = unlimited, `max_tool_steps = 12`); resilient Stage B parsing via `sanitize_llm_json_payload` + strict HTTP status rejection |
 | `ipc` | `src/ipc/room_socket.rs` | Non-blocking `0600` Unix domain socket `RoomServer` (`SOCIAL_CHANNEL = 63`) + `insights.jsonl` |
 | `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs`, `kartol-room.rs` | Headless daemon (`--room`/`--llm-endpoint`/`--policy`/`--sandbox-readonly`), isolated GPU worker, and shared room client |

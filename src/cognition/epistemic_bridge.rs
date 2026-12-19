@@ -82,7 +82,31 @@ impl FeatureChunker {
                     self.len += 1;
                     i
                 } else {
-                    usize::MAX
+                    // Saturated: evict weakest unpromoted slot (or weakest overall).
+                    let mut victim = usize::MAX;
+                    let mut best = u32::MAX;
+                    for i in 0..self.len {
+                        if !self.chunks[i].promoted && self.chunks[i].co_count < best {
+                            best = self.chunks[i].co_count;
+                            victim = i;
+                        }
+                    }
+                    if victim == usize::MAX {
+                        for i in 0..self.len {
+                            if self.chunks[i].co_count < best {
+                                best = self.chunks[i].co_count;
+                                victim = i;
+                            }
+                        }
+                    }
+                    self.chunks[victim] = FeatureChunk {
+                        id: victim as u16,
+                        n_a: prev,
+                        n_b: neuron,
+                        co_count: 0,
+                        promoted: false,
+                    };
+                    victim
                 };
                 if idx < self.len {
                     let c = &mut self.chunks[idx];
@@ -704,6 +728,45 @@ impl SynapticTagRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_feature_chunker_saturation_pruning() {
+        let mut fc = FeatureChunker::new();
+        let mut t = 1_000u64;
+        // Strong pair (1000 -> 1001) promoted early.
+        for _ in 0..5 {
+            fc.observe_sensory_spike(1000, t, 500, 3);
+            t += 10;
+            fc.observe_sensory_spike(1001, t, 500, 3);
+            t += 10_000; // break window so pairs don't chain
+        }
+        assert!(fc.chunks[0].promoted && fc.chunks[0].co_count >= 3);
+        // >140 distinct weak pairs.
+        for k in 0..150u32 {
+            fc.observe_sensory_spike(2 * k, t, 500, 3);
+            t += 10;
+            fc.observe_sensory_spike(2 * k + 1, t, 500, 3);
+            t += 10_000;
+        }
+        assert_eq!(fc.len, MAX_FEATURES);
+        let strong = fc.chunks.iter().find(|c| c.n_a == 1000 && c.n_b == 1001).expect("kept");
+        assert!(strong.promoted && strong.co_count >= 3);
+        // Newest weak pair present (eviction admitted it).
+        assert!(fc.chunks.iter().any(|c| c.n_a == 298 && c.n_b == 299));
+        for (i, c) in fc.chunks.iter().enumerate() {
+            assert_eq!(c.id as usize, i);
+        }
+        let mut buf = Vec::new();
+        fc.encode_binary(&mut buf);
+        let mut cur = 0usize;
+        let fc2 = FeatureChunker::decode_binary(&buf, &mut cur).expect("decode");
+        assert_eq!(fc2.len, fc.len);
+        for i in 0..fc.len {
+            assert_eq!(fc2.chunks[i].n_a, fc.chunks[i].n_a);
+            assert_eq!(fc2.chunks[i].co_count, fc.chunks[i].co_count);
+            assert_eq!(fc2.chunks[i].promoted, fc.chunks[i].promoted);
+        }
+    }
 
     #[test]
     fn test_epistemic_bridge_binary_roundtrip() {

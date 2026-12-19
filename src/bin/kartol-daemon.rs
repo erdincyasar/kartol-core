@@ -23,7 +23,7 @@ use kartol_core::bridge::{
 };
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, FeatureChunker, RuleTable,
-    SensoryLexicon, SynapticTagRing,
+    SensoryLexicon, SynapticTagRing, PopulationEncoder, DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
     run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace, MAX_LINKS,
@@ -538,6 +538,7 @@ fn main() -> io::Result<()> {
     };
     let mut last_cog_us = t_offset_us;
     let mut intrinsic_curiosity = 0.0f32;
+    let pop_encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
 
     // -------------------- HOT EVENT LOOP (ZERO HEAP) --------------------
     while !SHUTDOWN.load(Ordering::Relaxed) {
@@ -607,6 +608,21 @@ fn main() -> io::Result<()> {
                     neuron: neuron as u32,
                     drive: 1.0,
                 });
+                if ev.kind == kartol_core::sensory::DesktopEventKind::WindowFocus {
+                    // 2048-bit FlyHash SDR -> Top-8 sensory population (0..62).
+                    let sdr = pop_encoder.encode_ngram_flyhash(ev.label_str());
+                    let top = PopulationEncoder::project_to_snn_top_k(&sdr);
+                    lexicon.bind((top[0] % 62) as usize, ev.label_str().as_bytes(), 0, now_us);
+                    for &n in top.iter() {
+                        let _ = queue.push(Event {
+                            t_us: now_us,
+                            class: EventClass::Telemetry,
+                            source: EventSource::External,
+                            neuron: n % 62,
+                            drive: 0.65,
+                        });
+                    }
+                }
                 burst_evidence = (burst_evidence + 0.12).min(1.8);
             }
         }
@@ -649,6 +665,18 @@ fn main() -> io::Result<()> {
                                 &mut slabs,
                                 &mut action_sel,
                             );
+                        }
+                        // Content population: Top-4 FlyHash neurons (0..62).
+                        let sdr = pop_encoder.encode_ngram_flyhash(&text);
+                        let top = PopulationEncoder::project_to_snn_top_k(&sdr);
+                        for &n in top.iter().take(4) {
+                            let _ = queue.push(Event {
+                                t_us: now_us,
+                                class: EventClass::Telemetry,
+                                source: EventSource::External,
+                                neuron: n % 62,
+                                drive: 0.55,
+                            });
                         }
                         pending_human_msg = Some(text);
                     }
