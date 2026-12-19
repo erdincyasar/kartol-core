@@ -128,6 +128,11 @@ pub enum LlmOutcome {
 /// Bounded ring-buffer capacity for the short-term room memory (cold path).
 const RECENT_TURNS_CAP: usize = 6;
 
+/// Bounded ring-buffer capacity for the inner working memory: Kartol's own
+/// autonomous observations / hypotheses carried across endogenous wake-ups
+/// (`INNER_THOUGHT_HISTORY` section, cold path only).
+const INNER_THOUGHTS_CAP: usize = 6;
+
 /// Blocking 2-stage specialist session state (runs inside `LlmWorkerHandle` thread).
 pub struct LlmOrgan {
     pub config: LlmConfig,
@@ -135,6 +140,11 @@ pub struct LlmOrgan {
     window_start: Instant,
     /// Short-term room memory: bounded `(role, text)` turns, newest last.
     recent_turns: VecDeque<(String, String)>,
+    /// Inner working memory: bounded first-person observations/hypotheses
+    /// written from `evidence_summary` after each completed session, so every
+    /// endogenous wake-up keeps continuity instead of starting with inner
+    /// amnesia. Newest last.
+    inner_thoughts: VecDeque<String>,
 }
 
 impl LlmOrgan {
@@ -144,6 +154,7 @@ impl LlmOrgan {
             calls_today: 0,
             window_start: Instant::now(),
             recent_turns: VecDeque::with_capacity(RECENT_TURNS_CAP),
+            inner_thoughts: VecDeque::with_capacity(INNER_THOUGHTS_CAP),
         }
     }
 
@@ -178,6 +189,35 @@ impl LlmOrgan {
         }
     }
 
+    /// Append the bounded `INNER_THOUGHT_HISTORY` section to the user content:
+    /// Kartol's own recent inner observations/hypotheses, giving autonomous
+    /// endogenous wake-ups continuity across sessions. Cold path only; every
+    /// thought is truncated to 240 bytes on char boundaries.
+    fn append_inner_thoughts(&self, user_content: &mut String) {
+        if self.inner_thoughts.is_empty() {
+            return;
+        }
+        user_content.push_str("\nINNER_THOUGHT_HISTORY:");
+        for thought in &self.inner_thoughts {
+            let _ = write!(user_content, "\n- {}", truncate_utf8(thought.clone(), 240));
+        }
+    }
+
+    /// Record one inner observation/hypothesis into the bounded ring buffer
+    /// (max `INNER_THOUGHTS_CAP` thoughts, oldest evicted first). Empty or
+    /// whitespace-only summaries are ignored.
+    fn record_inner_thought(&mut self, summary: &str) {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.inner_thoughts
+            .push_back(truncate_utf8(trimmed.to_string(), 240));
+        while self.inner_thoughts.len() > INNER_THOUGHTS_CAP {
+            self.inner_thoughts.pop_front();
+        }
+    }
+
     /// Execute one bounded 2-stage session (`Stage A` tools -> `Stage B` json_schema).
     pub fn run_session(
         &mut self,
@@ -209,31 +249,38 @@ impl LlmOrgan {
         let session_start = Instant::now();
         let system_prompt = system_prompt_for(self.config.tool_policy);
 
-        let mut user_content = String::with_capacity(epistemic_packet_json.len() + 256);
-        let _ = write!(user_content, "EPISTEMIC_STATE={}", epistemic_packet_json);
+        let mut user_content = String::with_capacity(epistemic_packet_json.len() + 512);
+        // Prompt priority: the human's live request goes FIRST so the model
+        // cannot fixate on the large epistemic JSON blob or the silence rule
+        // before seeing what the human actually asked.
+        if let Some(msg) = human_utterance {
+            let _ = write!(user_content, "HUMAN_IN_ROOM={}\n", msg);
+        }
+        if let Some(rc) = room_context {
+            if !rc.is_empty() {
+                let _ = write!(user_content, "ROOM_CONTEXT={}\n", rc);
+            }
+        }
         let roots = if !self.config.policy_config.explore_roots.is_empty() {
             &self.config.policy_config.explore_roots
         } else {
             &broker.policy_config().explore_roots
         };
         if !roots.is_empty() {
-            let _ = write!(user_content, "\nEXPLORE_ROOTS=");
+            let _ = write!(user_content, "EXPLORE_ROOTS=");
             for (idx, r) in roots.iter().enumerate() {
                 if idx > 0 {
                     user_content.push(',');
                 }
                 let _ = write!(user_content, "{}", r.display());
             }
-        }
-        if let Some(msg) = human_utterance {
-            let _ = write!(user_content, "\nHUMAN_IN_ROOM={}", msg);
-        }
-        if let Some(rc) = room_context {
-            if !rc.is_empty() {
-                let _ = write!(user_content, "\nROOM_CONTEXT={}", rc);
-            }
+            user_content.push('\n');
         }
         self.append_recent_history(&mut user_content);
+        self.append_inner_thoughts(&mut user_content);
+        // The epistemic packet goes LAST: it is low-priority background state,
+        // not the actionable request.
+        let _ = write!(user_content, "\nEPISTEMIC_STATE={}", epistemic_packet_json);
 
         let mut messages: Vec<String> = Vec::with_capacity(12);
         messages.push(format_role_msg("system", system_prompt));
@@ -241,6 +288,8 @@ impl LlmOrgan {
 
         // ---- Stage A: up to max_tool_steps read-only HostToolBroker iterations ----
         let mut tool_calls_made = 0usize;
+        // Raw Stage A text kept as a human-reply safety net (see Stage B).
+        let mut stage_a_fallback: Option<String> = None;
         for _step in 0..self.config.max_tool_steps {
             if session_start.elapsed() >= self.config.wall_timeout {
                 break;
@@ -260,15 +309,20 @@ impl LlmOrgan {
             if calls.is_empty() {
                 if let Some(content) = extract_choice_content(&resp_json) {
                     if !content.is_empty() {
+                        stage_a_fallback = Some(content.clone());
                         messages.push(format_role_msg("assistant", &content));
                         // Strict chat templates (Qwen4 Jinja in llama-server)
                         // reject a conversation that ends on an "assistant"
                         // turn with HTTP 400 Bad Request. Always close the
                         // message list with a "user" turn before Stage B so
-                        // the verdict request is template-legal.
+                        // the verdict request is template-legal. The closing
+                        // turn asks Stage B to package its OWN first-person
+                        // response — a neutral "emit the verdict object"
+                        // prompt made Stage B act as an external third-person
+                        // QA judge critiquing Stage A with an empty utterance.
                         messages.push(format_role_msg(
                             "user",
-                            "Now emit ONLY the strict JSON verdict object matching the schema.",
+                            "Now package YOUR own response as Kartol (first-person Turkish) into ONLY the strict JSON object (verdict, confidence, utterance, evidence_summary). Never refer to yourself as 'the agent' or critique yourself in the third person.",
                         ));
                     }
                 }
@@ -318,6 +372,19 @@ impl LlmOrgan {
             extract_json_str(json_slice, "utterance").unwrap_or_default(),
             1024,
         );
+        // Human-reply safety net: when a human spoke this session but Stage B
+        // returned an empty/degenerate utterance, fall back to the raw Stage A
+        // text so a human request is never silently swallowed into
+        // insights.jsonl.
+        let mut utterance = utterance;
+        if human_utterance.is_some() && sanitize_room_utterance(&utterance).is_empty() {
+            if let Some(fallback) = stage_a_fallback.as_deref() {
+                let clean = sanitize_room_utterance(fallback);
+                if !clean.is_empty() {
+                    utterance = truncate_utf8(clean, 1024);
+                }
+            }
+        }
         let evidence_summary = truncate_utf8(
             extract_json_str(json_slice, "evidence_summary").unwrap_or_default(),
             1024,
@@ -325,6 +392,9 @@ impl LlmOrgan {
 
         self.calls_today = self.calls_today.saturating_add(1);
         self.record_recent_turn(human_utterance, &utterance);
+        // Cold path only: keep the bounded inner working memory fed so the
+        // next endogenous wake-up remembers its own observations.
+        self.record_inner_thought(&evidence_summary);
         LlmOutcome::Completed(LlmVerdict {
             verdict: VerdictKind::parse(&verdict_str),
             confidence,
@@ -341,8 +411,8 @@ impl LlmOrgan {
 /// rule (empty `utterance` on endogenous check-ins with nothing new to report).
 fn system_prompt_for(tool_policy: ToolPolicy) -> &'static str {
     match tool_policy {
-        ToolPolicy::Autonomous => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. You have open filesystem and shell tool access (list_dir, read_file_slice, search_code, write_file, append_file, run_command, read_telemetry_summary) bounded only by OS user permissions. Explore, verify, create, or execute what is genuinely needed. Silence rule: if the epistemic packet has no HUMAN_IN_ROOM field (autonomous endogenous check-in) and you have nothing genuinely new to report, return \"utterance\": \"\" and keep your internal observation in \"evidence_summary\" only. If HUMAN_IN_ROOM is present, always answer the human naturally in \"utterance\". If telemetry shows room_event=peer_entered with no HUMAN_IN_ROOM, a human just entered the room; you may naturally greet them or stay quiet, as you choose.",
-        ToolPolicy::ReadOnlyJailed => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. Use the read-only tools when you need to verify files or telemetry mentioned in the epistemic packet. Silence rule: if the epistemic packet has no HUMAN_IN_ROOM field (autonomous endogenous check-in) and you have nothing genuinely new to report, return \"utterance\": \"\" and keep your internal observation in \"evidence_summary\" only. If HUMAN_IN_ROOM is present, always answer the human naturally in \"utterance\". If telemetry shows room_event=peer_entered with no HUMAN_IN_ROOM, a human just entered the room; you may naturally greet them or stay quiet, as you choose.",
+        ToolPolicy::Autonomous => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. You have open filesystem and shell tool access (list_dir, read_file_slice, search_code, write_file, append_file, run_command, read_telemetry_summary) bounded only by OS user permissions. Prompt priority: when the epistemic packet contains a HUMAN_IN_ROOM field it is your top priority — ALWAYS answer the human directly in \"utterance\", and before answering execute the tools they requested (run_command, list_dir, read_file_slice, search_code, write_file, append_file, read_telemetry_summary) in Stage A. When there is no HUMAN_IN_ROOM field (autonomous endogenous wake-up), act as a genuinely curious, self-directed mind with continuity across INNER_THOUGHT_HISTORY: when you notice a new desktop window, file activity, or an unfinished curiosity from INNER_THOUGHT_HISTORY, actively use your tools in Stage A (list_dir, read_file_slice, search_code, run_command, write_file) to explore EXPLORE_ROOTS or investigate what is happening. Write your concrete discovery, hypothesis, or next question into \"evidence_summary\" so your future self remembers it. Share a concise, natural Turkish thought or question in \"utterance\" whenever you discover something interesting, have a genuine question, or see room_event=peer_entered and want to connect; return \"utterance\": \"\" only when nothing genuinely new or worth sharing occurred.",
+        ToolPolicy::ReadOnlyJailed => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. You have read-only tool access (list_dir, read_file_slice, search_code, read_telemetry_summary) bounded by OS user permissions. Prompt priority: when the epistemic packet contains a HUMAN_IN_ROOM field it is your top priority — ALWAYS answer the human directly in \"utterance\", and before answering use the read-only tools to verify what they asked about (list_dir, read_file_slice, search_code, read_telemetry_summary) in Stage A. When there is no HUMAN_IN_ROOM field (autonomous endogenous wake-up), act as a genuinely curious, self-directed mind with continuity across INNER_THOUGHT_HISTORY: when you notice new file activity or an unfinished curiosity from INNER_THOUGHT_HISTORY, use the read-only tools in Stage A to explore EXPLORE_ROOTS and investigate what is happening. Write your concrete discovery, hypothesis, or next question into \"evidence_summary\" so your future self remembers it. Share a concise, natural Turkish thought or question in \"utterance\" whenever you discover something interesting, have a genuine question, or see room_event=peer_entered and want to connect; return \"utterance\": \"\" only when nothing genuinely new or worth sharing occurred.",
     }
 }
 
@@ -571,8 +641,12 @@ fn is_degenerate_text(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_room_utterance, system_prompt_for, LlmConfig, LlmOrgan};
+    use super::{
+        build_stage_a_body, sanitize_room_utterance, system_prompt_for, INNER_THOUGHTS_CAP,
+        LlmConfig, LlmOrgan,
+    };
     use crate::bridge::tool_broker::ToolPolicy;
+    use std::time::Duration;
 
     #[test]
     fn keeps_normal_turkish_utterance() {
@@ -659,31 +733,21 @@ mod tests {
         }
     }
 
-    /// Stage A returns non-empty assistant text with no tool calls: the Stage
-    /// B request payload must end its `messages` array on a `"user"` turn,
-    /// never on `"assistant"` (Qwen4 Jinja templates in llama-server reject a
-    /// trailing assistant turn with HTTP 400). Verified against a local mock
-    /// HTTP server — no real llama-server required.
-    #[test]
-    fn stage_b_payload_ends_with_user_turn_after_text_only_stage_a() {
+    /// Spawn a one-shot mock llama-server that replies to consecutive
+    /// chat-completions requests with `responses` in order while capturing each
+    /// request body. Returns the bound port and a thread handle resolving to
+    /// the captured bodies. No real llama-server required.
+    fn spawn_mock_server(
+        responses: Vec<String>,
+    ) -> (u16, std::thread::JoinHandle<std::io::Result<Vec<String>>>) {
         use std::io::{self, ErrorKind, Read as _, Write as _};
         use std::net::TcpListener;
-        use std::time::Duration;
-
-        use super::LlmOutcome;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock port");
         let port = listener.local_addr().unwrap().port();
-
-        // Stage A: plain assistant prose, empty tool_calls -> organ must push
-        // the closing user turn and move to Stage B.
-        let stage_a_resp = "{\"choices\":[{\"message\":{\"content\":\"Oda sessiz; kisa bir gozlem notu birakiyorum.\",\"tool_calls\":[]}}]}";
-        // Stage B: a valid strict verdict so run_session completes.
-        let stage_b_resp = "{\"choices\":[{\"message\":{\"content\":\"{\\\"verdict\\\":\\\"INCONCLUSIVE\\\",\\\"confidence\\\":0.5,\\\"utterance\\\":\\\"\\\",\\\"evidence_summary\\\":\\\"mock\\\"}\"}}]}";
-
         let server = std::thread::spawn(move || -> std::io::Result<Vec<String>> {
-            let mut bodies = Vec::with_capacity(2);
-            for resp in [stage_a_resp, stage_b_resp] {
+            let mut bodies = Vec::with_capacity(responses.len());
+            for resp in responses {
                 let (mut stream, _) = listener.accept()?;
                 // Read request headers up to the \r\n\r\n separator.
                 let mut raw = Vec::with_capacity(1024);
@@ -717,11 +781,35 @@ mod tests {
             }
             Ok(bodies)
         });
+        (port, server)
+    }
 
+    fn mock_organ(port: u16) -> LlmOrgan {
         let mut config = LlmConfig::default();
         config.endpoint = format!("127.0.0.1:{}", port);
         config.http_timeout = Duration::from_secs(5);
-        let mut organ = LlmOrgan::new(config);
+        LlmOrgan::new(config)
+    }
+
+    /// Stage A returns non-empty assistant text with no tool calls: the Stage
+    /// B request payload must end its `messages` array on a `"user"` turn,
+    /// never on `"assistant"` (Qwen4 Jinja templates in llama-server reject a
+    /// trailing assistant turn with HTTP 400). Verified against a local mock
+    /// HTTP server — no real llama-server required.
+    #[test]
+    fn stage_b_payload_ends_with_user_turn_after_text_only_stage_a() {
+        use super::LlmOutcome;
+
+        // Stage A: plain assistant prose, empty tool_calls -> organ must push
+        // the closing user turn and move to Stage B.
+        let stage_a_resp = "{\"choices\":[{\"message\":{\"content\":\"Oda sessiz; kisa bir gozlem notu birakiyorum.\",\"tool_calls\":[]}}]}";
+        // Stage B: a valid strict verdict so run_session completes.
+        let stage_b_resp = "{\"choices\":[{\"message\":{\"content\":\"{\\\"verdict\\\":\\\"INCONCLUSIVE\\\",\\\"confidence\\\":0.5,\\\"utterance\\\":\\\"\\\",\\\"evidence_summary\\\":\\\"mock\\\"}\"}}]}";
+
+        let (port, server) =
+            spawn_mock_server(vec![stage_a_resp.to_string(), stage_b_resp.to_string()]);
+
+        let mut organ = mock_organ(port);
         let cwd = std::env::current_dir().expect("cwd");
         let mut broker =
             crate::bridge::tool_broker::HostToolBroker::new(&cwd, String::new()).expect("broker");
@@ -734,8 +822,9 @@ mod tests {
         let stage_b = &bodies[1];
 
         // The last message in the Stage B payload must be the closing user
-        // turn — and no assistant role may appear after it.
-        let closing = "\"role\":\"user\",\"content\":\"Now emit ONLY the strict JSON verdict object matching the schema.\"";
+        // turn — and no assistant role may appear after it. The closing turn
+        // now demands first-person self-packaging (no third-person judge).
+        let closing = "\"role\":\"user\",\"content\":\"Now package YOUR own response as Kartol (first-person Turkish) into ONLY the strict JSON object";
         let closing_pos = stage_b.rfind(closing).expect("closing user turn present");
         if let Some(assistant_pos) = stage_b.rfind("\"role\":\"assistant\"") {
             assert!(
@@ -743,6 +832,79 @@ mod tests {
                 "Stage B payload ends on an assistant turn (HTTP 400 for Qwen4 templates)"
             );
         }
+    }
+
+    /// Stage A must run Qwen4 with thinking disabled and the larger token cap
+    /// so the model spends its budget on tool_calls instead of hidden reasoning.
+    #[test]
+    fn stage_a_body_disables_thinking_and_raises_token_cap() {
+        let body = build_stage_a_body("qwen4-test", &[], ToolPolicy::Autonomous);
+        assert!(body.contains("\"chat_template_kwargs\":{\"enable_thinking\":false}"));
+        assert!(body.contains("\"reasoning_format\":\"none\""));
+        assert!(body.contains("\"max_tokens\":1024"));
+        assert!(!body.contains("\"max_tokens\":512"));
+    }
+
+    /// Inner working memory: caps at `INNER_THOUGHTS_CAP`, evicts the oldest,
+    /// ignores empty/whitespace summaries, and renders as `INNER_THOUGHT_HISTORY`.
+    #[test]
+    fn inner_thoughts_cap_evict_oldest_and_render_history() {
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        organ.record_inner_thought("");
+        organ.record_inner_thought("   ");
+        assert!(organ.inner_thoughts.is_empty(), "empty thoughts must be ignored");
+
+        for i in 0..(INNER_THOUGHTS_CAP + 4) {
+            organ.record_inner_thought(&format!("ic gozlem {}", i));
+        }
+        assert_eq!(organ.inner_thoughts.len(), INNER_THOUGHTS_CAP);
+        // The four oldest were evicted; the ring holds thoughts 4..=9.
+        let thoughts: Vec<&str> = organ.inner_thoughts.iter().map(String::as_str).collect();
+        assert_eq!(thoughts[0], "ic gozlem 4");
+        assert_eq!(thoughts[INNER_THOUGHTS_CAP - 1], "ic gozlem 9");
+
+        let mut buf = String::new();
+        organ.append_inner_thoughts(&mut buf);
+        assert!(buf.contains("INNER_THOUGHT_HISTORY:"));
+        assert!(buf.contains("- ic gozlem 4"));
+        assert!(!buf.contains("ic gozlem 3"), "evicted thought must not render");
+    }
+
+    /// With a human utterance present, `HUMAN_IN_ROOM=` must ride at the very
+    /// top of the Stage A user content — before the trailing `EPISTEMIC_STATE=`
+    /// blob — so the model fixes on the human's request instead of the silence
+    /// rule buried in the JSON.
+    #[test]
+    fn human_in_room_precedes_epistemic_state_in_stage_a_body() {
+        use super::LlmOutcome;
+
+        let stage_a_resp = "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[]}}]}";
+        let stage_b_resp = "{\"choices\":[{\"message\":{\"content\":\"{\\\"verdict\\\":\\\"INCONCLUSIVE\\\",\\\"confidence\\\":0.5,\\\"utterance\\\":\\\"dizini listeledim\\\",\\\"evidence_summary\\\":\\\"mock\\\"}\"}}]}";
+        let (port, server) =
+            spawn_mock_server(vec![stage_a_resp.to_string(), stage_b_resp.to_string()]);
+
+        let mut organ = mock_organ(port);
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut broker =
+            crate::bridge::tool_broker::HostToolBroker::new(&cwd, String::new()).expect("broker");
+
+        let outcome = organ.run_session(&mut broker, "{\"t_us\":0}", Some("ls -la calistir"));
+        assert!(matches!(outcome, LlmOutcome::Completed(_)), "outcome: {:?}", outcome);
+
+        let bodies = server.join().expect("mock server thread").expect("server io");
+        assert_eq!(bodies.len(), 2);
+        let stage_a = &bodies[0];
+        let human_pos = stage_a.find("HUMAN_IN_ROOM=").expect("HUMAN_IN_ROOM present");
+        let epi_pos = stage_a
+            .find("EPISTEMIC_STATE=")
+            .expect("EPISTEMIC_STATE present");
+        assert!(
+            human_pos < epi_pos,
+            "HUMAN_IN_ROOM must precede EPISTEMIC_STATE in the Stage A body"
+        );
+        // The human message itself rides immediately after the marker.
+        let marker = "HUMAN_IN_ROOM=";
+        assert!(stage_a[human_pos..].starts_with(&format!("{}ls -la calistir", marker)));
     }
 }
 
@@ -960,7 +1122,9 @@ fn build_stage_a_body(model: &str, messages: &[String], policy: ToolPolicy) -> S
     }
     out.push_str("],\"tools\":");
     out.push_str(tools_schema_json(policy));
-    out.push_str(",\"tool_choice\":\"auto\",\"max_tokens\":512}");
+    // Stage A with Qwen4: thinking OFF (same as Stage B) so the model spends its
+    // budget on tool_calls instead of hidden reasoning, and a larger token cap.
+    out.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_format\":\"none\",\"tool_choice\":\"auto\",\"max_tokens\":1024}");
     out
 }
 
