@@ -22,8 +22,9 @@ use kartol_core::bridge::{
     ToolPolicy, VerdictKind,
 };
 use kartol_core::cognition::{
-    format_epistemic_packet_json, ActionKind, ContingencyTracker, FeatureChunker, RuleTable,
-    SensoryLexicon, SynapticTagRing, PopulationEncoder, DEFAULT_SDR_ACTIVE_BITS,
+    format_epistemic_packet_json, ActionKind, ContingencyTracker, EpistemicPredictionEngine,
+    FeatureChunker, RuleTable, SensoryLexicon, SynapticTagRing, PopulationEncoder,
+    DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
     run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace, MAX_LINKS,
@@ -261,6 +262,15 @@ fn endogenous_curiosity_ready(last_endogenous_us: Option<u64>, now_us: u64, cool
         Some(prev) => now_us.saturating_sub(prev) >= cooldown_us,
     }
 }
+
+/// Event window (microseconds) for pending epistemic expectations swept by
+/// [`EpistemicPredictionEngine::step`].
+const EPISTEMIC_EVENT_WINDOW_US: u64 = 2_000_000;
+
+/// One-time awakening drive granted on every eligible cognitive cycle until
+/// the first endogenous summon actually submits. Event-driven only: there is
+/// no wall-clock curiosity timer anymore.
+const EPISTEMIC_BOOTSTRAP_DRIVE: f32 = 2.2;
 
 fn main() -> io::Result<()> {
     install_signal_handlers();
@@ -515,7 +525,10 @@ fn main() -> io::Result<()> {
     let checkpoint_period_us = cfg.checkpoint_secs.saturating_mul(1_000_000);
 
     let mut next_proc_us = t_offset_us + proc_period_us;
-    let mut next_report_us = t_offset_us + report_us;
+    // Emit the first heartbeat immediately on the first loop iteration (then
+    // every `report_us`): even a very short-lived daemon must leave at least
+    // one telemetry line in the JSONL log.
+    let mut next_report_us = t_offset_us;
     let mut next_checkpoint_us = t_offset_us + checkpoint_period_us;
     let mut last_report_us = t_offset_us;
 
@@ -536,8 +549,12 @@ fn main() -> io::Result<()> {
     } else {
         kartol_core::sensory::DesktopSensoryHandle::spawn()
     };
-    let mut last_cog_us = t_offset_us;
-    let mut intrinsic_curiosity = 0.0f32;
+    // Event-driven epistemic curiosity (Phase 6 / Faz 3B): zero wall-clock
+    // `dt` growth — drive only rises from real prediction errors, omissions,
+    // and the one-time bootstrap awakening.
+    let mut epistemic_engine = EpistemicPredictionEngine::new(EPISTEMIC_EVENT_WINDOW_US);
+    let mut curiosity_evidence = 0.0f32;
+    let mut epistemic_bootstrapped = false;
     let pop_encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
 
     // -------------------- HOT EVENT LOOP (ZERO HEAP) --------------------
@@ -835,7 +852,23 @@ fn main() -> io::Result<()> {
                         if let Some(prev_fid) = last_promoted_feat {
                             if prev_fid != fid {
                                 let _ = rules.record_outcome(prev_fid, fid, true, ev.t_us);
+                                // Event-driven epistemic prediction: a transition
+                                // that contradicts a learned expectation charges a
+                                // refutation and raises event-driven curiosity.
+                                let sig =
+                                    epistemic_engine.observe_transition(prev_fid, fid, ev.t_us);
+                                if let Some((pre, exp_post)) = sig.violated_rule {
+                                    let _ = rules.record_outcome(pre, exp_post, false, ev.t_us);
+                                }
+                                curiosity_evidence =
+                                    (curiosity_evidence + sig.drive * 0.55).min(2.2);
                             }
+                        }
+                        // Register the best learned continuation out of `fid`
+                        // as a pending expectation so the NEXT transition can be
+                        // checked against it (mismatch/omission => violation).
+                        if let Some(rule) = epistemic_engine.best_match(fid) {
+                            epistemic_engine.expect(fid, rule.post_feature, ev.t_us);
                         }
                         last_promoted_feat = Some(fid);
                     }
@@ -883,23 +916,32 @@ fn main() -> io::Result<()> {
 
             let social_prof = contingency.profile(SOCIAL_CHANNEL);
             let has_peer = room_server.as_ref().map(|r| r.peer_count() > 0).unwrap_or(false);
-            let dt_cog_s = now_us.saturating_sub(last_cog_us) as f32 / 1_000_000.0;
-            last_cog_us = now_us;
 
-            if !llm_busy
-                && governor.state != SafetyMachine::Braked
-                && endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us)
-            {
-                if burst_evidence < 0.05 {
-                    let dmn_boost = if _n_links > 0 { 1.25 } else { 1.0 };
-                    let mod_boost = (1.0 + bus.hawkes_lambda * 0.2).min(1.5);
-                    intrinsic_curiosity =
-                        (intrinsic_curiosity + dt_cog_s * 0.22 * dmn_boost * mod_boost).min(2.2);
+            // Event-driven epistemic curiosity (Phase 6 / Faz 3B): the old
+            // `dt_cog_s` wall-clock timer is gone. Drive only rises from real
+            // prediction errors, omissions and the one-time bootstrap.
+            if !llm_busy && governor.state != SafetyMachine::Braked && llm_worker.is_some() {
+                // Sweep expired expectations: omitted continuations charge a
+                // refutation (never idle wall-clock time).
+                let sweep = epistemic_engine.step(now_us);
+                if let Some((pre, exp_post)) = sweep.violated_rule {
+                    let _ = rules.record_outcome(pre, exp_post, false, now_us);
+                }
+                curiosity_evidence =
+                    (curiosity_evidence + sweep.prediction_error * 0.55).min(2.2);
+
+                if !epistemic_bootstrapped {
+                    // One-time awakening (no wall-clock timer): stays armed
+                    // until the first endogenous summon actually submits.
+                    curiosity_evidence = curiosity_evidence.max(EPISTEMIC_BOOTSTRAP_DRIVE);
+                } else if !endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us) {
+                    curiosity_evidence *= 0.85;
                 } else {
-                    intrinsic_curiosity *= 0.95;
+                    // Gentle decay per cognitive cycle.
+                    curiosity_evidence *= 0.96;
                 }
             } else {
-                intrinsic_curiosity = 0.0;
+                curiosity_evidence = 0.0;
             }
 
             last_ctx_features = [
@@ -914,12 +956,15 @@ fn main() -> io::Result<()> {
             ];
             let has_human_msg = pending_human_msg.is_some();
             let can_summon = !llm_busy && llm_worker.is_some() && llm_backoff.can_attempt(now_us);
-            let explore_evidence = burst_evidence.max(intrinsic_curiosity.min(0.85));
-            let intrinsic_summon = if can_summon {
-                (intrinsic_curiosity - 0.45).max(0.0) * 1.4
-            } else {
-                0.0
-            };
+            let explore_evidence = burst_evidence.max(curiosity_evidence.min(0.85));
+            let intrinsic_summon =
+                if can_summon
+                    && endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us)
+                {
+                    (curiosity_evidence - 0.45).max(0.0) * 1.4
+                } else {
+                    0.0
+                };
             let summon_evidence = if has_human_msg && !llm_busy && llm_worker.is_some() {
                 2.8
             } else {
@@ -991,7 +1036,7 @@ fn main() -> io::Result<()> {
                                 telemetry_summary: tel,
                             }) {
                                 llm_busy = true;
-                                intrinsic_curiosity = 0.0;
+                                curiosity_evidence = 0.0;
                                 governor.set_regime_b_active(true);
                                 // Remember human-initiation for the in-flight
                                 // summon; the social-credit timer is armed in
@@ -1001,6 +1046,8 @@ fn main() -> io::Result<()> {
                                 // endogenous summons; human messages bypass it.
                                 if !had_human_msg {
                                     last_endogenous_summon_us = Some(now_us);
+                                    // The one-time awakening has fired.
+                                    epistemic_bootstrapped = true;
                                 }
                             }
                         }
