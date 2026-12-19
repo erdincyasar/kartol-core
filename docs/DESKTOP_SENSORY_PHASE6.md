@@ -43,6 +43,23 @@ Phase 6 adds passive, privacy-preserving desktop perception and room presence as
 
 ---
 
+## Faz 3 — Epistemic Prediction Engine & Event-Driven Curiosity (`src/cognition/epistemic_prediction.rs`, `2eabcfe` + `938b8b0`)
+
+### Faz 3A — Zero-heap engine
+
+- `EpistemicPredictionEngine`: stack-only state (a `RuleTable` plus a fixed `[PendingExpectation; 16]` array; compile-time size assertions). Emits bounded `EpistemicSignal { prediction_error, omission, uncertainty, drive ≤ 2.2, violated_rule }` for BG D1/D2 competition — no `if/else` action rules.
+- API: `expect(pre, expected_post, now_us)` registers a learned expectation with deadline; `observe_transition(prev, post, t_us)` records the outcome (mismatch → violation penalty + rule refutation); `step(now_us)` sweeps expiries (omissions penalize the rule layer); `uncertainty_for` / `best_match` expose rule confidence.
+
+### Faz 3B — Daemon integration (`src/bin/kartol-daemon.rs`)
+
+- The wall-clock curiosity growth timer (`dt_cog_s * 0.22 * ...`) was **removed**. `curiosity_evidence` now rises only from real prediction errors, omissions and a one-time bootstrap drive (`EPISTEMIC_BOOTSTRAP_DRIVE = 2.2`, disarmed after the first endogenous summon submits).
+- Sensory spikes call `observe_transition`; violated rules are mirrored into the `RuleTable` as refutations (`record_outcome(..., false, ...)`); promoted features register new expectations via `expect`. The periodic cognitive cycle (`tick_count % 8 == 0`) runs an engine `step` sweep in place of the dt timer.
+- Gating: `llm_busy`/`Braked` resets `curiosity_evidence = 0.0`; during the `--curiosity-cooldown-secs` refractory window it decays `×0.85`, otherwise gently `×0.96`. Human messages still bypass everything (`summon_evidence = 2.8`).
+- The first heartbeat is emitted immediately at startup, so even short-lived daemon runs leave at least one telemetry line.
+- Tests: 36/36 lib, 9/9 bin, 3/3 `policy_discovery_phase5` (incl. E2E discovery); zero warnings.
+
+---
+
 ## Operation
 ```bash
 # Default (desktop sensory enabled if DISPLAY is set)

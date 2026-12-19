@@ -63,7 +63,7 @@ src/
 └── ipc/                          # Phase 4.2 (Implemented): Shared Room Unix Socket
     └── room_socket.rs            # 0600 Unix domain socket RoomServer (SOCIAL_CHANNEL=63) + insights.jsonl
 └── bin/
-    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, --checkpoint/--resume, --room, --llm-endpoint, --sandbox-readonly, --curiosity-cooldown-secs
+    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, --checkpoint/--resume, --room, --llm-endpoint, --sandbox-readonly, --curiosity-cooldown-secs; event-driven epistemic curiosity (Faz 3B)
     ├── kartol-gpu-worker.rs      # Isolated Regime A child worker: --probe-cuda, --checkpoint, --hold-until-signal
     └── kartol-room.rs            # Shared room client: REPL (/status, /quit), auto-reconnect, --insights, --reconnect-retries; legacy --say/--wait-ms
 ```
@@ -116,7 +116,7 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
 3. **Transition B $\rightarrow$ A:**
    - `llama.cpp` releases VRAM; `kartol-core` integrates the returned evidence via `EventQueue` and resumes Regime A (spawning `kartol-gpu-worker` again only if needed).
    - **Offline resilience:** `LlmBackoff` (regime layer) gates every `N_SUMMON_LLM` submit with exponential backoff (2 s → 4 s → … capped at 60 s, reset on success), and the summon is skipped entirely while `HardwareGovernor` is `Braked` (thermal/RAM). The SNN hot loop keeps running at `< 1 ms` latency with Regime A autonomy unblocked.
-   - **Endogenous refractory cooldown:** curiosity-driven `N_SUMMON_LLM` submits stamp `last_endogenous_summon_us` (stack-only `Option<u64>`) and hold `intrinsic_curiosity` at `0.0` until `--curiosity-cooldown-secs` (default 45; `0` = off) have elapsed, so autonomous summons cannot cascade during silence. Human room messages (`summon_evidence = 2.8`) bypass the cooldown entirely.
+   - **Endogenous refractory cooldown & event-driven curiosity (Faz 3B):** curiosity is driven exclusively by the zero-heap `EpistemicPredictionEngine` — sensory transitions (`observe_transition`) and the periodic expectation sweep (`step`) feed a stack-only `curiosity_evidence` from real prediction errors, omissions and a one-time bootstrap drive; it never grows from idle wall-clock time (the former `dt` growth timer was removed). Endogenous `N_SUMMON_LLM` submits stamp `last_endogenous_summon_us` and hold the accumulated evidence decaying (`×0.85` per cognitive cycle) until `--curiosity-cooldown-secs` (default 45; `0` = off) has elapsed, so autonomous summons cannot cascade during silence; outside cooldown it decays gently (`×0.96`), and `llm_busy`/`Braked` resets it to `0.0`. Human room messages (`summon_evidence = 2.8`) bypass the cooldown entirely.
    - **First-person voice & short-term room memory:** `LlmOrgan` system prompts speak as Kartol in first person with an explicit silence rule (empty `"utterance"` when there is nothing new to report during autonomous endogenous check-ins); a bounded 6-turn `VecDeque` of recent room turns is injected as a `RECENT_ROOM_HISTORY:` section on the cold path only. Empty endogenous utterances are logged silently to `insights.jsonl` (`"from":"insight"`, `RoomServer::record_insight`) instead of being broadcast to the room.
 
 ---

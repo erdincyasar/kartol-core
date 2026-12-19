@@ -53,8 +53,10 @@ Full autonomous mode:
 > autonomous discovery (`daily_budget = 500`, `0` = unlimited; `max_tool_steps = 12`, `http_timeout = 60 s`,
 > `wall_timeout = 180 s`), and accumulates endogenous curiosity even when `--watch` is empty so insights
 > continue flowing into `insights.jsonl`. Endogenous curiosity summons are rate-limited by a refractory
-> cooldown (`--curiosity-cooldown-secs <N>`, default 45; `0` = off): after an autonomous summon,
-> `intrinsic_curiosity` stays at `0.0` until the cooldown elapses, so silent rooms cannot trigger summon
+> cooldown (`--curiosity-cooldown-secs <N>`, default 45; `0` = off): after an autonomous summon, the
+> accumulated `curiosity_evidence` decays while the cooldown elapses. Since Faz 3B it is purely
+> event-driven (prediction errors / omissions from the `EpistemicPredictionEngine`) and never grows from
+> idle wall-clock time, so silent rooms cannot trigger summon
 > cascades. Human room messages bypass the cooldown and summon immediately. To add optional path/command/budget restrictions, create
 > `~/.config/kartol/policy.conf` (auto-loaded) or pass `--policy <PATH>`. Ready-to-copy template:
 > [docs/policy.conf.example](policy.conf.example). Verification: `tests/policy_discovery_phase5.rs` (3 tests;
@@ -86,7 +88,7 @@ If the daemon crashes and is restarted, add `--resume` with the same `--checkpoi
 2. **GPU `>= 92 C` thermal brake:** `HardwareGovernor` switches to `Braked` state (`metabolic_throttle = 0.1`) and summon is skipped entirely; once cooled, it returns gradually via `Recovering`. Monitor fan/thermal state with `nvidia-smi -q -d TEMPERATURE`. Note: in shared `--llm-endpoint` mode the VRAM exemption is sticky (`ea19b82`) — only thermal/CPU/RAM brakes engage; VRAM fullness alone does not halt the core.
 3. **`KRTLCHK1 -> KRTLCHK2` upgrade:** Old v1 checkpoint files are loaded cleanly into v2 via `--resume` (legacy compatibility test: `tests/persistence_phase5.rs`); new records are always written with the `KRTLCHK2` magic bytes.
 4. **`--sandbox-readonly` safe test mode:** Before live LLM/hardware interaction, `HostToolBroker` locks the write tools (`write_file`, `append_file`, `run_command` writes); only the observation + learning loop runs.
-5. **Endogenous summon cascades in silent rooms:** curiosity-driven `N_SUMMON_LLM` submits now start a refractory cooldown (`--curiosity-cooldown-secs`, default 45 s; `0` = off) during which `intrinsic_curiosity` stays `0.0`. Human messages are never gated — they summon immediately (`summon_evidence = 2.8`). The social-credit timeout (`--social-timeout-ms`) is only armed for human-initiated summons whose utterance was actually broadcast.
+5. **Endogenous summon cascades in silent rooms:** curiosity-driven `N_SUMMON_LLM` submits start a refractory cooldown (`--curiosity-cooldown-secs`, default 45 s; `0` = off) during which the accumulated `curiosity_evidence` decays instead of growing (event-driven only since Faz 3B — the wall-clock `dt` curiosity timer was removed). Human messages are never gated — they summon immediately (`summon_evidence = 2.8`). The social-credit timeout (`--social-timeout-ms`) is only armed for human-initiated summons whose utterance was actually broadcast.
 
 ---
 
