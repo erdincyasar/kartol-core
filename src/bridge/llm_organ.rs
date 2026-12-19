@@ -261,6 +261,15 @@ impl LlmOrgan {
                 if let Some(content) = extract_choice_content(&resp_json) {
                     if !content.is_empty() {
                         messages.push(format_role_msg("assistant", &content));
+                        // Strict chat templates (Qwen4 Jinja in llama-server)
+                        // reject a conversation that ends on an "assistant"
+                        // turn with HTTP 400 Bad Request. Always close the
+                        // message list with a "user" turn before Stage B so
+                        // the verdict request is template-legal.
+                        messages.push(format_role_msg(
+                            "user",
+                            "Now emit ONLY the strict JSON verdict object matching the schema.",
+                        ));
                     }
                 }
                 break;
@@ -647,6 +656,92 @@ mod tests {
             assert!(!p.contains("You are the external"));
             assert!(p.contains("HUMAN_IN_ROOM"));
             assert!(p.contains("\"utterance\": \"\""));
+        }
+    }
+
+    /// Stage A returns non-empty assistant text with no tool calls: the Stage
+    /// B request payload must end its `messages` array on a `"user"` turn,
+    /// never on `"assistant"` (Qwen4 Jinja templates in llama-server reject a
+    /// trailing assistant turn with HTTP 400). Verified against a local mock
+    /// HTTP server — no real llama-server required.
+    #[test]
+    fn stage_b_payload_ends_with_user_turn_after_text_only_stage_a() {
+        use std::io::{self, ErrorKind, Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        use super::LlmOutcome;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock port");
+        let port = listener.local_addr().unwrap().port();
+
+        // Stage A: plain assistant prose, empty tool_calls -> organ must push
+        // the closing user turn and move to Stage B.
+        let stage_a_resp = "{\"choices\":[{\"message\":{\"content\":\"Oda sessiz; kisa bir gozlem notu birakiyorum.\",\"tool_calls\":[]}}]}";
+        // Stage B: a valid strict verdict so run_session completes.
+        let stage_b_resp = "{\"choices\":[{\"message\":{\"content\":\"{\\\"verdict\\\":\\\"INCONCLUSIVE\\\",\\\"confidence\\\":0.5,\\\"utterance\\\":\\\"\\\",\\\"evidence_summary\\\":\\\"mock\\\"}\"}}]}";
+
+        let server = std::thread::spawn(move || -> std::io::Result<Vec<String>> {
+            let mut bodies = Vec::with_capacity(2);
+            for resp in [stage_a_resp, stage_b_resp] {
+                let (mut stream, _) = listener.accept()?;
+                // Read request headers up to the \r\n\r\n separator.
+                let mut raw = Vec::with_capacity(1024);
+                let mut byte = [0u8; 1];
+                let split = loop {
+                    if stream.read(&mut byte)? != 1 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short header"));
+                    }
+                    raw.push(byte[0]);
+                    if raw.ends_with(b"\r\n\r\n") {
+                        break raw.len() - 4;
+                    }
+                };
+                let hdr = String::from_utf8_lossy(&raw[..split]);
+                let content_len: usize = hdr
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_len];
+                stream.read_exact(&mut body)?;
+                bodies.push(
+                    String::from_utf8(body)
+                        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?,
+                );
+
+                let resp_body = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+                stream.write_all(resp_body.as_bytes())?;
+                stream.flush()?;
+            }
+            Ok(bodies)
+        });
+
+        let mut config = LlmConfig::default();
+        config.endpoint = format!("127.0.0.1:{}", port);
+        config.http_timeout = Duration::from_secs(5);
+        let mut organ = LlmOrgan::new(config);
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut broker =
+            crate::bridge::tool_broker::HostToolBroker::new(&cwd, String::new()).expect("broker");
+
+        let outcome = organ.run_session(&mut broker, "{\"t_us\":0}", None);
+        assert!(matches!(outcome, LlmOutcome::Completed(_)), "outcome: {:?}", outcome);
+
+        let bodies = server.join().expect("mock server thread").expect("server io");
+        assert_eq!(bodies.len(), 2, "expected exactly Stage A + Stage B requests");
+        let stage_b = &bodies[1];
+
+        // The last message in the Stage B payload must be the closing user
+        // turn — and no assistant role may appear after it.
+        let closing = "\"role\":\"user\",\"content\":\"Now emit ONLY the strict JSON verdict object matching the schema.\"";
+        let closing_pos = stage_b.rfind(closing).expect("closing user turn present");
+        if let Some(assistant_pos) = stage_b.rfind("\"role\":\"assistant\"") {
+            assert!(
+                assistant_pos < closing_pos,
+                "Stage B payload ends on an assistant turn (HTTP 400 for Qwen4 templates)"
+            );
         }
     }
 }

@@ -274,6 +274,41 @@ fn endogenous_summon_allowed(cooldown_ready: bool, peer_just_entered: bool) -> b
     cooldown_ready || peer_just_entered
 }
 
+/// Social-curiosity bump applied on a room `PeerEntered` event.
+///
+/// Calibration: at `1.35` the endogenous summon evidence becomes
+/// `0.05 + (1.35 - 0.45) * 1.4 = 1.31`, cleanly beating `N_OBSERVE`'s `0.95`
+/// through the strict D1/D2 evidence competition — no `if/else` action
+/// override anywhere. The previous `0.85` only reached `0.61` and could never
+/// clear the observation threshold, so social initiative was silently lost.
+const PEER_ENTERED_CURIOSITY_BUMP: f32 = 1.35;
+
+/// Pure helper: apply the `PeerEntered` social-curiosity bump (capped at 2.2).
+fn peer_entered_curiosity_evidence(prev: f32) -> f32 {
+    (prev + PEER_ENTERED_CURIOSITY_BUMP).min(2.2)
+}
+
+/// Pure helper: endogenous curiosity drive term of the D1/D2 evidence vector.
+/// The full `N_SUMMON_LLM` evidence is `0.05 + intrinsic_curiosity_drive(c)`.
+fn intrinsic_curiosity_drive(curiosity_evidence: f32) -> f32 {
+    (curiosity_evidence - 0.45).max(0.0) * 1.4
+}
+
+/// Pure predicate: keep `curiosity_evidence` alive across a cognitive cycle
+/// even though an LLM call is in flight, when a peer just entered the room.
+/// Without this, a `PeerEntered` arriving while the startup bootstrap summon
+/// (or any other call) is still in flight would have its drive wiped to `0.0`
+/// before the next idle cycle could compete. Guarded by the governor state
+/// (`Braked` still zeroes the drive) and worker availability.
+fn preserve_curiosity_while_busy(
+    llm_busy: bool,
+    peer_just_entered: bool,
+    braked: bool,
+    worker_available: bool,
+) -> bool {
+    llm_busy && peer_just_entered && !braked && worker_available
+}
+
 /// Event window (microseconds) for pending epistemic expectations swept by
 /// [`EpistemicPredictionEngine::step`].
 const EPISTEMIC_EVENT_WINDOW_US: u64 = 2_000_000;
@@ -693,8 +728,10 @@ fn main() -> io::Result<()> {
                         // Event-driven social curiosity: a natural PeerEntered
                         // initiative that feeds the D1/D2 competition through
                         // the same evidence channel — no scripted if/else
-                        // greeting anywhere.
-                        curiosity_evidence = (curiosity_evidence + 0.85).min(2.2);
+                        // greeting anywhere. At +1.35 the summon evidence is
+                        // 0.05 + (1.35 - 0.45) * 1.4 = 1.31, clearing
+                        // N_OBSERVE's 0.95 purely through competition.
+                        curiosity_evidence = peer_entered_curiosity_evidence(curiosity_evidence);
                         peer_just_entered = true;
                         if let Some(ref mut room) = room_server {
                             room.broadcast_system(now_us / 1_000, "oda üyesi girdi (peer bağlandı)");
@@ -983,7 +1020,12 @@ fn main() -> io::Result<()> {
                     // Gentle decay per cognitive cycle.
                     curiosity_evidence *= 0.96;
                 }
-            } else {
+            } else if !preserve_curiosity_while_busy(
+                llm_busy,
+                peer_just_entered,
+                governor.state == SafetyMachine::Braked,
+                llm_worker.is_some(),
+            ) {
                 curiosity_evidence = 0.0;
             }
 
@@ -1016,7 +1058,7 @@ fn main() -> io::Result<()> {
                     endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us),
                     peer_just_entered,
                 ) {
-                    (curiosity_evidence - 0.45).max(0.0) * 1.4
+                    intrinsic_curiosity_drive(curiosity_evidence)
                 } else {
                     0.0
                 };
@@ -1234,7 +1276,7 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{endogenous_curiosity_ready, endogenous_summon_allowed, should_arm_social_credit_timer, social_timeout_expired};
+    use super::{endogenous_curiosity_ready, endogenous_summon_allowed, intrinsic_curiosity_drive, peer_entered_curiosity_evidence, preserve_curiosity_while_busy, should_arm_social_credit_timer, social_timeout_expired};
 
     #[test]
     fn endogenous_summon_does_not_arm_social_timer() {
@@ -1314,5 +1356,55 @@ mod tests {
         // No peer-entry event: the cooldown gate is respected as-is.
         assert!(!endogenous_summon_allowed(false, false));
         assert!(endogenous_summon_allowed(true, false));
+    }
+
+    #[test]
+    fn peer_entered_bump_clears_n_observe_threshold_via_d1_d2() {
+        // PeerEntered calibration: the +1.35 bump must produce a summon
+        // evidence of 0.05 + (1.35 - 0.45) * 1.4 = 1.31 through the SAME
+        // formula used in the cognitive cycle, cleanly beating N_OBSERVE's
+        // 0.95 — no action-selection override involved.
+        let curiosity = peer_entered_curiosity_evidence(0.0);
+        assert!((curiosity - 1.35).abs() < f32::EPSILON);
+        let summon_evidence = 0.05 + intrinsic_curiosity_drive(curiosity);
+        assert!(
+            summon_evidence > 0.95,
+            "PeerEntered drive must clear N_OBSERVE (got {summon_evidence})"
+        );
+        // Regression guard: the old +0.85 bump only reached
+        // 0.05 + (0.85 - 0.45) * 1.4 = 0.61 and could never win.
+        assert!(0.05 + intrinsic_curiosity_drive(0.85) < 0.95);
+    }
+
+    #[test]
+    fn peer_entered_bump_caps_at_two_point_two() {
+        // The bump saturates at the 2.2 evidence cap like every other drive.
+        assert!((peer_entered_curiosity_evidence(2.0) - 2.2).abs() < f32::EPSILON);
+        assert!((peer_entered_curiosity_evidence(5.0) - 2.2).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn curiosity_preserved_while_llm_busy_with_peer_entry_in_flight() {
+        // A peer enters while the bootstrap (or any) LLM call is still in
+        // flight: the drive must survive the cognitive cycle instead of
+        // being wiped to 0.0 before the next idle cycle can compete.
+        assert!(preserve_curiosity_while_busy(true, true, false, true));
+    }
+
+    #[test]
+    fn curiosity_wipe_resumes_once_peer_entry_flag_cleared() {
+        // Once peer_just_entered is consumed (false again), the normal wipe
+        // behaviour returns for any busy/braked cycle.
+        assert!(!preserve_curiosity_while_busy(true, false, false, true));
+        // Idle cycles with no peer event also wipe as before.
+        assert!(!preserve_curiosity_while_busy(false, false, false, true));
+    }
+
+    #[test]
+    fn curiosity_preservation_respects_brake_and_worker_guards() {
+        // Braked governor still zeroes the drive unconditionally.
+        assert!(!preserve_curiosity_while_busy(true, true, true, true));
+        // Without an LLM worker there is nothing in flight to protect.
+        assert!(!preserve_curiosity_while_busy(true, true, false, false));
     }
 }
