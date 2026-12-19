@@ -42,6 +42,7 @@ src/
 │   └── basal_ganglia.rs          # ActionSelection & ActionCore (D1/D2 + plastic contextual [context][core])
 └── runtime/
     ├── event_queue.rs            # 3-class EventQueue (4-ary Min-Heap, 50 ms telemetry coalescing)
+    ├── developmental_sim.rs      # Phase 6 Faz 4: deterministic offline developmental simulator (virtual t_sim_us clock) + A/B ablation control
     └── mod.rs                    # GpuWorkerController trait, GpuJob, GpuStatus (Phase 3/4 boundary)
 └── sensory/                      # Phase 2–3 (Implemented): Linux OS sensory, /proc & dynamic NVML
     ├── proc_observer.rs          # Zero-alloc /proc/stat & /proc/meminfo -> HardwareGovernor

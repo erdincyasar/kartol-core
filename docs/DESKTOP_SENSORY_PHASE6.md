@@ -60,6 +60,31 @@ Phase 6 adds passive, privacy-preserving desktop perception and room presence as
 
 ---
 
+## Faz 4 — Deterministic Accelerated Developmental Simulator & A/B Ablation Proof (`src/runtime/developmental_sim.rs`, `6812b90`)
+
+### Simulator (`run_developmental_sim`) — offline, no HTTP/LLM
+
+- Pure virtual microsecond clock (`t_sim_us`): episodes advance in realistic biological gaps (`100_000..=300_000 µs`), so simulated days run 100x–1000x+ faster than wall time with **no sleeping** — STDP windows, STC decay and `apply_multiplicative_scaling` keep their exact inter-event intervals.
+- Deterministic init: `ChaCha8Rng::seed_from_u64(cfg.seed)`, 128 mature sensory neurons + 256 random-fan-out synapses, plus `EventQueue`, `EdAlifCell`, `DentateGate`, `NeuromodulatorBus`, `ThreeFactorStdp`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, `ActionSelection`, `PopulationEncoder` and `EpistemicPredictionEngine`.
+- Scenarios (`SimScenario`): `Desktop` cycles realistic labels (`"vscode:kartol-daemon.rs"` → `"terminal:cargo test"`), Top-8 projected onto neurons `0..62`; `inject_violation_at: Some(ep)` injects the unexpected label `"browser:kernel-panic-docs"` to break the learned sequence. `Social` drives `SOCIAL_CHANNEL = 63` presence + deterministic Turkish utterances with responsive STC reward (`+0.75`). `Combined` interleaves both.
+- A/B ablation control: STDP / STC / `RuleTable::record_outcome` apply **only** when `cfg.learning_enabled == true`; `apply_multiplicative_scaling(&arena, &mut slabs, 16.0)` runs every 10 episodes in both arms to verify homeostatic stability.
+- `SimReport` carries `total_spikes`, `sim_duration_us`, `wall_elapsed_ms`, `verified_rules`/`total_rules`, `mean_weight`, `action_counts: [u64; 4]`, `epistemic_violations`, `post_violation_explore_or_summon` and a deterministic FNV-1a `state_hash` (neuron count, quantized weights, rule-table state, action counts — wall-clock excluded) for replay verification.
+- Optional atomic `KRTLCHK2` save via `save_checkpoint_v2_atomic` when `cfg.checkpoint_out` is set.
+- Helper `load_recorded_utterances_from_jsonl(path, max_items)` extracts `"text"`/`"summary"` strings from an existing `insights.jsonl` (pure std string scan, no serde) so real user logs can be replayed offline.
+
+### A/B behavioral proof suite (`tests/developmental_ablation_phase6.rs`)
+
+| Test | Proves |
+|---|---|
+| `test_sim_deterministic_replay` | Same seed → identical `state_hash`, `total_spikes`, `action_counts` (Desktop, twice) |
+| `test_ab_continual_learning_vs_frozen_control` | Learning arm builds `verified_rules > 0` vs `0` frozen; measurably different `mean_weight`/`state_hash` |
+| `test_intrinsic_motivation_on_expectation_violation` | `inject_violation_at: Some(80)` → `epistemic_violations > 0` after the learned pattern breaks |
+| `test_sim_speed_and_krtlchk2_roundtrip` | Combined, 150 episodes: `wall_elapsed_ms < 2_000` (virtual acceleration) + clean `load_checkpoint_v2` reload of the saved KRTLCHK2 |
+
+Zero new crates; `kartol-daemon`, `DentateGate`, `HardwareGovernor` and the KRTLCHK2 format are untouched. Tests: 36/36 lib + 4/4 `developmental_ablation_phase6`; zero warnings.
+
+---
+
 ## Operation
 ```bash
 # Default (desktop sensory enabled if DISPLAY is set)
