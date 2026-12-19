@@ -2,9 +2,14 @@
 //! Phase 1A has NO GPU/CUDA dependency: [`GpuWorkerController`] is only the
 //! trait contract for future child-process GPU workers.
 
+pub mod developmental_sim;
 pub mod event_queue;
 
 pub use event_queue::{COALESCE_WINDOW_US, Event, EventClass, EventQueue, EventSource};
+pub use developmental_sim::{
+    load_recorded_utterances_from_jsonl, run_developmental_sim, SimConfig, SimReport,
+    SimScenario, SOCIAL_CHANNEL,
+};
 
 /// A unit of work handed to an isolated GPU worker child-process.
 #[derive(Clone, Copy, Debug)]

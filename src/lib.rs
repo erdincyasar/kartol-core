@@ -35,6 +35,10 @@ pub use governor::HardwareGovernor;
 pub use dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};
 pub use action::basal_ganglia::{ActionSelection, ActionCore};
 pub use runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
+pub use runtime::{
+    load_recorded_utterances_from_jsonl, run_developmental_sim, SimConfig, SimReport,
+    SimScenario,
+};
 pub use runtime::GpuWorkerController;
 pub use sensory::{DesktopEvent, DesktopEventKind, DesktopSensoryHandle, EventCoalescer, GpuMetrics, InotifyTransducer, NvmlObserver, PollStats, ProcObserver, SystemMetrics};
 pub use persistence::{
