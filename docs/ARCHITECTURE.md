@@ -56,7 +56,7 @@ src/
 └── cognition/                    # Phase 4.1 (Implemented): Inside-Out Contingency & Epistemic Bridge
     ├── contingency.rs            # Corollary discharge ContingencyTracker (Self/Object/Social-Other) + SensoryLexicon
     ├── epistemic_bridge.rs       # BECCA FeatureChunker (saturation eviction), CLARION RuleTable, STC SynapticTagRing, JSON briefing
-    ├── epistemic_prediction.rs   # Phase 6 Faz 3A: zero-heap EpistemicPredictionEngine -> bounded EpistemicSignal (prediction_error/omission/uncertainty/drive) for BG D1/D2
+    ├── epistemic_prediction.rs   # Phase 6 Faz 3A: zero-heap EpistemicPredictionEngine -> bounded EpistemicSignal (prediction_error/omission/uncertainty/drive) for BG D1/D2; shares the single authoritative RuleTable with epistemic_bridge/KRTLCHK2 (no duplicate rule table — rules are passed in per call)
     └── population_encoder.rs     # Phase 6: zero-heap 2048-bit n-gram FlyHash Sdr2048 (64 active bits) + Top-8 projection to neurons 0..62
 └── bridge/                       # Phase 4.2 (Implemented): Autonomous Organ Tools & 2-Stage HTTP Client
     ├── tool_broker.rs            # HostToolBroker (ToolPolicy::Autonomous default: read/write/run_command; optional ReadOnlyJailed)

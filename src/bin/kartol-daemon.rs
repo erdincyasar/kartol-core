@@ -866,15 +866,13 @@ fn main() -> io::Result<()> {
                     {
                         if let Some(prev_fid) = last_promoted_feat {
                             if prev_fid != fid {
-                                let _ = rules.record_outcome(prev_fid, fid, true, ev.t_us);
                                 // Event-driven epistemic prediction: a transition
                                 // that contradicts a learned expectation charges a
                                 // refutation and raises event-driven curiosity.
+                                // `observe_transition` records the outcome (and any
+                                // refutation) directly in the shared rule table.
                                 let sig =
-                                    epistemic_engine.observe_transition(prev_fid, fid, ev.t_us);
-                                if let Some((pre, exp_post)) = sig.violated_rule {
-                                    let _ = rules.record_outcome(pre, exp_post, false, ev.t_us);
-                                }
+                                    epistemic_engine.observe_transition(&mut rules, prev_fid, fid, ev.t_us);
                                 curiosity_evidence =
                                     (curiosity_evidence + sig.drive * 0.55).min(2.2);
                             }
@@ -882,7 +880,7 @@ fn main() -> io::Result<()> {
                         // Register the best learned continuation out of `fid`
                         // as a pending expectation so the NEXT transition can be
                         // checked against it (mismatch/omission => violation).
-                        if let Some(rule) = epistemic_engine.best_match(fid) {
+                        if let Some(rule) = epistemic_engine.best_match(&rules, fid) {
                             epistemic_engine.expect(fid, rule.post_feature, ev.t_us);
                         }
                         last_promoted_feat = Some(fid);
@@ -938,10 +936,7 @@ fn main() -> io::Result<()> {
             if !llm_busy && governor.state != SafetyMachine::Braked && llm_worker.is_some() {
                 // Sweep expired expectations: omitted continuations charge a
                 // refutation (never idle wall-clock time).
-                let sweep = epistemic_engine.step(now_us);
-                if let Some((pre, exp_post)) = sweep.violated_rule {
-                    let _ = rules.record_outcome(pre, exp_post, false, now_us);
-                }
+                let sweep = epistemic_engine.step(&mut rules, now_us);
                 curiosity_evidence =
                     (curiosity_evidence + sweep.prediction_error * 0.55).min(2.2);
 

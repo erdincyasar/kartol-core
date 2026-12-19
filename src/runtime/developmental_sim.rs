@@ -19,7 +19,7 @@ use crate::action::basal_ganglia::{ActionCore, ActionSelection};
 use crate::arena::neuron_arena::{NeuronArena, REGION_SENSORY};
 use crate::arena::synapse_slab::SynapseSlabAllocator;
 use crate::cognition::contingency::{ContingencyTracker, SensoryLexicon};
-use crate::cognition::epistemic_bridge::{FeatureChunker, RuleStatus, SynapticTagRing};
+use crate::cognition::epistemic_bridge::{FeatureChunker, RuleStatus, RuleTable, SynapticTagRing};
 use crate::cognition::epistemic_prediction::EpistemicPredictionEngine;
 use crate::cognition::population_encoder::{PopulationEncoder, TOP_K_SPIKES};
 use crate::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};
@@ -262,6 +262,8 @@ pub fn run_developmental_sim(cfg: &SimConfig) -> std::io::Result<SimReport> {
     let encoder = PopulationEncoder::default();
     let mut chunker = FeatureChunker::new();
     let mut engine = EpistemicPredictionEngine::new(EXPECTATION_WINDOW_US);
+    // Single authoritative rule table shared by the engine and the KRTLCHK2 checkpoint.
+    let mut rules = RuleTable::new();
     let mut tags = SynapticTagRing::new();
     let mut bg = ActionSelection::default();
     let mut contingency = ContingencyTracker::new();
@@ -364,7 +366,7 @@ pub fn run_developmental_sim(cfg: &SimConfig) -> std::io::Result<SimReport> {
                 let f = label_feature(l);
                 if let Some(prev) = last_feature {
                     if cfg.learning_enabled {
-                        let sig = engine.observe_transition(prev, f, t_sim_us);
+                        let sig = engine.observe_transition(&mut rules, prev, f, t_sim_us);
                         if sig.prediction_error > 0.0 || sig.omission > 0.0 {
                             report.epistemic_violations += 1;
                             violation_seen = true;
@@ -373,7 +375,7 @@ pub fn run_developmental_sim(cfg: &SimConfig) -> std::io::Result<SimReport> {
                             if let Some((_, expected)) = sig.violated_rule {
                                 engine.expect(prev, expected, t_sim_us);
                             }
-                        } else if let Some(rule) = engine.best_match(f) {
+                        } else if let Some(rule) = engine.best_match(&rules, f) {
                             if rule.status == RuleStatus::Verified {
                                 // Well-learned sequence: predict the next hop.
                                 engine.expect(f, rule.post_feature, t_sim_us);
@@ -468,7 +470,6 @@ pub fn run_developmental_sim(cfg: &SimConfig) -> std::io::Result<SimReport> {
     }
     report.mean_weight = if wcount > 0 { (wsum / wcount as f64) as f32 } else { 0.0 };
 
-    let rules = engine.rules();
     report.total_rules = rules.len;
     report.verified_rules = rules
         .rules[..rules.len]
@@ -505,7 +506,7 @@ pub fn run_developmental_sim(cfg: &SimConfig) -> std::io::Result<SimReport> {
                 contingency: &contingency,
                 lexicon: &lexicon,
                 chunker: &chunker,
-                rules: engine.rules(),
+                rules: &rules,
                 tags: &tags,
                 action_selection: &bg,
             },

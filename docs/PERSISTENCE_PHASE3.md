@@ -84,6 +84,7 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 
 - `src/bin/kartol-daemon.rs` periyodik kayıt (`--checkpoint-secs`), kapanış kaydı ve `--resume` yüklemesi artık `save_checkpoint_v2_atomic` / `load_checkpoint_v2` kullanıyor; 6 Faz 4 bilişsel yapısı (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, `ActionSelection`) `CognitiveStateRef` / `CognitiveStateMut` ile bağlanıyor.
 - Bilişsel yapı tanımları `--resume` bloğunun üstüne taşındı; dosya yoksa uyarı + temiz başlama, bozuksa non-zero çıkış davranışı aynen korundu. Kayıt her zamanki gibi soğuk yolda; sıcak döngüye heap tahsisi eklenmedi.
+- **Task 2 (checkpoint amnesia giderildi):** `EpistemicPredictionEngine` artık kendi kopya `RuleTable`'ını taşımıyor; tüm metodları (`observe_transition`, `step`, `uncertainty_for`, `best_match`) çağıranın tek yetkili `RuleTable`'ı üzerinde çalışıyor. Böylece `--resume` ile KRTLCHK2'den yüklenen `RuleTable` kuralları `EpistemicPredictionEngine` tarafından yeniden öğrenme gerekmeden anında görünür (restart'lar arası kalıcı).
 
 ## Phase 5 (Tamamlandı): LLM Organ Parser Dayanıklılığı ve Regime B Backoff
 
