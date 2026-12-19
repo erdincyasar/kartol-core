@@ -24,6 +24,7 @@ Phase 6 adds passive, privacy-preserving desktop perception and room presence as
 - Hot loop drains up to **8** events per tick:
   - `WindowFocus` → sensory neuron `48 + hash % 14` (`48..62`); `IdleChanged` → neuron `62`.
   - `lexicon.bind(neuron, label)`, `contingency.observe_sensory(neuron, now_us, hash)`, `Telemetry`/`External` event with drive `1.0`, `burst_evidence += 0.12` (cap `1.8`).
+- Every drained `DesktopEvent` increments the stack counter `desktop_events_acc`, reported as `"desktop_events":<u64>` in the JSONL heartbeat line.
 
 ### `PeerEntered` social spike
 - On `RoomInbound::PeerEntered` the daemon keeps `observe_sensory(SOCIAL_CHANNEL = 63)` and `broadcast_system`. It also pushes an `External` spike on neuron 63 (drive `1.2`), adds `0.35` to `burst_evidence` and sets `peer_just_entered`.

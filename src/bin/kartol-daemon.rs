@@ -538,6 +538,7 @@ fn main() -> io::Result<()> {
     let mut quiet_windows = 0u32;
     let mut coalesced_acc = 0usize;
     let mut overflows_acc = 0usize;
+    let mut desktop_events_acc: u64 = 0;
     let mut llm_summon_requests = 0u64;
     let mut last_action = ActionCore::N_OBSERVE;
     let mut throttle = 1.0f32;
@@ -549,6 +550,18 @@ fn main() -> io::Result<()> {
     } else {
         kartol_core::sensory::DesktopSensoryHandle::spawn()
     };
+    // One startup status line to stderr (daemon.err.log): whether passive X11
+    // desktop sensory is active and, if not, why.
+    eprintln!(
+        "desktop sensory: {}",
+        if cfg.no_desktop_sensory {
+            "disabled (--no-desktop-sensory)"
+        } else if desktop_sensory.is_some() {
+            "enabled (passive X11)"
+        } else {
+            "disabled (missing DISPLAY/X11)"
+        }
+    );
     // Event-driven epistemic curiosity (Phase 6 / Faz 3B): zero wall-clock
     // `dt` growth — drive only rises from real prediction errors, omissions,
     // and the one-time bootstrap awakening.
@@ -612,6 +625,7 @@ fn main() -> io::Result<()> {
         if let Some(ref ds) = desktop_sensory {
             for _ in 0..8 {
                 let Some(ev) = ds.try_recv() else { break };
+                desktop_events_acc += 1;
                 let neuron = match ev.kind {
                     kartol_core::sensory::DesktopEventKind::WindowFocus => 48 + (ev.hash as usize % 14),
                     kartol_core::sensory::DesktopEventKind::IdleChanged => 62,
@@ -776,6 +790,7 @@ fn main() -> io::Result<()> {
                     }
                 } else {
                     // Offline / protocol failure: back off before the next summon.
+                    eprintln!("warn: llm session failed: {:?}", resp.outcome);
                     llm_backoff.record_failure(now_us);
                 }
             }
@@ -1104,10 +1119,10 @@ fn main() -> io::Result<()> {
             );
             match gpu_metrics {
                 Some(g) => {
-                    let _ = writeln!(out, "{},\"gpu_temp_c\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c);
+                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc);
                 }
                 None => {
-                    let _ = writeln!(out, "null,\"gpu_temp_c\":null}}");
+                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{}}}", desktop_events_acc);
                 }
             }
             let _ = out.flush();

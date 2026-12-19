@@ -50,7 +50,7 @@ Full autonomous mode:
 > Verification: `tests/governor_sticky.rs` (4 tests) + `src/governor/mod.rs` unit tests.
 
 > **Autonomous Discovery & `policy.conf` (Task 12):** By default, `kartol-daemon` runs with full open
-> autonomous discovery (`daily_budget = 500`, `0` = unlimited; `max_tool_steps = 12`, `http_timeout = 60 s`,
+> autonomous discovery (`daily_budget = 0` = unlimited locally by default; `max_tool_steps = 12`, `http_timeout = 60 s`,
 > `wall_timeout = 180 s`), and accumulates endogenous curiosity even when `--watch` is empty so insights
 > continue flowing into `insights.jsonl`. Endogenous curiosity summons are rate-limited by a refractory
 > cooldown (`--curiosity-cooldown-secs <N>`, default 45; `0` = off): after an autonomous summon, the
@@ -61,6 +61,12 @@ Full autonomous mode:
 > `~/.config/kartol/policy.conf` (auto-loaded) or pass `--policy <PATH>`. Ready-to-copy template:
 > [docs/policy.conf.example](policy.conf.example). Verification: `tests/policy_discovery_phase5.rs` (3 tests;
 > full suite total: 46 tests).
+
+> **ROOM_CONTEXT visibility:** Before each LLM session the worker extracts `peer_present` and `room_event`
+> from the telemetry summary and `uptime_s` (`t_us / 1_000_000`) from the epistemic packet, then appends a
+> compact line to the user message: `\nROOM_CONTEXT=peer_present=<bool>,room_event=<val>,uptime_s=<secs>`.
+> The public `run_session` API is unchanged; the context variant is an internal helper. LLM session failures
+> (offline / protocol errors) are now logged to stderr (`daemon.err.log`) as `warn: llm session failed: ...`.
 
 Safe test mode (file writes locked, `run_command` read-only):
 

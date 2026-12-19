@@ -44,7 +44,7 @@ impl Default for LlmConfig {
         LlmConfig {
             endpoint: "127.0.0.1:8080".to_string(),
             model: "qwen4-35b-a3b".to_string(),
-            daily_budget: 500,
+            daily_budget: 0, // 0 = unlimited locally (cold path); policy.conf can still cap it.
             max_tool_steps: 12,
             wall_timeout: Duration::from_secs(180),
             http_timeout: Duration::from_secs(60),
@@ -53,6 +53,31 @@ impl Default for LlmConfig {
             policy_config: PolicyConfig::default(),
         }
     }
+}
+
+/// Extract a `key=value` field from the daemon's flat telemetry summary string.
+fn telemetry_field<'a>(summary: &'a str, key: &str) -> Option<&'a str> {
+    let start = summary.find(key)? + key.len();
+    let rest = summary.get(start..)?;
+    let val = rest.strip_prefix('=')?;
+    Some(val.split(',').next().unwrap_or(val))
+}
+
+/// Parse the top-level `"t_us":<u64>` field from the epistemic packet JSON.
+fn parse_t_us(packet_json: &str) -> Option<u64> {
+    const KEY: &str = "\"t_us\":";
+    let start = packet_json.find(KEY)? + KEY.len();
+    let mut val: u64 = 0;
+    let mut any = false;
+    for b in packet_json.as_bytes().get(start..)? {
+        if b.is_ascii_digit() {
+            val = val.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+            any = true;
+        } else if any {
+            break;
+        }
+    }
+    if any { Some(val) } else { None }
 }
 
 /// Structured Stage B verdict returned by the specialist organ.
@@ -160,6 +185,19 @@ impl LlmOrgan {
         epistemic_packet_json: &str,
         human_utterance: Option<&str>,
     ) -> LlmOutcome {
+        self.run_session_with_context(broker, epistemic_packet_json, human_utterance, None)
+    }
+
+    /// Same as [`Self::run_session`], but appends a compact room-context line
+    /// (`ROOM_CONTEXT=peer_present=...,room_event=...,uptime_s=...`) to the user
+    /// message so the model sees live room state directly.
+    fn run_session_with_context(
+        &mut self,
+        broker: &mut HostToolBroker,
+        epistemic_packet_json: &str,
+        human_utterance: Option<&str>,
+        room_context: Option<&str>,
+    ) -> LlmOutcome {
         if self.window_start.elapsed() >= Duration::from_secs(86_400) {
             self.calls_today = 0;
             self.window_start = Instant::now();
@@ -189,6 +227,11 @@ impl LlmOrgan {
         }
         if let Some(msg) = human_utterance {
             let _ = write!(user_content, "\nHUMAN_IN_ROOM={}", msg);
+        }
+        if let Some(rc) = room_context {
+            if !rc.is_empty() {
+                let _ = write!(user_content, "\nROOM_CONTEXT={}", rc);
+            }
         }
         self.append_recent_history(&mut user_content);
 
@@ -325,16 +368,31 @@ impl LlmWorkerHandle {
             let policy_config = config.policy_config.clone();
             let mut organ = LlmOrgan::new(config);
             while let Ok(req) = rx_req.recv() {
+                // Extract room context for this turn BEFORE the telemetry
+                // summary is moved into the per-request broker (cold path).
+                let peer_present =
+                    telemetry_field(&req.telemetry_summary, "peer_present") == Some("true");
+                let room_event =
+                    telemetry_field(&req.telemetry_summary, "room_event").unwrap_or("none");
+                let uptime_s = parse_t_us(&req.epistemic_packet_json)
+                    .map(|t| t / 1_000_000)
+                    .unwrap_or(0);
+                let room_context = format!(
+                    "peer_present={},room_event={},uptime_s={}",
+                    peer_present, room_event, uptime_s
+                );
+
                 let outcome = match HostToolBroker::new_with_policy_config(
                     &root_dir,
                     req.telemetry_summary,
                     policy,
                     policy_config.clone(),
                 ) {
-                    Ok(mut broker) => organ.run_session(
+                    Ok(mut broker) => organ.run_session_with_context(
                         &mut broker,
                         &req.epistemic_packet_json,
                         req.human_utterance.as_deref(),
+                        Some(&room_context),
                     ),
                     Err(e) => LlmOutcome::ProtocolError(format!("tool broker init failed: {}", e)),
                 };

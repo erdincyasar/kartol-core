@@ -59,7 +59,7 @@ cargo build --release --bins
 > `src/governor/mod.rs` birim testleri.
 
 > **Otonom Keşif & `policy.conf` (Görev 12):** Varsayılan olarak tüm araçlar ve kökler açıktır
-> (`daily_budget = 500`, `0` = sınırsız; `max_tool_steps = 12`, `http_timeout = 60 s`,
+> (`daily_budget = 0` = yerel varsayılan sınırsız; `max_tool_steps = 12`, `http_timeout = 60 s`,
 > `wall_timeout = 180 s`), boş `--watch` dizininde bile içsel merak birikimiyle keşif akar.
 > İçsel merak çağrıları `--curiosity-cooldown-secs <N>` (varsayılan: 45; `0` = kapalı) refrakter
 > soğuma süresine tabidir; insan mesajları (`summon_evidence = 2.8`) bu kapıyı hiç görmez ve

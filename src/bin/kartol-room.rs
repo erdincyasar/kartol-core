@@ -214,7 +214,14 @@ fn display_line(raw: &str) -> String {
             let mut escaped = false;
             for ch in rest.chars() {
                 if escaped {
-                    out.push(ch);
+                    // Decode JSON escapes: \n / \r / \t become real control
+                    // chars; anything else (e.g. \" or \\) passes through.
+                    match ch {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
                     escaped = false;
                     continue;
                 }
@@ -233,6 +240,27 @@ fn display_line(raw: &str) -> String {
         }
     }
     format!("[kartol] {}", t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_line;
+
+    #[test]
+    fn display_line_decodes_escapes_and_keeps_labels() {
+        // `\n` in the JSON frame must become a real newline, not literal 'n'.
+        let kartol = r#"{"from":"kartol","text":"selam\ndünya\t!"}"#;
+        assert_eq!(display_line(kartol), "[kartol] selam\ndünya\t!");
+
+        // Sender label is preserved for non-kartol senders.
+        let system = r#"{"from":"system","text":"line1\r\nline2"}"#;
+        assert_eq!(display_line(system), "[system] line1\r\nline2");
+
+        // Unknown escapes pass through unchanged; raw lines keep [kartol].
+        let raw = r#"{"from":"kartol","text":"a\\b\u0041"}"#;
+        assert!(display_line(raw).starts_with("[kartol] "));
+        assert_eq!(display_line("düz metin"), "[kartol] düz metin");
+    }
 }
 
 /// Spawn the reader thread; sets `flag` when the socket dies.
