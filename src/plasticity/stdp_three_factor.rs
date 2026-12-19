@@ -5,6 +5,14 @@
 //! relaxes slowly exponentially (`exp(-dt / tau_mu)`) to prevent a permanent
 //! plasticity lock.
 //!
+//! Phase 7A (AGMP-inspired 4th factor): [`AstrocyteGate`] tracks slow
+//! per-neuron astrocytic activity (`tau_astro_ms = 30 s`) and scales synaptic
+//! updates through `apply_astrocyte_gated` — consistently active neurons
+//! suppress their own plasticity (gate floor 0.15) to resist catastrophic
+//! forgetting, while quiet/new neurons keep full plasticity (gate 1.0).
+//! Reinforced synapses (`|dw| > 0.002`) accumulate real metaplasticity lock
+//! (`mu_ij += 0.08`, capped at 0.95) before the slow exponential relaxation.
+//!
 //! Silent-synapse neurogenesis: when the regional prediction error is high
 //! AND the mean `mu_ij > 0.75`, a young neuron (`mature = false`) is spawned.
 //! While immature it emits no outgoing signal and only accumulates
@@ -16,6 +24,69 @@ use crate::arena::synapse_slab::SynapseSlabAllocator;
 
 /// Mean-metaplasticity gate for neurogenesis (spec: > 0.75).
 pub const MU_NEUROGENESIS_GATE: f32 = 0.75;
+
+/// Maximum number of neurons tracked by the astrocyte gate (zero-heap bound).
+pub const MAX_ASTROCYTE_NEURONS: usize = 512;
+
+/// Zero-heap 4th-factor astrocyte gate (inspired by AGMP, Frontiers in
+/// Neuroscience 2026). Each neuron carries a slow astrocytic activity trace
+/// (`tau_astro_ms = 30 s`): repeated spiking saturates the trace toward 1.0
+/// and the plasticity gate `(1.0 - 0.85 * s).clamp(0.15, 1.0)` suppresses
+/// further potentiation of consistently active neurons (preventing
+/// catastrophic forgetting), while quiet/new neurons keep gate 1.0.
+pub struct AstrocyteGate {
+    /// Slow astrocytic activity trace per neuron (saturating at 1.0).
+    state: [f32; MAX_ASTROCYTE_NEURONS],
+    /// Astrocytic decay time constant (ms).
+    pub tau_astro_ms: f32,
+}
+
+impl Default for AstrocyteGate {
+    fn default() -> Self {
+        AstrocyteGate {
+            state: [0.0; MAX_ASTROCYTE_NEURONS],
+            tau_astro_ms: 30_000.0,
+        }
+    }
+}
+
+impl AstrocyteGate {
+    /// Create a fresh gate with all traces at 0.0 (zero heap allocation).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one spike from `neuron`: the astrocytic trace rises by 0.04,
+    /// saturating at 1.0. Neurons beyond [`MAX_ASTROCYTE_NEURONS`] are
+    /// silently ignored (zero-heap bound).
+    pub fn on_spike(&mut self, neuron: u32) {
+        let i = neuron as usize;
+        if i < MAX_ASTROCYTE_NEURONS {
+            self.state[i] = (self.state[i] + 0.04).min(1.0);
+        }
+    }
+
+    /// Slow exponential decay of every astrocytic trace (`exp(-dt / tau)`).
+    pub fn decay_all(&mut self, dt_ms: f32) {
+        let factor = (-(dt_ms / self.tau_astro_ms)).exp();
+        for s in self.state.iter_mut() {
+            *s *= factor;
+        }
+    }
+
+    /// Plasticity multiplier for `neuron`: `(1.0 - 0.85 * s).clamp(0.15, 1.0)`.
+    /// Consistently active neurons suppress plasticity toward 0.15; quiet or
+    /// new neurons stay at 1.0.
+    pub fn plasticity_gate(&self, neuron: u32) -> f32 {
+        let i = neuron as usize;
+        let s = if i < MAX_ASTROCYTE_NEURONS {
+            self.state[i]
+        } else {
+            0.0
+        };
+        (1.0 - 0.85 * s).clamp(0.15, 1.0)
+    }
+}
 
 pub struct ThreeFactorStdp {
     /// Learning rate.
@@ -68,6 +139,44 @@ impl ThreeFactorStdp {
             raw * (w / self.w_max).max(0.0)
         };
         slabs.weights[s] = (w + dw).max(0.0);
+        // Slow exponential unlock of the metaplasticity lock.
+        slabs.metaplasticity[s] = mu * (-(dt_ms / self.tau_mu_ms)).exp();
+    }
+
+    /// Astrocyte-gated three-factor update (Phase 7A): same soft-bounded
+    /// formula as [`Self::apply`], multiplied by the 4th-factor
+    /// `astro_gate.clamp(0.15, 1.0)`. Reinforced synapses (`|dw| > 0.002`)
+    /// accumulate real metaplasticity lock (`mu_ij += 0.08`, capped at 0.95)
+    /// BEFORE the slow exponential relaxation, so meaningful updates leave a
+    /// durable plasticity footprint that feeds the neurogenesis gate
+    /// (zero heap allocation).
+    pub fn apply_astrocyte_gated(
+        &self,
+        slabs: &mut SynapseSlabAllocator,
+        syn: u32,
+        dt_ms: f32,
+        dopamine: f32,
+        noradrenaline: f32,
+        e_ij: f32,
+        astro_gate: f32,
+    ) {
+        let s = syn as usize;
+        let m_eff = dopamine - self.beta * noradrenaline;
+        let mu = slabs.metaplasticity[s];
+        let w = slabs.weights[s];
+        let raw = self.eta * m_eff * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0);
+        let dw = if raw >= 0.0 {
+            raw * (1.0 - (w / self.w_max)).max(0.0)
+        } else {
+            raw * (w / self.w_max).max(0.0)
+        };
+        slabs.weights[s] = (w + dw).max(0.0);
+        // Meaningful reinforcement locks metaplasticity before relaxation.
+        let mu = if dw.abs() > 0.002 {
+            (mu + 0.08).min(0.95)
+        } else {
+            mu
+        };
         // Slow exponential unlock of the metaplasticity lock.
         slabs.metaplasticity[s] = mu * (-(dt_ms / self.tau_mu_ms)).exp();
     }
@@ -162,4 +271,151 @@ pub fn apply_multiplicative_scaling(
         }
     });
     scaled_neurons
+}
+
+/// Mean metaplasticity across all alive synapses (zero heap allocation):
+/// returns `0.0` when no synapse is alive. Used as the neurogenesis gate
+/// input (`mean_mu > MU_NEUROGENESIS_GATE`).
+pub fn mean_alive_metaplasticity(slabs: &SynapseSlabAllocator) -> f32 {
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for s in 0..slabs.capacity {
+        if slabs.alive[s] {
+            sum += slabs.metaplasticity[s];
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mean_alive_metaplasticity, AstrocyteGate, ThreeFactorStdp, MAX_ASTROCYTE_NEURONS};
+    use crate::arena::neuron_arena::NeuronArena;
+    use crate::arena::synapse_slab::SynapseSlabAllocator;
+
+    #[test]
+    fn astrocyte_gate_suppresses_plasticity_and_relaxes() {
+        let mut gate = AstrocyteGate::new();
+        // Fresh neuron: full plasticity.
+        assert!((gate.plasticity_gate(7) - 1.0).abs() < f32::EPSILON);
+        // Repeated spiking saturates the trace and drives the gate toward 0.15.
+        for _ in 0..64 {
+            gate.on_spike(7);
+        }
+        assert!(gate.plasticity_gate(7) <= 0.15 + f32::EPSILON);
+        assert!(gate.plasticity_gate(7) >= 0.15);
+        // Out-of-range neurons are ignored (zero-heap bound) and stay at 1.0.
+        gate.on_spike(MAX_ASTROCYTE_NEURONS as u32);
+        assert!((gate.plasticity_gate(MAX_ASTROCYTE_NEURONS as u32) - 1.0).abs() < f32::EPSILON);
+        // Slow decay relaxes the gate back toward 1.0.
+        for _ in 0..50 {
+            gate.decay_all(30_000.0);
+        }
+        assert!(gate.plasticity_gate(7) > 0.9);
+    }
+
+    #[test]
+    fn apply_astrocyte_gated_scales_update_and_builds_metaplasticity() {
+        let stdp = ThreeFactorStdp::default();
+
+        // Gate 1.0: full update.
+        let mut slabs_full = SynapseSlabAllocator::new(2048);
+        let a = slabs_full.add_synapse(1, 65, 1.0, 1_000).unwrap();
+        stdp.apply_astrocyte_gated(&mut slabs_full, a, 20.0, 0.5, 0.0, 2.0, 1.0);
+        let dw_full = slabs_full.weights[a as usize] - 1.0;
+
+        // Gate 0.15: strictly smaller |dw| than the ungated update.
+        let mut slabs_gated = SynapseSlabAllocator::new(2048);
+        let b = slabs_gated.add_synapse(1, 65, 1.0, 1_000).unwrap();
+        stdp.apply_astrocyte_gated(&mut slabs_gated, b, 20.0, 0.5, 0.0, 2.0, 0.15);
+        let dw_gated = slabs_gated.weights[b as usize] - 1.0;
+
+        assert!(dw_full > 0.0 && dw_gated > 0.0);
+        assert!(dw_gated < dw_full, "gated |dw| must be smaller than ungated |dw|");
+
+        // Meaningful updates accumulate real metaplasticity lock (> 0.0).
+        assert!(slabs_full.metaplasticity[a as usize] > 0.0);
+        // The heavily gated update stays below the 0.002 lock threshold, so it
+        // leaves no metaplasticity footprint.
+        assert_eq!(slabs_gated.metaplasticity[b as usize], 0.0);
+
+        // Repeated reinforcement pushes the lock toward its 0.95 cap.
+        for _ in 0..30 {
+            stdp.apply_astrocyte_gated(&mut slabs_full, a, 1.0, 0.5, 0.0, 2.0, 1.0);
+        }
+        assert!(slabs_full.metaplasticity[a as usize] <= 0.95 + f32::EPSILON);
+        assert!(slabs_full.metaplasticity[a as usize] > 0.1);
+    }
+
+    #[test]
+    fn mean_alive_metaplasticity_computes_exact_average() {
+        let mut slabs = SynapseSlabAllocator::new(2048);
+        // No alive synapses: 0.0.
+        assert_eq!(mean_alive_metaplasticity(&slabs), 0.0);
+
+        let a = slabs.add_synapse(1, 65, 1.0, 1_000).unwrap();
+        let b = slabs.add_synapse(2, 66, 2.0, 1_000).unwrap();
+        slabs.metaplasticity[a as usize] = 0.5;
+        // Both synapses alive: mean of (0.5, 0.0) = 0.25.
+        assert!((mean_alive_metaplasticity(&slabs) - 0.25).abs() < 1e-6);
+
+        // Prune the weak synapse (pruning is weight-based: |w| < threshold):
+        // keep `a` strong, make `b` weak, then mean over alive only = 0.5.
+        slabs.weights[a as usize] = 2.0;
+        slabs.weights[b as usize] = 1.0;
+        assert_eq!(slabs.prune_weak_synapses(1.5), 1);
+        assert!(slabs.alive[a as usize]);
+        assert!(!slabs.alive[b as usize]);
+        assert_eq!(mean_alive_metaplasticity(&slabs), 0.5);
+    }
+
+    #[test]
+    fn neurogenesis_lifecycle_spawn_eligibility_mature_despawn() {
+        // Phase 7A wiring invariant: high prediction error + mean mu > 0.75
+        // spawns a young neuron on the pre-allocated arena; while immature it
+        // only accumulates eligibility, then matures past the contribution
+        // threshold or is despawned below it.
+        let stdp = ThreeFactorStdp::default();
+        let mut arena = NeuronArena::new(512);
+        let mut slabs = SynapseSlabAllocator::new(2048);
+        let mut gate = AstrocyteGate::new();
+
+        let base_active = arena.active_count();
+        let young = stdp
+            .maybe_spawn_neurogenesis(&mut arena, 1.0, 0.9)
+            .expect("high error + mean mu must spawn a young neuron");
+        assert!(arena.is_active(young));
+        assert!(!arena.is_mature(young), "spawned neuron starts immature");
+        assert_eq!(arena.active_count(), base_active + 1);
+
+        // Immature target: incoming spikes only accumulate eligibility.
+        let syn = slabs.add_synapse(3, young, 0.5, 1_000).unwrap();
+        gate.on_spike(3);
+        for _ in 0..10 {
+            stdp.accumulate_eligibility(&mut slabs, young, 0.15 * gate.plasticity_gate(3));
+        }
+        assert!(slabs.target_eligibility(young) >= stdp.contribution_threshold);
+
+        // Evaluation window elapsed: mature neuron survives and matures.
+        assert!(stdp.evaluate_neurogenesis(&mut arena, &slabs, young));
+        assert!(arena.is_mature(young));
+        assert!(arena.is_active(young));
+
+        // A second young neuron with no eligibility is despawned.
+        let young2 = stdp
+            .maybe_spawn_neurogenesis(&mut arena, 1.0, 0.9)
+            .expect("second spawn must succeed while free slots remain");
+        assert!(!stdp.evaluate_neurogenesis(&mut arena, &slabs, young2));
+        assert!(!arena.is_active(young2), "unearned young neuron is despawned");
+        assert_eq!(arena.active_count(), base_active + 1);
+
+        // Gated update on the mature path still builds metaplasticity.
+        stdp.apply_astrocyte_gated(&mut slabs, syn, 20.0, 0.5, 0.0, 2.0, gate.plasticity_gate(3));
+        assert!(mean_alive_metaplasticity(&slabs) > 0.0);
+    }
 }

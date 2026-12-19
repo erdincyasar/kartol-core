@@ -41,6 +41,14 @@ Full autonomous mode:
 > compatibility). The key is only ever written to the `Authorization: Bearer` HTTP header; it is never leaked
 > into any log, JSONL output, or error message. Verification: `test_llm_organ_bearer_auth_header_optional`.
 
+> **Phase 7A telemetry (`mean_mu`):** the `daemon.jsonl` heartbeat now carries a `mean_mu` field — the mean
+> metaplasticity across all alive synapses (`mean_alive_metaplasticity`). Together with `active_neurons` it makes
+> the live four-factor loop observable: astrocyte-gated STDP (`apply_astrocyte_gated`, gate $0.15..=1.0$,
+> $\tau_{\text{astro}} = 30\ \text{s}$) accumulates metaplasticity locks on reinforced synapses, and silent-synapse
+> neurogenesis (spawn gate: prediction error $\ge 0.5$ AND $\bar{\mu} > 0.75$; 10 s evaluation window on a
+> zero-heap 8-slot young-neuron queue) grows or prunes `active_neurons` live. A rising `mean_mu` followed by a
+> rising `active_neurons` is the signature of a healthy neurogenesis episode.
+
 > **Sticky VRAM exemption (`ea19b82`):** When `--llm-endpoint` is provided, `HardwareGovernor.regime_b_sticky`
 > is enabled and the ~7.5 GB Regime B VRAM exemption stays fixed for the entire run: because of the shared
 > `llama-server`'s VRAM, the core is not locked back into `Braked` after an LLM response returns.

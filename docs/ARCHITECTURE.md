@@ -14,6 +14,18 @@
 7. **Score-Array Basal Ganglia Competition:** Action selection across `N_OBSERVE`, `N_EXPLORE`, `N_CONSOLIDATE`, `N_SUMMON_LLM` uses D1/D2 score arithmetic (`ActionSelection::select`), never a central `if/else` decision tree.
 8. **Hardware & Dependency Hygiene:** Pure Rust + AVX2 (`AMD Ryzen 7 7735HS`, no AVX-512). No GPU/CUDA crate dependencies in Phase 1A.
 
+> **Phase 7A — Astrocyte Gating & Live Neurogenesis (`kartol-daemon`):** The daemon now runs the four-factor
+> plasticity loop live. An `AstrocyteGate` (AGMP-inspired, $\tau_{\text{astro}} = 30\ \text{s}$, gate
+> $0.15..=1.0$) is charged per spike and decayed once per cognitive cycle; every dopamine-gated and periodic STDP
+> update goes through `ThreeFactorStdp::apply_astrocyte_gated`, which also accumulates a real metaplasticity lock
+> ($\mu_{ij} \leftarrow \min(0.95, \mu_{ij} + 0.08)$ when $|\Delta w| > 0.002$). Silent-synapse neurogenesis is
+> wired end-to-end on the pre-allocated 512-slot `NeuronArena`: young neurons accumulate eligibility
+> (`release * 0.15`) from immature-target synapses and are held in a zero-heap 8-slot young-neuron queue with a
+> 10 s evaluation window (`evaluate_neurogenesis` matures or despawns them); outgoing spike propagation is gated by
+> `arena.is_mature`. Spawn rate is bounded by the epistemic error burst ($\ge 0.5$) AND
+> $\bar{\mu} > 0.75$ (invariant 5), and both `active_neurons` and the new `mean_mu` heartbeat field are observable
+> in `daemon.jsonl`. Zero heap allocation in the hot loop; `KRTLCHK2` checkpoint format unchanged.
+
 ---
 
 ## 2. Module Map (Exact Phase 1A Implementation)
@@ -31,7 +43,7 @@ src/
 ├── pacemaker/
 │   └── endogenous.rs             # EndogenousPacemaker (SO 1.5 Hz + Spindle 12 Hz, SEED_COUNT=16)
 ├── plasticity/
-│   └── stdp_three_factor.rs      # ThreeFactorStdp, metaplasticity relaxation, silent neurogenesis
+│   └── stdp_three_factor.rs      # ThreeFactorStdp, AstrocyteGate (4th factor), metaplasticity relaxation, silent neurogenesis
 ├── modulator/
 │   └── bus.rs                    # NeuromodulatorBus (DA/NA/ACh/5-HT, O(1) Hawkes, Welford surprise)
 ├── governor/

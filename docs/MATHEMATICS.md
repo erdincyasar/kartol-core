@@ -82,6 +82,24 @@ This preserves relative synaptic weight ratios while preventing long-horizon sat
 - **Spawn condition (`maybe_spawn_neurogenesis`):** $\text{prediction\_error} \ge \text{prediction\_error\_threshold}\ (0.5)$ **AND** $\bar{\mu} > \text{MU\_NEUROGENESIS\_GATE}\ (0.75)$ $\implies$ `spawn_neuron(REGION_ASSOCIATIVE, mature = false, is_pacemaker = false)`.
 - **Evaluation (`evaluate_neurogenesis`):** If $\sum_{s:\,\text{target}(s)=\text{id}} e_s \ge \text{contribution\_threshold}\ (0.1)$, call `set_mature(id, true)`; otherwise call `despawn_neuron(id)`.
 
+### 4.4 Four-Factor Astrocyte Gating (`AstrocyteGate`, Phase 7A — AGMP-inspired, Implemented)
+
+Inspired by the astrocyte-mediated metaplasticity model of AGMP (Frontiers in Neuroscience, 2026), a fourth
+plasticity factor $a_i \in [0, 1]$ tracks each neuron's recent spike history on a slow timescale
+($\tau_{\text{astro}} = 30\,000\ \text{ms}$). Zero heap allocation: a fixed `state: [f32; 512]` slab.
+
+- **Spike charge (`on_spike`):** $a_i \leftarrow \min(1.0,\; a_i + 0.04)$.
+- **Slow decay (`decay_all`):** $a_i \leftarrow a_i \cdot e^{-\Delta t_{\text{ms}} / \tau_{\text{astro}}}$.
+- **Plasticity gate (`plasticity_gate`):** $g_i = \text{clamp}(1 - 0.85 \cdot a_i,\; 0.15,\; 1.0)$ — consistently
+  active neurons suppress their own plasticity (anti-catastrophic-forgetting); quiet or newly born neurons stay at $g_i = 1.0$.
+- **Gated update (`apply_astrocyte_gated`):** identical soft-bounded three-factor formula as §4.1, scaled by the
+  presynaptic gate: $\Delta w_{ij} \leftarrow g_i \cdot \Delta w_{ij}$.
+- **Metaplasticity lock:** whenever $|\Delta w_{ij}| > 0.002$, the synapse accumulates a real metaplasticity lock
+  **before** the slow relaxation of §4.1: $\mu_{ij} \leftarrow \min(0.95,\; \mu_{ij} + 0.08)$, then
+  $\mu_{ij} \leftarrow \mu_{ij}\, e^{-\Delta t_{\text{ms}} / \tau_\mu}$ as usual.
+- **Telemetry (`mean_alive_metaplasticity`):** $\bar{\mu} = \frac{1}{|\text{alive}|}\sum_{s\,\in\,\text{alive}} \mu_s$
+  ($0.0$ when no synapse is alive); reported live as the `mean_mu` field of the daemon heartbeat.
+
 ---
 
 ## 5. $O(1)$ Hawkes Intensity & Welford Surprise Pre-Filter (`src/modulator/bus.rs`)

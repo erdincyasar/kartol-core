@@ -40,7 +40,9 @@ use kartol_core::persistence::{
     fnv1a_64, load_checkpoint_v2, save_checkpoint_v2_atomic, CognitiveStateMut,
     CognitiveStateRef,
 };
-use kartol_core::plasticity::stdp_three_factor::{apply_multiplicative_scaling, ThreeFactorStdp};
+use kartol_core::plasticity::stdp_three_factor::{
+    apply_multiplicative_scaling, AstrocyteGate, mean_alive_metaplasticity, ThreeFactorStdp,
+};
 use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 use kartol_core::sensory::{GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver};
 use rand::rngs::StdRng;
@@ -384,6 +386,18 @@ fn main() -> io::Result<()> {
     let mut gate = DentateGate::default();
     let mut pm = EndogenousPacemaker::new(2026);
     let stdp = ThreeFactorStdp::default();
+    // Phase 7A: zero-heap 4th-factor astrocyte gating + silent-synapse
+    // neurogenesis state (all fixed-size; no heap allocation in the loop).
+    let mut astro = AstrocyteGate::new();
+    // Young-neuron evaluation queue: (neuron id, deadline_us). Max 8 concurrent
+    // young neurons; each gets a 10 s evaluation window before maturing or
+    // being despawned.
+    let mut young_neurons: [(u32, u64); 8] = [(0, 0); 8];
+    let mut young_count: usize = 0;
+    // Decaying peak epistemic prediction error (neurogenesis trigger input)
+    // and the last external sensory neuron seen (young-neuron wiring anchor).
+    let mut last_epistemic_err: f32 = 0.0;
+    let mut last_sensory_neuron: u32 = 0;
     let mut bus = NeuromodulatorBus::default();
     let mut governor = HardwareGovernor::default();
     // --llm-endpoint varsa VRAM muafiyeti tüm çalışma boyunca sabit açık kalır:
@@ -954,6 +968,9 @@ fn main() -> io::Result<()> {
             };
             let drive = gate.filter(raw_drive);
             if let Some(release) = alif.on_event(&mut arena, ev.neuron, ev.t_us, drive) {
+                // Phase 7A: 4th-factor astrocyte tracking — every spike charges
+                // the (slow, 30 s) astrocyte state of the firing neuron.
+                astro.on_spike(ev.neuron);
                 window_spikes += 1;
                 bus.hawkes_event(ev.t_us);
                 let z = bus.surprise_zscore(drive);
@@ -962,6 +979,9 @@ fn main() -> io::Result<()> {
                     bus.dopamine = (bus.dopamine + 0.08).min(1.0);
                 }
                 if ev.source == EventSource::External && ev.neuron < 64 {
+                    // Remember the last external sensory neuron as the wiring
+                    // anchor for any young neuron spawned by neurogenesis.
+                    last_sensory_neuron = ev.neuron;
                     if let Some(fid) = chunker.observe_sensory_spike(ev.neuron, ev.t_us, 500_000, 2)
                     {
                         if let Some(prev_fid) = last_promoted_feat {
@@ -975,6 +995,9 @@ fn main() -> io::Result<()> {
                                     epistemic_engine.observe_transition(&mut rules, prev_fid, fid, ev.t_us);
                                 curiosity_evidence =
                                     (curiosity_evidence + sig.drive * EPISTEMIC_TRANSITION_GAIN).min(2.2);
+                                // Phase 7A: track the decaying peak prediction error
+                                // that gates silent-synapse neurogenesis.
+                                last_epistemic_err = last_epistemic_err.max(sig.prediction_error);
                             }
                         }
                         // Register the best learned continuation out of `fid`
@@ -987,23 +1010,45 @@ fn main() -> io::Result<()> {
                     }
                 }
                 // Propagate spike through outgoing synapses (capped to prevent runaway).
-                let mut fan = 0usize;
-                for s in 0..slabs.capacity {
-                    if slabs.alive[s] && slabs.sources[s] == ev.neuron {
-                        let post_drive = release * slabs.weights[s] * 10.0;
-                        let _ = queue.push(Event {
-                            t_us: ev.t_us + slabs.delays_us[s] as u64,
-                            class: EventClass::Control,
-                            source: EventSource::Internal,
-                            neuron: slabs.targets[s],
-                            drive: post_drive,
-                        });
-                        if bus.dopamine > 0.15 {
-                            stdp.apply(&mut slabs, s as u32, 20.0, bus.dopamine, bus.noradrenaline, 2.0);
-                        }
-                        fan += 1;
-                        if fan >= 4 {
-                            break;
+                // Phase 7A: immature young neurons stay silent — they emit no
+                // outgoing spikes until they mature via the neurogenesis window.
+                if arena.is_mature(ev.neuron) {
+                    let mut fan = 0usize;
+                    for s in 0..slabs.capacity {
+                        if slabs.alive[s] && slabs.sources[s] == ev.neuron {
+                            // Silent-synapse eligibility: pre-synaptic activity onto
+                            // a young (immature) post-neuron charges its eligibility
+                            // tag instead of driving it.
+                            if !arena.is_mature(slabs.targets[s]) {
+                                let post = slabs.targets[s];
+                                stdp.accumulate_eligibility(&mut slabs, post, release * 0.15);
+                            }
+                            let post_drive = release * slabs.weights[s] * 10.0;
+                            let _ = queue.push(Event {
+                                t_us: ev.t_us + slabs.delays_us[s] as u64,
+                                class: EventClass::Control,
+                                source: EventSource::Internal,
+                                neuron: slabs.targets[s],
+                                drive: post_drive,
+                            });
+                            if bus.dopamine > 0.15 {
+                                // Phase 7A: 4th-factor astrocyte gating — the pre-synaptic
+                                // neuron's gate scales plasticity down for consistently
+                                // active neurons (catastrophic-forgetting protection).
+                                stdp.apply_astrocyte_gated(
+                                    &mut slabs,
+                                    s as u32,
+                                    20.0,
+                                    bus.dopamine,
+                                    bus.noradrenaline,
+                                    2.0,
+                                    astro.plasticity_gate(ev.neuron),
+                                );
+                            }
+                            fan += 1;
+                            if fan >= 4 {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1021,9 +1066,20 @@ fn main() -> io::Result<()> {
         // Periodic cognitive cycle: STDP, DMN replay, contextual D1/D2 competition.
         if tick_count % 8 == 0 {
             bus.tick(20.0, 2_000.0);
+            // Phase 7A: slow astrocyte relaxation across the ~160 ms cognitive cycle.
+            astro.decay_all(160.0);
             let syn_idx = (tick_count as usize) % slabs.capacity;
             if slabs.alive[syn_idx] {
-                stdp.apply(&mut slabs, syn_idx as u32, 20.0, bus.dopamine, bus.noradrenaline, 1.0);
+                let gate = astro.plasticity_gate(slabs.sources[syn_idx]);
+                stdp.apply_astrocyte_gated(
+                    &mut slabs,
+                    syn_idx as u32,
+                    20.0,
+                    bus.dopamine,
+                    bus.noradrenaline,
+                    1.0,
+                    gate,
+                );
             }
             let n_links = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
 
@@ -1039,6 +1095,8 @@ fn main() -> io::Result<()> {
                 let sweep = epistemic_engine.step(&mut rules, now_us);
                 curiosity_evidence =
                     (curiosity_evidence + sweep.prediction_error * EPISTEMIC_TRANSITION_GAIN).min(2.2);
+                // Phase 7A: the neurogenesis trigger input decays gently each cycle.
+                last_epistemic_err = last_epistemic_err.max(sweep.prediction_error) * 0.92;
 
                 if !epistemic_bootstrapped {
                     // One-time awakening (no wall-clock timer): stays armed
@@ -1057,6 +1115,38 @@ fn main() -> io::Result<()> {
                 llm_worker.is_some(),
             ) {
                 curiosity_evidence = 0.0;
+            }
+
+            // Phase 7A: silent-synapse neurogenesis lifecycle (zero heap).
+            // Evaluate young neurons whose 10 s window expired: those with enough
+            // accumulated eligibility mature; weak ones are despawned back into
+            // the free arena pool (swap-remove keeps the queue fixed-size).
+            let mut yi = 0usize;
+            while yi < young_count {
+                let (young_id, deadline_us) = young_neurons[yi];
+                if now_us >= deadline_us {
+                    let _ = stdp.evaluate_neurogenesis(&mut arena, &slabs, young_id);
+                    young_count -= 1;
+                    young_neurons[yi] = young_neurons[young_count];
+                } else {
+                    yi += 1;
+                }
+            }
+            // Trigger neurogenesis on a sustained epistemic error burst over a
+            // strongly metaplastic substrate. At most one young neuron per burst:
+            // the trigger input resets immediately after a spawn.
+            if young_count < young_neurons.len() {
+                let mean_mu = mean_alive_metaplasticity(&slabs);
+                if let Some(new_id) = stdp.maybe_spawn_neurogenesis(&mut arena, last_epistemic_err, mean_mu) {
+                    // Wire the young neuron: 2 incoming sensory synapses + 1 outgoing
+                    // associative synapse (fixed weights/delays; zero heap).
+                    let _ = slabs.add_synapse(last_sensory_neuron, new_id, 0.5, 1_000);
+                    let _ = slabs.add_synapse((last_sensory_neuron + 1) % 64, new_id, 0.5, 1_000);
+                    let _ = slabs.add_synapse(new_id, 64 + (new_id % 64), 0.4, 1_000);
+                    young_neurons[young_count] = (new_id, now_us.saturating_add(10_000_000));
+                    young_count += 1;
+                    last_epistemic_err = 0.0;
+                }
             }
 
             // DMN replay -> internal associative curiosity spark: freshly
@@ -1222,7 +1312,7 @@ fn main() -> io::Result<()> {
 
             let _ = write!(
                 out,
-                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"llm_backoff_failures\":{},\"gpu_free_mb\":",
+                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"mean_mu\":{:.3},\"llm_backoff_failures\":{},\"gpu_free_mb\":",
                 now_us / 1_000,
                 governor.state,
                 throttle,
@@ -1236,6 +1326,7 @@ fn main() -> io::Result<()> {
                 llm_summon_requests,
                 arena.active_count(),
                 mean_weight,
+                mean_alive_metaplasticity(&slabs),
                 llm_backoff.consecutive_failures
             );
             match gpu_metrics {
@@ -1307,7 +1398,13 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{endogenous_curiosity_ready, endogenous_summon_allowed, intrinsic_curiosity_drive, peer_entered_curiosity_evidence, preserve_curiosity_while_busy, should_arm_social_credit_timer, social_timeout_expired, CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN, EPISTEMIC_TRANSITION_GAIN};
+    use super::{
+        endogenous_curiosity_ready, endogenous_summon_allowed, intrinsic_curiosity_drive,
+        peer_entered_curiosity_evidence, preserve_curiosity_while_busy,
+        should_arm_social_credit_timer, social_timeout_expired, AstrocyteGate,
+        mean_alive_metaplasticity, CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN,
+        EPISTEMIC_TRANSITION_GAIN, NeuronArena, SynapseSlabAllocator, ThreeFactorStdp,
+    };
 
     #[test]
     fn endogenous_summon_does_not_arm_social_timer() {
@@ -1499,5 +1596,62 @@ mod tests {
         // Capped: any n >= 4 yields the same maximum spark.
         assert_eq!(spark(4), spark(9));
         assert_eq!(spark(4), spark(16));
+    }
+
+    /// Phase 7A: end-to-end neurogenesis lifecycle on the daemon's exact
+    /// zero-heap substrate — spawn from an error burst over a metaplastic
+    /// slab, wire sensory + associative synapses, accumulate silent-synapse
+    /// eligibility, then mature (contributing) or despawn (weak) the young
+    /// neuron at the end of its evaluation window.
+    #[test]
+    fn neurogenesis_spawn_eligibility_mature_despawn_lifecycle() {
+        let mut arena = NeuronArena::new(512);
+        let mut slabs = SynapseSlabAllocator::new(2048);
+        let stdp = ThreeFactorStdp::default();
+        let mut astro = AstrocyteGate::new();
+
+        // Build a strongly metaplastic substrate: reinforced synapses above the
+        // MU_NEUROGENESIS_GATE so the spawn gate (err >= 0.5 AND mean_mu > 0.75)
+        // admits a young neuron.
+        let s0 = slabs.add_synapse(1, 2, 1.0, 1_000).unwrap();
+        let s1 = slabs.add_synapse(3, 4, 1.0, 1_000).unwrap();
+        for _ in 0..12 {
+            stdp.apply_astrocyte_gated(&mut slabs, s0, 20.0, 1.0, 0.0, 2.0, 1.0);
+            stdp.apply_astrocyte_gated(&mut slabs, s1, 20.0, 1.0, 0.0, 2.0, 1.0);
+        }
+        let mean_mu = mean_alive_metaplasticity(&slabs);
+        assert!(mean_mu > 0.75, "metaplastic substrate must exceed gate: {mean_mu}");
+
+        // Spawn: prediction error burst over the metaplastic substrate.
+        let active_before = arena.active_count();
+        let young = stdp
+            .maybe_spawn_neurogenesis(&mut arena, 0.6, mean_mu)
+            .expect("error burst over metaplastic slab must spawn a young neuron");
+        assert_eq!(arena.active_count(), active_before + 1);
+        assert!(!arena.is_mature(young), "spawned neuron starts immature (silent)");
+
+        // Wire it exactly like the daemon: 2 incoming sensory + 1 outgoing
+        // associative synapse, then charge eligibility from pre-synaptic spikes.
+        assert!(slabs.add_synapse(5, young, 0.5, 1_000).is_some());
+        assert!(slabs.add_synapse(6, young, 0.5, 1_000).is_some());
+        assert!(slabs.add_synapse(young, 64 + (young % 64), 0.4, 1_000).is_some());
+        astro.on_spike(5);
+        astro.on_spike(6);
+        stdp.accumulate_eligibility(&mut slabs, young, 0.5 * 0.15 * 2.0);
+        assert!(
+            slabs.target_eligibility(young) >= stdp.contribution_threshold,
+            "eligibility must reach the contribution threshold"
+        );
+
+        // Window expired with enough contribution: the young neuron matures.
+        assert!(stdp.evaluate_neurogenesis(&mut arena, &slabs, young));
+        assert!(arena.is_mature(young));
+
+        // A second spawn without eligibility contribution is despawned instead.
+        let weak = stdp
+            .maybe_spawn_neurogenesis(&mut arena, 0.6, mean_mu)
+            .expect("second spawn must also succeed");
+        assert!(!stdp.evaluate_neurogenesis(&mut arena, &slabs, weak));
+        assert!(!arena.is_active(weak), "weak young neuron returns to the free pool");
     }
 }
