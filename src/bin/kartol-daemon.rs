@@ -79,6 +79,7 @@ struct Config {
     social_timeout_ms: u64,
     curiosity_cooldown_secs: u64,
     sandbox_readonly: bool,
+    no_desktop_sensory: bool,
     policy_path: Option<PathBuf>,
 }
 
@@ -100,6 +101,7 @@ fn parse_args() -> Config {
         social_timeout_ms: 15_000,
         curiosity_cooldown_secs: 45,
         sandbox_readonly: false,
+        no_desktop_sensory: false,
         policy_path: None,
     };
     let mut args = std::env::args().skip(1);
@@ -189,6 +191,9 @@ fn parse_args() -> Config {
                     }
                 }
             }
+            "--no-desktop-sensory" => {
+                cfg.no_desktop_sensory = true;
+            }
             "--sandbox-readonly" => {
                 cfg.sandbox_readonly = true;
             }
@@ -225,6 +230,7 @@ fn print_usage() {
     println!("                          anahtar değeri hiçbir log/JSONL çıktısına yazılmaz.");
     println!("  --social-timeout-ms <N> Oda sosyal zaman aşımı (varsayılan: 15000)");
     println!("  --curiosity-cooldown-secs <N> İçsel merak çağrısı refrakter bekleme (varsayılan: 45; 0 = kapalı)");
+    println!("  --no-desktop-sensory    X11 pasif masaüstü duyusunu kapat");
     println!("  --sandbox-readonly      LLM araç politikasını salt-okunur yap");
     println!("  --policy <PATH>         policy.conf dosya yolu (varsayılan: ~/.config/kartol/policy.conf)");
 }
@@ -524,6 +530,12 @@ fn main() -> io::Result<()> {
     let mut throttle = 1.0f32;
     let mut tick_count = 0u64;
     let mut burst_evidence = 0.0f32;
+    let mut peer_just_entered = false;
+    let desktop_sensory = if cfg.no_desktop_sensory {
+        None
+    } else {
+        kartol_core::sensory::DesktopSensoryHandle::spawn()
+    };
     let mut last_cog_us = t_offset_us;
     let mut intrinsic_curiosity = 0.0f32;
 
@@ -578,6 +590,27 @@ fn main() -> io::Result<()> {
             burst_evidence = (burst_evidence + pstats.enqueued as f32 * 0.06).min(1.8);
         }
 
+        // 2a') Passive X11 desktop sensory (bounded drain, zero heap).
+        if let Some(ref ds) = desktop_sensory {
+            for _ in 0..8 {
+                let Some(ev) = ds.try_recv() else { break };
+                let neuron = match ev.kind {
+                    kartol_core::sensory::DesktopEventKind::WindowFocus => 48 + (ev.hash as usize % 14),
+                    kartol_core::sensory::DesktopEventKind::IdleChanged => 62,
+                };
+                lexicon.bind(neuron, ev.label_str().as_bytes(), 0, now_us);
+                contingency.observe_sensory(neuron, now_us, ev.hash);
+                let _ = queue.push(Event {
+                    t_us: now_us,
+                    class: EventClass::Telemetry,
+                    source: EventSource::External,
+                    neuron: neuron as u32,
+                    drive: 1.0,
+                });
+                burst_evidence = (burst_evidence + 0.12).min(1.8);
+            }
+        }
+
         // 2b) Poll shared room Unix socket (non-blocking) & delayed LLM worker responses.
         if let Some(ref mut room) = room_server {
             room_events_buf.clear();
@@ -586,6 +619,15 @@ fn main() -> io::Result<()> {
                 match ev {
                     RoomInbound::PeerEntered => {
                         contingency.observe_sensory(SOCIAL_CHANNEL, now_us, 1);
+                        let _ = queue.push(Event {
+                            t_us: now_us,
+                            class: EventClass::Telemetry,
+                            source: EventSource::External,
+                            neuron: SOCIAL_CHANNEL as u32,
+                            drive: 1.2,
+                        });
+                        burst_evidence = (burst_evidence + 0.35).min(1.8);
+                        peer_just_entered = true;
                         if let Some(ref mut room) = room_server {
                             room.broadcast_system(now_us / 1_000, "oda üyesi girdi (peer bağlandı)");
                         }
@@ -904,13 +946,16 @@ fn main() -> io::Result<()> {
                                 &rules,
                             );
                             let tel = format!(
-                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2}",
+                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2},peer_present={},room_event={}",
                                 window_spikes,
                                 arena.active_count(),
                                 throttle,
                                 metrics.cpu_util,
-                                metrics.ram_util
+                                metrics.ram_util,
+                                has_peer,
+                                if peer_just_entered { "peer_entered" } else { "none" }
                             );
+                            peer_just_entered = false;
                             if worker.try_submit(LlmRequest {
                                 tag_id,
                                 epistemic_packet_json: packet,

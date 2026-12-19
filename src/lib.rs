@@ -36,7 +36,7 @@ pub use dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};
 pub use action::basal_ganglia::{ActionSelection, ActionCore};
 pub use runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 pub use runtime::GpuWorkerController;
-pub use sensory::{GpuMetrics, InotifyTransducer, NvmlObserver, PollStats, ProcObserver, SystemMetrics};
+pub use sensory::{DesktopEvent, DesktopEventKind, DesktopSensoryHandle, EventCoalescer, GpuMetrics, InotifyTransducer, NvmlObserver, PollStats, ProcObserver, SystemMetrics};
 pub use persistence::{
     load_checkpoint, load_checkpoint_v2, save_checkpoint_atomic, save_checkpoint_v2_atomic,
     CheckpointError, CheckpointHeader, CheckpointState, CognitiveStateMut, CognitiveStateRef,
