@@ -46,14 +46,16 @@ src/
 └── sensory/                      # Phase 2–3 (Implemented): Linux OS sensory, /proc & dynamic NVML
     ├── proc_observer.rs          # Zero-alloc /proc/stat & /proc/meminfo -> HardwareGovernor
     ├── inotify_transducer.rs     # Raw libc inotify -> FNV-1a sensory neurons (Telemetry, 50 ms coalescing + SensoryLexicon)
-    └── nvml_observer.rs          # Dynamic dlopen NVML GPU VRAM/temp -> HardwareGovernor (zero-alloc sample)
+    ├── nvml_observer.rs          # Dynamic dlopen NVML GPU VRAM/temp -> HardwareGovernor (zero-alloc sample)
+    └── desktop_sensory.rs        # Phase 6: crash-isolated dlopen X11 active-window/idle transducer (no keys/pointer/pixels)
 └── persistence/                  # Phase 3.1 / Phase 5 (Implemented): Atomic binary checkpoint & crash recovery
     └── checkpoint.rs             # KRTLCHK1 / KRTLCHK2 little-endian format, FNV-1a checksum, .tmp + sync_all + rename
 └── regime/                       # Phase 3.2 (Implemented): Regime A <-> B child-process VRAM isolation
     └── mod.rs                    # RegimeManager, RegimeState, RegimeError (SIGTERM + wait + VRAM gate)
 └── cognition/                    # Phase 4.1 (Implemented): Inside-Out Contingency & Epistemic Bridge
     ├── contingency.rs            # Corollary discharge ContingencyTracker (Self/Object/Social-Other) + SensoryLexicon
-    └── epistemic_bridge.rs       # BECCA FeatureChunker, CLARION RuleTable, STC SynapticTagRing, JSON briefing
+    ├── epistemic_bridge.rs       # BECCA FeatureChunker (saturation eviction), CLARION RuleTable, STC SynapticTagRing, JSON briefing
+    └── population_encoder.rs     # Phase 6: zero-heap 2048-bit n-gram FlyHash Sdr2048 (64 active bits) + Top-8 projection to neurons 0..62
 └── bridge/                       # Phase 4.2 (Implemented): Autonomous Organ Tools & 2-Stage HTTP Client
     ├── tool_broker.rs            # HostToolBroker (ToolPolicy::Autonomous default: read/write/run_command; optional ReadOnlyJailed)
     └── llm_organ.rs              # Pure-Rust TcpStream 2-stage LlmOrgan + non-blocking LlmWorkerHandle

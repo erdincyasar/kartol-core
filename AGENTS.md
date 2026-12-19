@@ -46,7 +46,7 @@ This document is the binding reference for all coding agents and human contribut
 | `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs`, `kartol-room.rs` | Headless daemon (`--room`/`--llm-endpoint`/`--policy`/`--sandbox-readonly`/`--no-desktop-sensory`), isolated GPU worker, and shared room client |
 
 ## 5. Mandatory Verification Before Commit
-Every change must pass (currently 71 tests total across unit and integration suites; 70/71 pass on a GPU already loaded with `llama-server`):
+Every change must pass (currently 76 tests total across unit and integration suites; 76/76 pass, `regime_phase3` may fail on a GPU already loaded with `llama-server`):
 ```bash
 cargo check
 cargo test -- --nocapture
