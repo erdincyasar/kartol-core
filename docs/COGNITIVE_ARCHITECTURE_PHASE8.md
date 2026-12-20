@@ -9,6 +9,10 @@ Ganglia action competition.
 Everything in this phase is pure, zero-heap arithmetic on the daemon's hot
 loop — no allocation, no decision trees, score-array math only.
 
+**Status: complete** — Steps 1A, 1B, 2A, 2B, 3A, 3B, 4A, and 4B are all
+landed; the daemon runs the full cognitive stack with metacognitive
+calibration telemetry.
+
 ## 1. Decoupled per-channel decay (Step 1A)
 
 `NeuromodulatorBus` (`src/modulator/bus.rs`) relaxes every cognitive channel
@@ -324,6 +328,43 @@ gates, no policy restrictions.
 All state is `#[derive(Clone, Copy)]` fixed-size arrays — zero heap
 allocations, every method O(1) (or O(5) over the calibration bins).
 
+## 6D. Daemon wiring and calibration telemetry (Step 4B — complete)
+
+[`kartol-daemon.rs`](../src/bin/kartol-daemon.rs) instantiates a
+`MetacognitiveMonitor` alongside the global workspace and feeds it strictly
+observational data — it never gates, throttles, or alters action selection,
+speech, or tool initiative:
+
+### Verdict feedback (cold path)
+
+When an LLM verdict lands in the `try_poll` arm, the verdict maps to an
+actual outcome — `Supported => 1.0`, `Inconclusive => 0.5`,
+`Refuted => 0.0` — and feeds both
+`observe_prediction(verdict.confidence, outcome)` and
+`observe_action_outcome(ActionSelection::core_index(ActionCore::N_SUMMON_LLM), outcome)`.
+
+### Local action feedback (cognitive cycle)
+
+In the periodic cognitive cycle (`tick_count % 8 == 0`), non-LLM actions
+(`N_OBSERVE`, `N_EXPLORE`, `N_CONSOLIDATE`) feed
+`observe_action_outcome(core_index(last_action), if refuted_this_cycle { 0.0 } else { 1.0 })`
+after the action match — gentle feedback that never blocks or redirects the
+selection itself.
+
+### Telemetry surfaces (cold path only)
+
+- The `telemetry_summary` string attached to every `LlmRequest` gains
+  `,CALIBRATION_STATE=ece:{:.2}/brier:{:.2}/n:{},ACTION_OUTCOME_ERROR={:.2}`
+  from a `calibration_state()` snapshot.
+- The compact JSONL heartbeat gains `"calibration_ece":{:.3}` and
+  `"action_outcome_error":{:.3}` fields.
+
+All formatting stays on the cold path (`format!` / `writeln!`), so the SNN
+hot loop remains zero-heap; `tests/phase8_metacognition.rs` proves the
+monitor loop itself allocates zero heap and holds per-step p99 < 1000 µs,
+separates calibrated from overconfident predictions, and enforces the
+zero `SELF_*` label contract.
+
 ## 7. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):
@@ -364,6 +405,20 @@ Metacognition (Step 4A, unit tests in
   `AGENT_CAPABILITY_MODEL` error decays on a stationary regime, spikes on a
   sudden flip, and converges back down after re-adaptation.
 
+Daemon integration and calibration telemetry (Step 4B,
+`tests/phase8_metacognition.rs`):
+
+- `metacognitive_calibration_distinguishes_calibrated_vs_overconfident` —
+  conf 0.5 against fair outcomes yields ECE < 0.01 while conf 0.95 against a
+  0.10 outcome yields ECE > 0.70, with clean separation and Brier ordering.
+- `metacognitive_monitor_zero_heap_and_p99_under_1ms` — a 1000-step
+  `observe_prediction` + `observe_action_outcome` + `calibration_state`
+  loop allocates **zero heap** on the measuring thread and holds
+  **p99 < 1000 µs**.
+- `phase8_label_contract_has_no_self_prefix` — every `WorkspaceChannel::as_str`
+  identity and the formatted `CALIBRATION_STATE` / `ACTION_OUTCOME_ERROR`
+  telemetry tags carry zero `SELF_*` labels.
+
 L3/L4 headless proof (`phase8_stage1b_headless_1000_steps_l3_l4` in
 [`kartol-daemon.rs`](../src/bin/kartol-daemon.rs)): a deterministic 1000-step
 run over the daemon's exact substrate covering calm predictable cycles,
@@ -381,5 +436,5 @@ Run the full Phase 8 gate:
 
 ```bash
 cargo test --bin kartol-daemon \
-  && cargo test --test phase8_baseline --test phase8_workspace --test phase8_replay_ablation --test sensory_phase2 --test persistence_phase3
+  && cargo test --test phase8_baseline --test phase8_workspace --test phase8_replay_ablation --test phase8_metacognition --test sensory_phase2 --test persistence_phase3
 ```

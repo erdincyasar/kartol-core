@@ -23,8 +23,9 @@ use kartol_core::bridge::{
 };
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, EpistemicPredictionEngine,
-    FeatureChunker, InternalStateSummary, RuleTable, SensoryLexicon, SpikingGlobalWorkspace,
-    SynapticTagRing, PopulationEncoder, WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
+    FeatureChunker, InternalStateSummary, MetacognitiveMonitor, RuleTable, SensoryLexicon,
+    SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder, WorkspaceChannel, WorkspaceFocus,
+    DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
     consolidate_replay_into_rules, run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace,
@@ -747,6 +748,10 @@ fn main() -> io::Result<()> {
     // snapshot (kept across cycles for the JSONL heartbeat cold path).
     let mut workspace = SpikingGlobalWorkspace::new();
     let mut last_ws_focus = WorkspaceFocus::default();
+    // Phase 8 Step 4B: zero-heap metacognitive monitor. Purely observational:
+    // it never gates, throttles, or alters action selection, speech, or tool
+    // initiative — it only accumulates calibration telemetry on the cold path.
+    let mut metacog = MetacognitiveMonitor::new();
     let mut curiosity_evidence = 0.0f32;
     let mut epistemic_bootstrapped = false;
     let pop_encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
@@ -951,6 +956,19 @@ fn main() -> io::Result<()> {
                             0.05,
                         );
                     }
+                    // Phase 8 Step 4B: feed the landed verdict into the
+                    // metacognitive monitor (cold path only; observational
+                    // calibration data, never a policy gate).
+                    let verdict_outcome = match v.verdict {
+                        VerdictKind::Supported => 1.0,
+                        VerdictKind::Inconclusive => 0.5,
+                        VerdictKind::Refuted => 0.0,
+                    };
+                    metacog.observe_prediction(v.confidence, verdict_outcome);
+                    metacog.observe_action_outcome(
+                        ActionSelection::core_index(ActionCore::N_SUMMON_LLM),
+                        verdict_outcome,
+                    );
                     // Surface real tool execution in room/insight telemetry:
                     // prefix the evidence summary with the tool-call count.
                     let evidence = tool_prefixed_summary(&v.evidence_summary, v.tool_calls_made);
@@ -1344,6 +1362,9 @@ fn main() -> io::Result<()> {
                 refuted_this_cycle,
             );
             external_event_this_cycle = false;
+            // Phase 8 Step 4B: capture the refutation flag before the reset so
+            // the local action-outcome feedback below can use it.
+            let cycle_refuted = refuted_this_cycle;
             refuted_this_cycle = false;
 
             last_ctx_features = [
@@ -1430,8 +1451,10 @@ fn main() -> io::Result<()> {
                                 &chunker,
                                 &rules,
                             );
+                            // Phase 8 Step 4B: calibration telemetry (cold path only).
+                            let cal = metacog.calibration_state();
                             let tel = format!(
-                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2},peer_present={},room_event={},WORKSPACE_FOCUS={}:{:.2},INTERNAL_STATE=da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}",
+                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2},peer_present={},room_event={},WORKSPACE_FOCUS={}:{:.2},INTERNAL_STATE=da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2},CALIBRATION_STATE=ece:{:.2}/brier:{:.2}/n:{},ACTION_OUTCOME_ERROR={:.2}",
                                 window_spikes,
                                 arena.active_count(),
                                 throttle,
@@ -1446,6 +1469,10 @@ fn main() -> io::Result<()> {
                                 internal_state.acetylcholine,
                                 internal_state.serotonin,
                                 internal_state.surprise_z,
+                                cal.ece,
+                                cal.brier_ema,
+                                cal.samples,
+                                cal.action_outcome_error,
                             );
                             if worker.try_submit(LlmRequest {
                                 tag_id,
@@ -1479,6 +1506,15 @@ fn main() -> io::Result<()> {
                 }
                 _ => {}
             }
+            // Phase 8 Step 4B: gentle local action-outcome feedback for
+            // non-LLM actions (N_OBSERVE / N_EXPLORE / N_CONSOLIDATE).
+            // Observational only — never blocks or alters action selection.
+            if !matches!(last_action, ActionCore::N_SUMMON_LLM) {
+                metacog.observe_action_outcome(
+                    ActionSelection::core_index(last_action),
+                    if cycle_refuted { 0.0 } else { 1.0 },
+                );
+            }
         }
 
         // 6) Periodic JSONL telemetry heartbeat + quiet-period drift consolidation.
@@ -1510,6 +1546,8 @@ fn main() -> io::Result<()> {
             // Phase 8 Step 2B: compact INTERNAL_STATE snapshot (cold path only).
             let internal_snap =
                 InternalStateSummary::from_live(&bus, last_surprise_z, last_epistemic_err, last_ws_focus);
+            // Phase 8 Step 4B: calibration snapshot for the heartbeat (cold path).
+            let cal_snap = metacog.calibration_state();
 
             let _ = write!(
                 out,
@@ -1533,10 +1571,10 @@ fn main() -> io::Result<()> {
             );
             match gpu_metrics {
                 Some(g) => {
-                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\"}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z);
+                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error);
                 }
                 None => {
-                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\"}}", desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z);
+                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3}}}", desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error);
                 }
             }
             let _ = out.flush();
