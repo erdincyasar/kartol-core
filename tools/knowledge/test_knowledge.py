@@ -8,6 +8,7 @@ Run:  python3 -m unittest tools/knowledge/test_knowledge.py -v
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -267,6 +268,53 @@ class KnowledgeBuildTest(unittest.TestCase):
         lines = [ln for ln in out.stdout.splitlines() if ln.startswith("[")]
         self.assertTrue(lines, out.stdout)
         self.assertTrue(all("turkish" in ln for ln in lines), out.stdout)
+
+    # 8. Phase 9 Step 4A — cloud_pilot_runner.py offline dry-run (stdlib only).
+    def test_cloud_pilot_runner_offline_dry_run(self):
+        runner = os.path.join(HERE, "cloud_pilot_runner.py")
+        self.assertTrue(os.path.exists(runner), "cloud_pilot_runner.py missing")
+        work = os.path.join(self.tmp, "pilot_out")
+        r = subprocess.run(
+            [PY, runner, "--mode", "offline-dry-run",
+             "--local-dir", self.corpus, "--work-dir", work],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        db_path = os.path.join(work, "knowledge.db")
+        events_path = os.path.join(work, "train_events.jsonl")
+        manifest_path = os.path.join(work, "pilot_manifest.json")
+        for p in (db_path, events_path, manifest_path):
+            self.assertTrue(os.path.exists(p), f"missing artifact: {p}")
+
+        # Manifest is valid JSON and its hashes match the actual artifacts.
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["mode"], "offline-dry-run")
+        self.assertIn("knowledge_db", manifest["files"])
+        self.assertIn("train_events", manifest["files"])
+        for info in manifest["files"].values():
+            self.assertTrue(os.path.exists(info["path"]), info["path"])
+            with open(info["path"], "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+            self.assertEqual(digest, info["sha256"], info["path"])
+
+        # The DB actually contains train chunks; the event stream is valid JSONL.
+        conn = sqlite3.connect(db_path)
+        try:
+            n_train = conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE split='train'").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertGreater(n_train, 0)
+        with open(events_path, encoding="utf-8") as fh:
+            events = [json.loads(ln) for ln in fh if ln.strip()]
+        self.assertTrue(events, "event stream is empty")
+        self.assertIn("text", events[0])
+
+        # Laptop integration commands are printed for copy-paste.
+        self.assertIn("cp knowledge.db", r.stdout)
+        self.assertIn("kartol-train", r.stdout)
 
 
 if __name__ == "__main__":

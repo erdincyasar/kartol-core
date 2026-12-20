@@ -7,6 +7,7 @@ This document is the binding reference for all coding agents and human contribut
 - It is **not** an LLM orchestration framework, RAG pipeline, or prompt router.
 - `Qwen4-35B-A3B` (`llama.cpp`, *Implemented — Phase 5 live operation*) is an external specialist organ invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia competition — never the central controller.
 - Do not claim subjective consciousness; the engineering goal is functional autonomy and continuous structural adaptation.
+- **Phase 9 (Implemented — Pretraining & Knowledge Pipeline, complete):** offline-first knowledge pipeline — `tools/knowledge/` Python sidecar (SQLite FTS5 builder, hybrid FTS5+384D semantic search, `cloud_pilot_runner.py` Kaggle/Colab/local pilot orchestrator) plus zero-heap Rust cognition (`SemanticProjector`, standalone URCHIN `SequencePredictionOrgan` with URCN1 format, `kartol-train` binary, optional daemon `--urchin-weights` hook). The pure-Rust core stays GPU-free and crate-free; heavy Python packages (`datasets`, `torch`) are lazy-imported and never required for CI. See [docs/PRETRAINING_AND_KNOWLEDGE_PHASE9.md](docs/PRETRAINING_AND_KNOWLEDGE_PHASE9.md).
 
 ## 2. Eight Invariant Architectural Boundaries
 1. **Hardware Safety ≠ Serotonin:** `HardwareGovernor` / `SafetyMachine` (`src/governor/mod.rs`) is strictly decoupled from `NeuromodulatorBus` (`src/modulator/bus.rs`) and always takes priority over every biological modulator path.

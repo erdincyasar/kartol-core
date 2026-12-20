@@ -11,9 +11,9 @@ Colab Pro — with zero impact on the pure-Rust SNN hot loop.
 | **1A** | Isolated Python sidecar: SQLite FTS5 knowledge builder (`tools/knowledge/`), stdlib-only query CLI, offline tests | ✅ Done (this doc) |
 | **1B** | Read-only `search_knowledge` tool in `tool_broker` invoking the query CLI (zero new crates, 0 MB VRAM) | ✅ Done |
 | **1C** | Hybrid search: FTS5 BM25 + 384D semantic cosine fused via RRF; `--lang`/`--source` filters; broker `lang` param | ✅ Done |
-| **2** | Offline SNN pretraining on the exported `train_events.jsonl` stream (Step 2A: zero-heap 384D→`Sdr2048` `SemanticProjector` ✅ Done) | In progress |
-| **3** | Live retrieval integration: daemon queries `knowledge.db` at cold-path only | Planned |
-| **4** | Evaluation & ablation harness (retrieval quality, latency, VRAM budget) | Planned |
+| **2** | Offline SNN pretraining: Step 2A zero-heap 384D→`Sdr2048` `SemanticProjector`; Step 2B `kartol-train` binary (`train_events.jsonl` → `RuleTable` checkpoint, `p99_step_us` summary) | ✅ Done |
+| **3** | URCHIN sequence prediction: Step 3A standalone zero-heap `SequencePredictionOrgan` + URCN1 binary; Step 3B PyTorch trainer, URCN1 exporter, Python↔Rust equivalence test, daemon `--urchin-weights` hook | ✅ Done |
+| **4** | Finalization: Step 4A `cloud_pilot_runner.py` (Kaggle/Colab/local pilot pipeline + SHA-256 manifest) + complete offline acceptance suite | ✅ Done — **Phase 9 COMPLETE** |
 
 ## Architecture
 
@@ -388,3 +388,75 @@ CI passes on any machine — PyTorch is never required.
 Verification: `cargo test --test phase9_urchin_equiv --test phase9_pretrain
 --test phase8_baseline --test phase8_workspace && cargo test --bin
 kartol-daemon`.
+
+## Step 4A — Finalization & Cloud Pilot Pipeline *(Phase 9 Complete)*
+
+### `tools/knowledge/cloud_pilot_runner.py`
+
+A single, self-contained entry-point for running the full pilot on
+Kaggle (2xT4), Colab Pro (A100/L4), or a local laptop. It orchestrates
+`build_knowledge.py` (and `train_urchin.py` when requested) via
+subprocess, verifies every artifact, and prints copy-paste commands to
+bring the results back to the `kartol-core` laptop.
+
+```bash
+# Offline dry-run — stdlib only, no pip installs, no network:
+python3 tools/knowledge/cloud_pilot_runner.py \
+    --mode offline-dry-run --local-dir ./corpus --work-dir ./kartol_pilot_out
+
+# Full HF pilot on Kaggle/Colab (needs `datasets`; embeddings use GPU when available):
+python3 tools/knowledge/cloud_pilot_runner.py \
+    --mode hf-pilot --max-tokens 1000000 --with-embeddings --train-urchin
+```
+
+CLI: `--work-dir` (default `./kartol_pilot_out`), `--mode`
+(`offline-dry-run|hf-pilot`), `--local-dir` (required in dry-run),
+`--max-tokens` (default `1_000_000`), `--seed` (default `42`),
+`--with-embeddings` (384D `paraphrase-multilingual-MiniLM-L12-v2`),
+`--train-urchin`.
+
+Artifacts written to `--work-dir`:
+
+| File | Content |
+|---|---|
+| `knowledge.db` | SQLite FTS5 knowledge base (fixed-seed train/test split) |
+| `train_events.jsonl` | deterministic SNN training stream for `kartol-train` |
+| `urchin.bin` | URCN1 weights (only with `--train-urchin`) |
+| `pilot_manifest.json` | `{mode, seed, max_tokens, with_embeddings, train_urchin, elapsed_seconds, files: {path, size_bytes, sha256}}` |
+
+### Exact laptop workflow
+
+```bash
+# 1. Bring artifacts back (scp / Drive / Kaggle kernel output)
+cp knowledge.db ~/.local/state/kartol/knowledge.db
+
+# 2. Offline SNN pretraining from the exported event stream
+cargo run --release --bin kartol-train -- \
+    --events train_events.jsonl --out ~/.local/state/kartol/kartol.chk
+
+# 3. Optional: run the daemon with the trained URCHIN sequence predictor
+cargo run --release --bin kartol-daemon -- \
+    --urchin-weights ~/.local/state/kartol/urchin.bin
+```
+
+### Full offline acceptance suite (Phases 1–9)
+
+All of the following pass offline and deterministically, without PyTorch
+or GPU (only `regime_phase3` is excluded — it requires a live
+`llama-server` and conflicts with shared VRAM):
+
+```bash
+python3 -m unittest tools/knowledge/test_knowledge.py -v   # 8/8
+cargo test --lib                                            # 77 unit tests
+cargo test --bin kartol-daemon --bin kartol-train           # 22 tests
+cargo test --test phase8_baseline --test phase8_workspace \
+  --test phase8_replay_ablation --test phase8_metacognition \
+  --test phase9_pretrain --test phase9_urchin_equiv \
+  --test sensory_phase2 --test persistence_phase3           # all pass
+```
+
+The dry-run path is covered by `test_cloud_pilot_runner_offline_dry_run`
+(stdlib only): it asserts all artifacts exist, the manifest SHA-256 hashes
+match the files on disk, and the printed laptop commands are present.
+
+**Phase 9 is COMPLETE.** No further steps are planned for this chain.

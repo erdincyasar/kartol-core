@@ -185,3 +185,13 @@ Every `Event` also carries `source: EventSource` (`External` vs. `Internal`) so 
 Design notes:
 - `RoomServer` remains **broadcast-only** (no request/response protocol); `/status` is resolved client-side by reading the file the daemon already writes, so no protocol change is needed and **Boundary 7** holds (no task/reward remote-control commands; `SOCIAL_CHANNEL = 63`).
 - Integration test: `tests/live_organ_phase5.rs::test_kartol_room_interactive_quit_and_status` (REPL `/status` + message round-trip through a live `RoomServer`).
+
+---
+
+## 7. Phase 9 — Knowledge & Pretraining Pipeline *(Implemented — Complete)*
+
+Phase 9 adds an offline-first knowledge and pretraining pipeline that runs identically on laptop CPU, Kaggle 2xT4, and Colab Pro, with zero impact on the pure-Rust SNN hot loop. Full details: [PRETRAINING_AND_KNOWLEDGE_PHASE9.md](PRETRAINING_AND_KNOWLEDGE_PHASE9.md).
+
+- **Python sidecar (`tools/knowledge/`, stdlib-only query path):** `build_knowledge.py` builds the fixed-seed `knowledge.db` (SQLite FTS5; 40% Turkish / 40% EN Cosmopedia / 20% EN BabyLM pilot mix with a `--local-dir` offline fallback; SHA-256 dedup, document-level 90/10 train/test split), `query_knowledge.py` provides read-only hybrid search (FTS5 BM25 + 384D semantic cosine fused via RRF), and `cloud_pilot_runner.py` (Step 4A) is the single-entry Kaggle/Colab/local pilot orchestrator emitting `pilot_manifest.json` (sizes + SHA-256) and the exact laptop integration commands.
+- **Rust hot-loop additions (zero heap, no new crates):** `cognition/semantic_projector.rs` (Step 2A: deterministic 384D→`Sdr2048` FlyHash-style LSH projection), `cognition/sequence_organ.rs` (Step 3A: standalone URCHIN-style `SequencePredictionOrgan`, 128 LIF neurons, Dale-signed 102E/26I lateral matrix, 8-step settling, URCN1 loader), the `kartol-train` binary (Step 2B: `train_events.jsonl` → `RuleTable` checkpoint), and the daemon's optional `--urchin-weights <path>` hook (Step 3B; omitted = zero behavior change).
+- **Training & equivalence (Steps 3B–4A):** the optional PyTorch trainer `tools/urchin/train_urchin.py` (lazy torch import, structural Dale's Law, surrogate-gradient BPTT) exports URCN1 directly; `tests/phase9_urchin_equiv.rs` proves bit-exact Python↔Rust forward-pass agreement via a stdlib-only fixture generator, so CI never requires PyTorch.
