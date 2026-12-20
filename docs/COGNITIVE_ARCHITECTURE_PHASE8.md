@@ -181,7 +181,72 @@ no `llama-server` required):
   below `0.20` in both regimes), with zero heap allocations on the measured
   thread and per-step `p99 < 1000 µs`.
 
-## 6. Verification
+## 6. Sleep-replay consolidation into the rule table (Step 3A — complete)
+
+`consolidate_replay_into_rules()` in
+[`episodic_replay.rs`](../src/dmn/episodic_replay.rs) turns recurring, well-
+rewarded episodic traces into *replay-only* evidence inside the epistemic
+`RuleTable`, without ever touching external observational evidence.
+
+### Provenance states
+
+Every `TransitionRule` carries a `RuleProvenance` tag
+(`src/cognition/epistemic_bridge.rs`):
+
+| State | Meaning |
+|---|---|
+| `External` (default) | Rule exists purely on external Laplace evidence. |
+| `ReplayCandidate` | Seeded by sleep replay only; no external confirmation yet. |
+| `Hybrid` | Replay-seeded **and** externally confirmed (`record_outcome` match promotes it); or an `External` rule that later gained replay support. |
+
+### The four locks
+
+1. **Consumed-once.** Only traces with `replay_count == 0` are eligible; a
+   successful consolidation increments `replay_count` on every trace of the
+   pair, so no trace can seed replay twice.
+2. **Recurrence.** The exact `(pre, post)` feature pair must appear in at
+   least two distinct traces (distinct `t_us`) inside the quiet window — a
+   one-shot episode never becomes a rule.
+3. **Refutation / contradiction.** A `Refuted` exact rule blocks consolidation
+   (`record_replay_support` returns `false`). A verified rival rule (same
+   `pre_feature`, different `post_feature`, `obs_count >= 3` and
+   `confidence() >= 0.70`) also blocks it.
+4. **Separated evidence.** Replay never mutates `obs_count`,
+   `success_count`, or `RuleStatus::Verified`. A contradicting external
+   observation (`record_outcome(..., false, ...)`) reverts `replay_support`
+   to 0 in O(1).
+
+### Confidence separation
+
+`confidence()` remains the pure external Laplace estimate
+`(success_count + 1) / (obs_count + 2)`. Replay contributes only through:
+
+```
+effective_confidence() =
+    if status == Refuted            { 0.0 }
+    else                            { (confidence() + 0.05 * min(replay_support, 4)).min(0.70).max(confidence()) }
+```
+
+so replay can nudge a rule up to at most `+0.20` and never past `0.70`, and
+never below the external estimate.
+
+### Gates and bounds
+
+| Constant | Value | Role |
+|---|---|---|
+| `REPLAY_MIN_QUIET_WINDOWS` | 2 | `consolidate_replay_into_rules` returns 0 until the buffer has been quiet this long. |
+| `REPLAY_MIN_DOPAMINE` | 0.35 | Trace reward floor (dopaminergic salience). |
+| `REPLAY_MIN_SOURCE_CONF_Q8` | 153 | `source_conf_q8` floor (Q8 epistemic confidence at trace time). |
+| `MAX_REPLAY_PER_WINDOW` | 2 | At most two pairs consolidated per call. |
+
+All working sets are fixed arrays (`[u32; 64]` candidate pairs, `[u64; 16]`
+distinct timestamps) — zero heap allocation on the replay path.
+
+> [!NOTE]
+> The `.krtlchk2` binary checkpoint format is unchanged in Step 3A: restored
+> traces receive the safe defaults `source_conf_q8 = 204`, `replay_count = 0`.
+
+## 7. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):
 
@@ -194,6 +259,20 @@ Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):
 Workspace WTA and capability-model gate (`tests/phase8_workspace.rs`, Step 2B):
 see section 5 above — channel provenance, social priority, and the L3
 behavioral gate all run offline.
+
+Sleep-replay locks (Step 3A, unit tests in
+[`episodic_replay.rs`](../src/dmn/episodic_replay.rs)):
+
+- `consolidation_requires_quiet_windows` — gate returns 0 below
+  `REPLAY_MIN_QUIET_WINDOWS`.
+- `lock1_low_source_confidence_blocked` / `lock1_low_reward_blocked_and_consumed_once`
+  — trace-level gates and consumed-once semantics.
+- `lock2_single_shot_trace_blocked` — recurrence requirement.
+- `lock3_refuted_rule_untouched` — refutation blocks and leaves the rule (and
+  the unconsumed trace) intact.
+- `lock4_no_external_mutation_and_capped_effective_confidence` — external
+evidence untouched; `effective_confidence()` capped at 0.70.
+- `matched_false_reverts_replay_support_in_o1` — O(1) revert on contradiction.
 
 L3/L4 headless proof (`phase8_stage1b_headless_1000_steps_l3_l4` in
 [`kartol-daemon.rs`](../src/bin/kartol-daemon.rs)): a deterministic 1000-step

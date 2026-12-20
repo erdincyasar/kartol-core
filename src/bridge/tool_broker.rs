@@ -809,4 +809,84 @@ mod tests {
         assert!(tools_schema_json(ToolPolicy::Autonomous).contains("\"fetch_url\""));
         assert!(!tools_schema_json(ToolPolicy::ReadOnlyJailed).contains("fetch_url"));
     }
+
+    /// Minimal zero-dependency JSON well-formedness validator: checks brace /
+    /// bracket balance and that every object key is a quoted string. Used to
+    /// guarantee both [`ToolPolicy`] schemas stay valid for the LLM wire.
+    fn assert_valid_json_shape(json: &str) {
+        let bytes = json.as_bytes();
+        // Fixed 64-deep stack: schemas here nest at most ~4 levels.
+        let mut stack: [u8; 64] = [0; 64];
+        let mut depth = 0usize;
+        let mut i = 0usize;
+        // 0 = value position, 1 = after '{' or ',' (expect key or closer),
+        // 2 = after ':' (expect value).
+        let mut expect = 0u8;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    // Skip a JSON string, honouring backslash escapes. A string
+                    // in key position (expect == 1) is followed by ':'.
+                    i += 1;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\\' => i += 2,
+                            b'"' => {
+                                i += 1;
+                                closed = true;
+                                break;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    assert!(closed, "unterminated string");
+                    expect = if expect == 1 { 2 } else { 0 };
+                }
+                b'{' | b'[' => {
+                    assert!(depth < 64, "stack overflow");
+                    stack[depth] = bytes[i];
+                    depth += 1;
+                    expect = if bytes[i] == b'{' { 1 } else { 0 };
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    assert!(depth > 0, "unbalanced closer");
+                    let open = stack[depth - 1];
+                    depth -= 1;
+                    assert!(
+                        (open == b'{' && bytes[i] == b'}') || (open == b'[' && bytes[i] == b']'),
+                        "mismatched bracket"
+                    );
+                    expect = 0;
+                    i += 1;
+                }
+                b':' => {
+                    assert!(expect != 1, "colon outside object value position");
+                    expect = 2;
+                    i += 1;
+                }
+                b',' => {
+                    assert!(expect == 0, "comma in wrong position");
+                    expect = 1;
+                    i += 1;
+                }
+                b' ' | b'\n' | b'\t' | b'\r' => i += 1,
+                _ => {
+                    assert!(expect == 0 || expect == 2, "bare token in wrong position");
+                    // Scalar literals: true / false / null / numbers.
+                    while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b' ') {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(depth, 0, "unclosed brackets");
+    }
+
+    #[test]
+    fn tools_schema_json_both_policies_are_valid_json() {
+        assert_valid_json_shape(tools_schema_json(ToolPolicy::ReadOnlyJailed));
+        assert_valid_json_shape(tools_schema_json(ToolPolicy::Autonomous));
+    }
 }

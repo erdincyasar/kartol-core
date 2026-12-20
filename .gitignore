@@ -2,6 +2,8 @@
 **/*.rs.bk
 perf.data
 *.profdata
-/docs/work_qwen4
 # Yerel kişisel çalıştırma scriptleri (repoya commit edilmez)
 local-run/
+/docs/main_work_qwen4
+/docs/general_update
+/docs/general_upgrade

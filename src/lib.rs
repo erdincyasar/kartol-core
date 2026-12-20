@@ -34,7 +34,10 @@ pub use plasticity::stdp_three_factor::{
 };
 pub use modulator::bus::NeuromodulatorBus;
 pub use governor::HardwareGovernor;
-pub use dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};
+pub use dmn::episodic_replay::{
+    consolidate_replay_into_rules, EpisodicBuffer, EpisodicTrace, MAX_REPLAY_PER_WINDOW,
+    REPLAY_MIN_DOPAMINE, REPLAY_MIN_QUIET_WINDOWS, REPLAY_MIN_SOURCE_CONF_Q8,
+};
 pub use action::basal_ganglia::{ActionSelection, ActionCore};
 pub use runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 pub use runtime::{
@@ -53,7 +56,7 @@ pub use cognition::{
     EpistemicSignal, FeatureChunk,
     FeatureChunker, InternalStateSummary, PopulationEncoder, Sdr2048, SpikingGlobalWorkspace,
     DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
-    RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,
+    RuleProvenance, RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,
     TransitionRule, WorkspaceChannel, WorkspaceFocus,
 };
 pub use bridge::{

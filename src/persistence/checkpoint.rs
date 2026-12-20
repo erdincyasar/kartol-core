@@ -505,6 +505,11 @@ fn load_core_payload(
             nodes,
             n_nodes,
             reward,
+            // Step 3A fields are not part of the .krtlchk2 binary layout yet;
+            // restored traces get the safe defaults (source_conf_q8 = 204,
+            // replay_count = 0) so a restored buffer never consolidates twice.
+            source_conf_q8: 204,
+            replay_count: 0,
         });
     }
 

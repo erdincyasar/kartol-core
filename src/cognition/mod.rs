@@ -10,9 +10,9 @@ pub use contingency::{
     SYMBOL_BYTES,
 };
 pub use epistemic_bridge::{
-    format_epistemic_packet_json, FeatureChunk, FeatureChunker, RuleStatus, RuleTable,
-    SynapticTag, SynapticTagRing, TransitionRule, MAX_FEATURES, MAX_PACKET_BYTES, MAX_RULES,
-    STC_CAPACITY,
+    format_epistemic_packet_json, FeatureChunk, FeatureChunker, RuleProvenance, RuleStatus,
+    RuleTable, SynapticTag, SynapticTagRing, TransitionRule, MAX_FEATURES, MAX_PACKET_BYTES,
+    MAX_RULES, STC_CAPACITY,
 };
 pub use epistemic_prediction::{
     EpistemicPredictionEngine, EpistemicSignal, DRIVE_MAX, EXPECTATION_VIOLATION_PENALTY,

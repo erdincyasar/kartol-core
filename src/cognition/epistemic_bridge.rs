@@ -139,6 +139,18 @@ pub enum RuleStatus {
     Refuted,
 }
 
+/// Phase 8 Step 3A provenance of a transition rule: where its evidence comes
+/// from. Replay never mints `External` evidence; it can only create
+/// `ReplayCandidate` rules or reinforce existing ones into `Hybrid`.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RuleProvenance {
+    #[default]
+    External = 0,
+    ReplayCandidate = 1,
+    Hybrid = 2,
+}
+
 /// Explicit bottom-up symbolic transition rule extracted from subsymbolic co-activations.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransitionRule {
@@ -149,13 +161,36 @@ pub struct TransitionRule {
     pub success_count: u32,
     pub status: RuleStatus,
     pub last_t_us: u64,
+    /// Phase 8 Step 3A: sleep-replay support counter; incremented ONLY by
+    /// sleep replay (`record_replay_support`), reset to 0 on the first
+    /// contradicting external observation (`record_outcome(matched: false)`).
+    pub replay_support: u16,
+    /// Phase 8 Step 3A: evidence provenance (external observation vs replay).
+    pub provenance: RuleProvenance,
 }
 
 impl TransitionRule {
-    /// Laplace-smoothed confidence in `[0.0, 1.0]`.
+    /// Laplace-smoothed confidence in `[0.0, 1.0]` — pure external evidence.
     #[inline]
     pub fn confidence(&self) -> f32 {
         (self.success_count + 1) as f32 / (self.obs_count + 2) as f32
+    }
+
+    /// Phase 8 Step 3A: confidence ceiling for replay-augmented rules.
+    /// Refuted rules collapse to `0.0`; otherwise replay support adds at most
+    /// `+0.20` (capped at 4 support ticks) and the result never exceeds the
+    /// hard ceiling `0.70` nor drops below the pure external base.
+    #[inline]
+    pub fn effective_confidence(&self) -> f32 {
+        if self.status == RuleStatus::Refuted {
+            return 0.0;
+        }
+        let base = self.confidence();
+        if self.replay_support == 0 {
+            return base;
+        }
+        let bonus = 0.05 * (self.replay_support.min(4) as f32);
+        (base + bonus).min(0.70).max(base)
     }
 }
 
@@ -208,6 +243,8 @@ impl RuleTable {
                 success_count: 0,
                 status: RuleStatus::Observational,
                 last_t_us: t_us,
+                replay_support: 0,
+                provenance: RuleProvenance::External,
             };
             self.len += 1;
             i
@@ -227,6 +264,8 @@ impl RuleTable {
                 success_count: 0,
                 status: RuleStatus::Observational,
                 last_t_us: t_us,
+                replay_support: 0,
+                provenance: RuleProvenance::External,
             };
             oldest
         };
@@ -235,6 +274,13 @@ impl RuleTable {
         r.obs_count = r.obs_count.saturating_add(1);
         if matched {
             r.success_count = r.success_count.saturating_add(1);
+            if r.provenance == RuleProvenance::ReplayCandidate {
+                r.provenance = RuleProvenance::Hybrid;
+            }
+        } else {
+            // Phase 8 Step 3A: O(1) revert of replay support on the first
+            // contradicting external observation.
+            r.replay_support = 0;
         }
         r.last_t_us = t_us;
         let conf = r.confidence();
@@ -246,6 +292,80 @@ impl RuleTable {
             }
         }
         r.id
+    }
+
+    /// Phase 8 Step 3A: record one sleep-replay support tick for the
+    /// transition `(pre_feature -> post_feature)`. Zero heap allocation.
+    ///
+    /// Enforces **Lock 3 (Refutation & Contradiction)**: a `Refuted` exact
+    /// rule, or any externally verified rival rule for the same
+    /// `pre_feature` (`obs_count >= 3 && confidence() >= 0.70`), blocks the
+    /// replay tick with `false`.
+    ///
+    /// Enforces **Lock 4 (Separated Ceiling & No External Mutation)**:
+    /// never touches `obs_count`, `success_count`, or `RuleStatus::Verified`;
+    /// it only increments `replay_support` (promoting `External` provenance
+    /// to `Hybrid`) or inserts a fresh `ReplayCandidate` rule when the table
+    /// has room.
+    pub fn record_replay_support(
+        &mut self,
+        pre_feature: u16,
+        post_feature: u16,
+        t_us: u64,
+    ) -> bool {
+        let mut exact = None;
+        for i in 0..self.len {
+            if self.rules[i].pre_feature == pre_feature
+                && self.rules[i].post_feature == post_feature
+            {
+                exact = Some(i);
+                break;
+            }
+        }
+        // Lock 3: refuted exact rule blocks replay support.
+        if let Some(i) = exact {
+            if self.rules[i].status == RuleStatus::Refuted {
+                return false;
+            }
+        }
+        // Lock 3: an externally verified rival post-feature blocks replay.
+        for i in 0..self.len {
+            let r = &self.rules[i];
+            if r.pre_feature == pre_feature
+                && r.post_feature != post_feature
+                && r.obs_count >= 3
+                && r.confidence() >= 0.70
+            {
+                return false;
+            }
+        }
+        // Lock 4: never mutate obs_count / success_count / Verified status.
+        if let Some(i) = exact {
+            let r = &mut self.rules[i];
+            r.replay_support = r.replay_support.saturating_add(1);
+            if r.provenance == RuleProvenance::External {
+                r.provenance = RuleProvenance::Hybrid;
+            }
+            r.last_t_us = t_us;
+            return true;
+        }
+        if self.len < MAX_RULES {
+            let i = self.len;
+            self.rules[i] = TransitionRule {
+                id: i as u16,
+                pre_feature,
+                post_feature,
+                obs_count: 0,
+                success_count: 0,
+                status: RuleStatus::Observational,
+                last_t_us: t_us,
+                replay_support: 1,
+                provenance: RuleProvenance::ReplayCandidate,
+            };
+            self.len += 1;
+            return true;
+        }
+        false
     }
 }
 
