@@ -38,6 +38,17 @@
 > remodeled-synapse counter is observable as the `btsp_updates` heartbeat field in `daemon.jsonl`. Zero heap
 > allocation in the hot loop; `KRTLCHK2` checkpoint format unchanged.
 
+> **Phase 7C — Deterministic Offline Proof Suite (`tests/plasticity_phase7.rs`):** All three Phase 7
+> neuro-plasticity mechanisms are verified by a deterministic, offline A/B integration test suite that needs no
+> `llama-server` and no GPU VRAM (`cargo test --test plasticity_phase7`): (1) AGMP catastrophic-forgetting
+> protection — two identical Task-1 synapses receive the same conflicting negative-dopamine/refutation sequence,
+> and the astrocyte-gated arm (saturated trace, gate 0.15) retains strictly more weight than the unlocked
+> baseline while both accumulate a real metaplasticity lock; (2) live silent-synapse neurogenesis — on a
+> 384-neuron arena with mean $\mu > 0.75$, high prediction error spawns young neurons (384 → 386), earned
+> eligibility matures one and the unearned is despawned (final count 385); (3) BTSP seconds-scale binding — a
+> single plateau binds a 2.5 s-old eligibility trace in one shot ($\Delta w > 0.1$) while a metaplasticity-locked
+> + astrocyte-saturated synapse changes strictly less.
+
 ---
 
 ## 2. Module Map (Exact Phase 1A Implementation)

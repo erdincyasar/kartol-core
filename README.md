@@ -45,6 +45,13 @@ cargo build --release --bins
 ./target/release/kartol-room
 ```
 
+> **Phase 7C — Deterministic offline proof suite (`tests/plasticity_phase7.rs`):** All three Phase 7
+> neuro-plasticity mechanisms are verified without `llama-server` or GPU VRAM: AGMP astrocyte-gate
+> catastrophic-forgetting protection (A/B retention under conflicting refutation updates), live silent-synapse
+> neurogenesis/pruning lifecycle (spawn → eligibility → mature/despawn on a 384-neuron arena), and BTSP
+> multi-second one-shot binding (a plateau binds a 2.5 s-old trace while locks suppress it). Run with
+> `cargo test --test plasticity_phase7`.
+
 > **Görev 09 (LLM auth/model):** `--llm-model` verilmezse varsayılan `qwen4-35b-a3b` kullanılır.
 > `--llm-api-key` hiç verilmezse anahtar `KARTOL_LLM_API_KEY` → `OPENAI_API_KEY` sırasıyla denenir;
 > hiçbiri yoksa istekler anahtarsız gider (llama-server/Ollama uyumluluğu). Anahtar yalnızca
