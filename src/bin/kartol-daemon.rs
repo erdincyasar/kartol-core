@@ -27,7 +27,8 @@ use kartol_core::cognition::{
     SynapticTagRing, PopulationEncoder, WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
-    run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace, MAX_LINKS,
+    consolidate_replay_into_rules, run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace,
+    MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::governor::{HardwareGovernor, SafetyMachine};
@@ -1204,6 +1205,18 @@ fn main() -> io::Result<()> {
                 );
             }
             let n_links = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
+
+            // Phase 8 Step 3B: sleep-replay consolidation into the explicit
+            // rule table. Only fires in a quiet window (no external inotify
+            // spikes for >= REPLAY_MIN_QUIET_WINDOWS report windows) and never
+            // while the LLM worker is busy. Bounded by MAX_REPLAY_PER_WINDOW,
+            // zero heap, guarded by the four replay locks inside
+            // consolidate_replay_into_rules (consumed-once, recurrence,
+            // refutation/contradiction, separated evidence).
+            if quiet_windows >= REPLAY_MIN_QUIET_WINDOWS && !llm_busy {
+                let _replayed =
+                    consolidate_replay_into_rules(&mut dmn, &mut rules, quiet_windows, now_us);
+            }
 
             let social_prof = contingency.profile(SOCIAL_CHANNEL);
             let has_peer = room_server.as_ref().map(|r| r.peer_count() > 0).unwrap_or(false);

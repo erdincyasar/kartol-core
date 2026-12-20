@@ -246,6 +246,52 @@ distinct timestamps) — zero heap allocation on the replay path.
 > The `.krtlchk2` binary checkpoint format is unchanged in Step 3A: restored
 > traces receive the safe defaults `source_conf_q8 = 204`, `replay_count = 0`.
 
+### Daemon wiring (Step 3B)
+
+The daemon calls `consolidate_replay_into_rules()` inside the periodic
+cognitive cycle (`tick_count % 8 == 0`), gated on:
+
+- `quiet_windows >= REPLAY_MIN_QUIET_WINDOWS` — the existing quiet-window
+  counter (no inotify accumulation across telemetry report windows), i.e.
+  consolidation only fires during genuine quiet periods; and
+- `!llm_busy` — never while the LLM worker is mid-request.
+
+The call is bounded by `MAX_REPLAY_PER_WINDOW`, allocates nothing, and
+inherits all four replay locks from the Step 3A consolidation path.
+
+## 6B. G0–G3 sleep-replay ablation gate (Step 3B — complete)
+
+[`tests/phase8_replay_ablation.rs`](../tests/phase8_replay_ablation.rs) runs a
+deterministic 4-group ablation over the same scripted episodic scenario for
+three fixed seeds (`0x5EED_0001..3`, splitmix64 only for scenario jitter and
+the sham permutation):
+
+| Group | Treatment | Expected outcome |
+|---|---|---|
+| **G0** | Control — no consolidation. | Task-A rule stays at the pure external Laplace base `(3+1)/(5+2) ≈ 0.5714`. |
+| **G1** | Naive — every rewarding trace is fed to `record_outcome` as external evidence. | Confabulates: the single noise trace `N1→N2` becomes a real rule (eff ≈ 0.667) and Task-A inflates past the replay cap. |
+| **G2** | Guarded — `consolidate_replay_into_rules()` with all four locks. | No noise rule ever appears; the refuted `R1→R2` rule stays `Refuted` (eff 0.0, `replay_support == 0`); Task-A lifts to `4/7 + 0.05 ≈ 0.6214` with `obs/success` untouched (5/3) and `provenance == Hybrid`; ops ≤ `MAX_REPLAY_PER_WINDOW`. |
+| **G3** | Sham — same consolidation call and budget, but on a seeded Fisher–Yates permutation of node ids into the dummy region (≥ 1000). | Consolidation runs (ops up to 2) yet no real rule gains support: Task-A eff stays at the G0 base. |
+
+Measured results (identical across all three seeds):
+
+| Seed | G0 eff | G1 eff / noise rule | G2 eff / noise / refuted / ops | G3 eff / ops |
+|---|---|---|---|---|
+| `0x5EED_0001` | 0.5714 | 0.7273 / **0.667 (confabulated)** | 0.6214 / none / held / 1 | 0.5714 / 2 |
+| `0x5EED_0002` | 0.5714 | 0.7500 / **0.667 (confabulated)** | 0.6214 / none / held / 2 | 0.5714 / 2 |
+| `0x5EED_0003` | 0.5714 | 0.7500 / **0.667 (confabulated)** | 0.6214 / none / held / 2 | 0.5714 / 2 |
+
+The gate asserts, per seed: G1 confabulates the noise pair; G2 never creates
+a noise rule (or keeps it below the replay cap and unverified); the refuted
+pair is untouched; G2 ops never exceed `MAX_REPLAY_PER_WINDOW`; and Task-A
+efficiency satisfies `G0 = G3 < G2 ≤ 0.70` with external evidence unchanged.
+
+The second test, `consolidate_replay_zero_heap_and_p99_under_1ms`, hammers
+`consolidate_replay_into_rules()` with 2048 eligible traces (measurement set
+built outside the timer), 16 warm-up calls, then 64 measured calls through
+`black_box`: **zero heap allocations** on the measuring thread and
+**p99 ≈ 330 µs < 1000 µs** (L4 budget, debug build).
+
 ## 7. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):
@@ -291,5 +337,5 @@ Run the full Phase 8 gate:
 
 ```bash
 cargo test --bin kartol-daemon \
-  && cargo test --test phase8_baseline --test phase8_workspace --test sensory_phase2 --test persistence_phase3
+  && cargo test --test phase8_baseline --test phase8_workspace --test phase8_replay_ablation --test sensory_phase2 --test persistence_phase3
 ```
