@@ -292,6 +292,38 @@ built outside the timer), 16 warm-up calls, then 64 measured calls through
 `black_box`: **zero heap allocations** on the measuring thread and
 **p99 ≈ 330 µs < 1000 µs** (L4 budget, debug build).
 
+## 6C. Metacognitive monitor (Step 4A — complete)
+
+[`src/cognition/metacognitive.rs`](../src/cognition/metacognitive.rs) adds a
+lean, zero-heap `MetacognitiveMonitor` that composes the experimental
+`AGENT_CAPABILITY_MODEL` (`AgentCapabilityModel`,
+[`global_workspace.rs`](../src/cognition/global_workspace.rs)) with
+fixed-bin confidence calibration (`CALIBRATION_STATE`) and action-outcome
+error tracking (`ACTION_OUTCOME_ERROR`). Purely observational — no blocking
+gates, no policy restrictions.
+
+### Calibration (`CALIBRATION_STATE`)
+
+- `CALIBRATION_BINS = 5` fixed bins: `[0.0..0.2)`, `[0.2..0.4)`,
+  `[0.4..0.6)`, `[0.6..0.8)`, `[0.8..1.0]`.
+- `observe_prediction(predicted_conf, actual_outcome)` clamps both inputs to
+  `[0.0, 1.0]`, accumulates per-bin confidence/outcome sums and counts, and
+  updates a Brier-score EMA (`(predicted_conf - actual_outcome)^2`,
+  `alpha = 0.15`). O(5) over the fixed bins.
+- `calibration_state() -> CalibrationState` reports
+  `ece = sum_b (n_b / N) * |avg_conf_b - avg_acc_b|` (0.0 when no samples),
+  the Brier EMA, the capability model's action-outcome error EMA, and the
+  sample count.
+
+### Action-outcome tracking (`ACTION_OUTCOME_ERROR`)
+
+- `observe_action_outcome(action_idx, actual_success)` delegates to the
+  composed `AgentCapabilityModel::observe_outcome`, stores the per-trial
+  `ACTION_OUTCOME_ERROR` (`last_action_outcome_error()`), and returns it.
+
+All state is `#[derive(Clone, Copy)]` fixed-size arrays — zero heap
+allocations, every method O(1) (or O(5) over the calibration bins).
+
 ## 7. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):
@@ -319,6 +351,18 @@ Sleep-replay locks (Step 3A, unit tests in
 - `lock4_no_external_mutation_and_capped_effective_confidence` — external
 evidence untouched; `effective_confidence()` capped at 0.70.
 - `matched_false_reverts_replay_support_in_o1` — O(1) revert on contradiction.
+
+Metacognition (Step 4A, unit tests in
+[`metacognitive.rs`](../src/cognition/metacognitive.rs)):
+
+- `well_calibrated_predictions_have_low_ece_and_brier` — calibrated sharp
+  predictions yield ECE < 0.01 and a Brier EMA converging to 0.25; the empty
+  monitor reports a clean zero state.
+- `overconfident_predictions_produce_high_ece` — always predicting 0.95 on a
+  0.10 outcome yields `ece > 0.70` and a Brier EMA > 0.60.
+- `action_outcome_error_tracks_regime_shift` — the composed
+  `AGENT_CAPABILITY_MODEL` error decays on a stationary regime, spikes on a
+  sudden flip, and converges back down after re-adaptation.
 
 L3/L4 headless proof (`phase8_stage1b_headless_1000_steps_l3_l4` in
 [`kartol-daemon.rs`](../src/bin/kartol-daemon.rs)): a deterministic 1000-step

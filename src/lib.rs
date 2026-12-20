@@ -58,6 +58,7 @@ pub use cognition::{
     DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
     RuleProvenance, RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,
     TransitionRule, WorkspaceChannel, WorkspaceFocus,
+    CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS,
 };
 pub use bridge::{
     HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,

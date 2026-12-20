@@ -2,6 +2,7 @@ pub mod contingency;
 pub mod epistemic_bridge;
 pub mod epistemic_prediction;
 pub mod global_workspace;
+pub mod metacognitive;
 pub mod population_encoder;
 
 pub use contingency::{
@@ -22,6 +23,7 @@ pub use global_workspace::{
     AgentCapabilityModel, InternalStateSummary, SpikingGlobalWorkspace, WorkspaceChannel,
     WorkspaceFocus,
 };
+pub use metacognitive::{CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS};
 pub use population_encoder::{
     PopulationEncoder, Sdr2048, DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
 };
