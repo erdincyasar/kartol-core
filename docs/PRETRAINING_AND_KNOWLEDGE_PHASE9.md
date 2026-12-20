@@ -205,3 +205,66 @@ bit-exact deterministic with p99 latency `< 1_000 us` over 1000 runs.
 
 Verification: `cargo test --lib semantic_projector && cargo test --lib
 population_encoder && cargo test --test phase8_baseline`.
+
+---
+
+## Step 2B — Offline pre-training harness (`kartol-train`)
+
+Step 2B adds the offline pre-trainer binary `src/bin/kartol-train.rs`, which
+runs the real simulation stack (ED-ALIF neurons, dentate gate, STDP +
+astrocyte gating, BTSP, neuromodulator bus, epistemic prediction engine,
+episodic buffer, DMN replay consolidation) over a corpus and persists the
+result as a `KRTLCHK2` checkpoint via `save_checkpoint_v2_atomic` — the exact
+format `kartol-daemon --resume` and `load_checkpoint_v2` consume.
+
+### CLI
+
+```
+kartol-train [--events <corpus.jsonl> | --synthetic-curriculum]
+             --out <checkpoint.chk> [--in <prev.chk>]
+             [--epochs N] [--seed S] [--quiet-every K]
+```
+
+- `--events` reads JSONL lines with a `"text"` field and a 384-dimensional
+  `"embedding"` array (short embeddings are rejected). Each item is projected
+  through `SemanticProjector::project_to_snn_top_k` into sensory spike trains.
+- `--synthetic-curriculum` (default when neither input flag is given) builds a
+  deterministic 4-stage × 8-cycle × 16-concept curriculum; each concept maps
+  to fixed sensory neurons (splitmix64 of the seed). The 8-cycle sweep makes
+  every adjacent concept transition recur 7 times, enough for the rule table
+  to cross the `obs_count >= 6` verification threshold.
+- `--in` resumes from an existing checkpoint (loads core + cognitive state,
+  continues training, re-saves atomically).
+- Every `--quiet-every` items the trainer runs a quiet window:
+  `run_dmn_replay_step` + `consolidate_replay_into_rules`, mirroring the
+  daemon's sleep-phase consolidation (Phase 8 locks intact — serotonin is
+  never touched).
+
+### Hot-loop discipline
+
+The per-item dispatch loop is zero-heap: the event queue, DMN scratch buffers
+and timing samples are pre-allocated before the loop. A hard
+`MAX_EVENTS_PER_ITEM = 16` bound caps the feedback cascade per item so the
+step stays O(constant) — measured p99 step latency is well under the 1 ms
+budget in debug builds.
+
+### Metrics (single JSON line on stdout)
+
+`events_processed`, `elapsed_ms`, `events_per_sec`, `rules_len`,
+`verified_rules`, `replay_consolidated`, `mean_weight`, `p99_step_us`,
+`checkpoint_path`.
+
+### Tests
+
+- Unit (`cargo test --bin kartol-train`): curriculum determinism, JSONL
+  parsing (text + 384-D embedding), and a full deterministic run that learns
+  rules with p99 < 1 ms.
+- Integration (`tests/phase9_pretrain.rs`): runs the binary end-to-end and
+  asserts (a) the checkpoint loads into fresh cognitive state with
+  `rules.len > 0` and `dmn.len() > 0`, (b) two same-seed runs produce
+  identical rule counts, (c) a resumed run still produces a loadable
+  checkpoint.
+
+Verification: `cargo test --bin kartol-train && cargo test --test
+phase9_pretrain --test phase8_baseline --test phase8_replay_ablation
+--test persistence_phase3`.
