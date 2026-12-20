@@ -24,8 +24,8 @@ use kartol_core::bridge::{
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, EpistemicPredictionEngine,
     FeatureChunker, InternalStateSummary, MetacognitiveMonitor, RuleTable, SensoryLexicon,
-    SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder, WorkspaceChannel, WorkspaceFocus,
-    DEFAULT_SDR_ACTIVE_BITS,
+    SequencePredictionOrgan, SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder,
+    WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
     consolidate_replay_into_rules, run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace,
@@ -89,6 +89,7 @@ struct Config {
     sandbox_readonly: bool,
     no_desktop_sensory: bool,
     policy_path: Option<PathBuf>,
+    urchin_weights: Option<PathBuf>,
 }
 
 fn parse_args() -> Config {
@@ -111,6 +112,7 @@ fn parse_args() -> Config {
         sandbox_readonly: false,
         no_desktop_sensory: false,
         policy_path: None,
+        urchin_weights: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -210,6 +212,11 @@ fn parse_args() -> Config {
                     cfg.policy_path = Some(PathBuf::from(p));
                 }
             }
+            "--urchin-weights" => {
+                if let Some(p) = args.next() {
+                    cfg.urchin_weights = Some(PathBuf::from(p));
+                }
+            }
             _ => {}
         }
     }
@@ -241,6 +248,7 @@ fn print_usage() {
     println!("  --no-desktop-sensory    X11 pasif masaüstü duyusunu kapat");
     println!("  --sandbox-readonly      LLM araç politikasını salt-okunur yap");
     println!("  --policy <PATH>         policy.conf dosya yolu (varsayılan: ~/.config/kartol/policy.conf)");
+    println!("  --urchin-weights <PATH> URCN1 ağırlık dosyası; verilirse bağımsız URCHIN dizi-tahmin organı yüklenir (varsayılan: kapalı)");
 }
 
 /// Pure predicate: the social-credit timeout timer is armed only when the
@@ -428,6 +436,30 @@ const DMN_TRACE_SPIKE_STRIDE: u64 = 4;
 fn main() -> io::Result<()> {
     install_signal_handlers();
     let cfg = parse_args();
+
+    // Phase 9 Step 3B: optional standalone URCHIN sequence-prediction organ.
+    // When `--urchin-weights` is omitted this stays `None`: zero memory,
+    // zero behavior change. A load failure only warns — never crashes.
+    let mut seq_organ = match &cfg.urchin_weights {
+        Some(path) => match SequencePredictionOrgan::load_urcn1(path) {
+            Ok(organ) => {
+                eprintln!(
+                    "[kartol-daemon] URCHIN sequence organ loaded from {}",
+                    path.display()
+                );
+                Some(organ)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[kartol-daemon] WARNING: could not load URCHIN weights from {}: {} — continuing without sequence prediction",
+                    path.display(),
+                    e
+                );
+                None
+            }
+        },
+        None => None,
+    };
 
     // Output sink: optional file or stdout (wrapped in BufWriter).
     let mut out: BufWriter<Box<dyn Write>> = match &cfg.log_path {
@@ -1141,6 +1173,20 @@ fn main() -> io::Result<()> {
                             epistemic_engine.expect(fid, rule.post_feature, ev.t_us);
                         }
                         last_promoted_feat = Some(fid);
+                        // Phase 9 Step 3B: feed the promoted feature token through
+                        // the optional standalone URCHIN organ. The standalone API
+                        // reports `prediction_error = 0.0`, so the epistemic submit
+                        // below stays dormant until a future weights format carries
+                        // an expected next token. Zero work when the flag is absent.
+                        if let Some(organ) = seq_organ.as_mut() {
+                            let organ_pred = organ.step_token(fid as u32);
+                            if organ_pred.prediction_error > 0.0 {
+                                workspace.submit(
+                                    WorkspaceChannel::EpistemicTransition,
+                                    organ_pred.prediction_error * 0.4,
+                                );
+                            }
+                        }
                     }
                 }
                 // Propagate spike through outgoing synapses (capped to prevent runaway).

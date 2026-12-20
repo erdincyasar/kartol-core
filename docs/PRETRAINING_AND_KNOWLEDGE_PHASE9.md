@@ -333,3 +333,58 @@ p99 < 1_000 us at `vocab_size = 512`),
 
 Verification: `cargo test --lib sequence_organ && cargo test --test
 phase8_baseline --test phase9_pretrain`.
+
+## Step 3B — URCHIN training, URCN1 export, Python↔Rust equivalence, daemon hook
+
+### Tools (`tools/urchin/`)
+
+- **`export_urcn1.py`** — stdlib-only (`struct`, `math`, `json`,
+  `argparse`; no PyTorch needed). Provides:
+  - `write_urcn1(...)` — writes the exact URCN1 byte layout that
+    `SequencePredictionOrgan::load_urcn1` reads;
+  - `reference_step_token(...)` — a pure-Python reference forward pass that
+    mirrors Rust `step_token` arithmetic (f32 rounding via
+    `struct.pack('<f', x)`, identical settle/decode order);
+  - `--make-test-fixture --out-bin <bin> --out-ref <json>` — builds a
+    deterministic `vocab_size=64` Dale-obeying model (seed `0xF17EED`),
+    replays 8 fixed token IDs and writes the binary + expected
+    `{tokens, predicted, spike_counts, confidences}` JSON.
+- **`train_urchin.py`** — self-contained PyTorch trainer (torch imported
+  lazily; runs on Kaggle 2xT4, Colab Pro A100/L4, or a local RTX 4060).
+  Character-level tokenizer; next-character objective; surrogate-gradient
+  BPTT (Sigmoid surrogate, `alpha = 4.0`) through the 8-step lateral
+  settling loop; Dale's Law enforced *structurally* via per-column sign
+  reparameterization (columns `0..102` clamped ≥ 0, `102..128` clamped
+  ≤ 0, zero diagonal — identical to Rust `enforce_dale_law`); AdamW +
+  cosine LR; logs real tokens/s, peak VRAM/RSS and train/val loss per
+  epoch; exports URCN1 directly via `write_urcn1`.
+
+```bash
+# From a knowledge.db built in Step 1A (train/test splits):
+python3 tools/urchin/train_urchin.py --db knowledge.db --epochs 3 --out urchin.bin
+# Or from a plain text corpus:
+python3 tools/urchin/train_urchin.py --text-file corpus.txt --vocab-size 512 --out urchin.bin
+```
+
+### Daemon flag `--urchin-weights <path>` (OFF by default)
+
+`kartol-daemon` gains an optional CLI flag. When omitted, the organ is
+never allocated: **zero memory, zero behavior change**. When provided, the
+daemon loads `SequencePredictionOrgan::load_urcn1` at startup (a load
+failure only prints a stderr warning — never crashes) and feeds each newly
+promoted feature token through `organ.step_token(fid)` inside the cognitive
+cycle, optionally submitting `prediction_error * 0.4` to
+`WorkspaceChannel::EpistemicTransition`. The standalone organ API reports
+`prediction_error = 0.0`, so that submit stays dormant by design.
+
+### Python↔Rust equivalence test
+
+`cargo test --test phase9_urchin_equiv` invokes the stdlib-only fixture
+generator via `python3` into `std::env::temp_dir()`, loads the binary in
+Rust, replays the same token sequence and asserts **100% exact** agreement
+on `predicted_token` and `spike_count`, with `confidence` within `1e-4`.
+CI passes on any machine — PyTorch is never required.
+
+Verification: `cargo test --test phase9_urchin_equiv --test phase9_pretrain
+--test phase8_baseline --test phase8_workspace && cargo test --bin
+kartol-daemon`.

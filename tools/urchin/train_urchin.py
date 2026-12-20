@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""URCHIN sequence-prediction trainer (Phase 9 — Step 3B).
+
+Self-contained PyTorch trainer for the 128-neuron Dale-law LIF recurrent
+layer used by the Rust `SequencePredictionOrgan` (kartol-core). Ready for
+Kaggle 2xT4, Colab Pro A100/L4, or a local RTX 4060 — `torch` is imported
+lazily at runtime so this file can be inspected (and its module-level
+helpers imported) on machines without PyTorch.
+
+Training setup:
+  - Character-level tokenizer built from the corpus (id 0 = unknown).
+  - Next-character prediction: input t_0..t_{n-1}, target t_1..t_n.
+  - Surrogate-gradient BPTT through the multi-step lateral settling loop
+    (Sigmoid surrogate, alpha = 4.0).
+  - Dale's Law enforced STRUCTURALLY during training via a fixed per-column
+    sign reparameterization: source neurons 0..102 (excitatory) can only
+    produce non-negative outgoing weights; 102..128 (inhibitory) only
+    non-positive ones; no self-connections.
+  - AdamW + cosine LR schedule.
+  - Logs real tokens/s, peak VRAM (CUDA) / peak RSS, and train/val loss
+    per epoch, then exports the weights via `write_urcn1` (URCN1 binary,
+    directly readable by `SequencePredictionOrgan::load_urcn1`).
+
+Corpus sources (exactly one required):
+  --text-file <path>   plain UTF-8 text (last 10% held out as validation)
+  --db <knowledge.db>  knowledge.db `chunks` table: split='train' for
+                       training, split='test' for validation
+
+Examples:
+  python3 tools/urchin/train_urchin.py --text-file corpus.txt --epochs 3 \
+      --out urchin.bin
+  python3 tools/urchin/train_urchin.py --db knowledge.db --vocab-size 256 \
+      --epochs 5 --out urchin.bin
+"""
+
+import argparse
+import math
+import os
+import sqlite3
+import sys
+import time
+
+# ---------------------------------------------------------------------------
+# Architecture constants — must match Rust `sequence_organ.rs` / URCN1 layout.
+# ---------------------------------------------------------------------------
+URCHIN_NEURONS = 128
+URCHIN_EXCITATORY = 102          # ~80% excitatory (Dale's Law split)
+SETTLE_STEPS = 8                 # lateral settling steps per token
+ALPHA_EXC = 0.5                  # input drive gain
+ALPHA_REF = 0.9                  # membrane / reset trace decay
+V_TH = 1.0                       # spike threshold
+W_RESET = 0.1                    # spike-after reset + refractory bump
+SURROGATE_ALPHA = 4.0            # Sigmoid surrogate gradient sharpness
+LN2 = math.log(2.0)              # softplus centering constant
+
+
+# ---------------------------------------------------------------------------
+# Corpus loading (stdlib only — safe without torch).
+# ---------------------------------------------------------------------------
+def load_corpus_from_db(db_path):
+    """Read (train_text, val_text) from a knowledge.db `chunks` table."""
+    if not os.path.exists(db_path):
+        raise SystemExit(f"error: database not found: {db_path}")
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "chunks" not in tables:
+            raise SystemExit("error: database has no `chunks` table")
+        train = "\n".join(r[0] for r in conn.execute(
+            "SELECT text FROM chunks WHERE split='train' ORDER BY id"))
+        val = "\n".join(r[0] for r in conn.execute(
+            "SELECT text FROM chunks WHERE split='test' ORDER BY id"))
+    finally:
+        conn.close()
+    if not train.strip():
+        raise SystemExit("error: no `train` split rows found in database")
+    if not val.strip():
+        # Fall back to a deterministic tail slice of train.
+        cut = max(1, int(len(train) * 0.9))
+        val, train = train[cut:], train[:cut]
+    return train, val
+
+
+def load_corpus_from_file(path):
+    """Read (train_text, val_text) from a UTF-8 text file (last 10% = val)."""
+    if not os.path.exists(path):
+        raise SystemExit(f"error: text file not found: {path}")
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    if len(text) < 256:
+        raise SystemExit("error: text file too small to train on")
+    cut = max(1, int(len(text) * 0.9))
+    return text[:cut], text[cut:]
+
+
+class CharTokenizer:
+    """Deterministic character-level tokenizer; id 0 is reserved for unknown."""
+
+    def __init__(self, vocab_size):
+        self.max_id = max(2, vocab_size - 1)
+        self.char_to_id = {}
+
+    def build(self, text):
+        chars = sorted(set(text))[: self.max_id]
+        self.char_to_id = {c: i + 1 for i, c in enumerate(chars)}
+        return len(self.char_to_id) + 1
+
+    def encode(self, text):
+        m = self.char_to_id
+        return [m.get(c, 0) for c in text]
+
+
+# ---------------------------------------------------------------------------
+# Trainer (torch imported lazily inside `train`).
+# ---------------------------------------------------------------------------
+def train(args):
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError:
+        raise SystemExit(
+            "error: PyTorch is required for training "
+            "(pip install torch). The stdlib-only fixture generator "
+            "tools/urchin/export_urcn1.py works without it.")
+
+    from export_urcn1 import write_urcn1  # same directory
+
+    torch.manual_seed(args.seed)
+
+    # ---- corpus -----------------------------------------------------------
+    if args.db:
+        train_text, val_text = load_corpus_from_db(args.db)
+    else:
+        train_text, val_text = load_corpus_from_file(args.text_file)
+
+    tok = CharTokenizer(args.vocab_size)
+    vocab_size = tok.build(train_text)
+    print(f"[urchin] vocab size: {vocab_size} (cap {args.vocab_size})")
+
+    train_ids = torch.tensor(tok.encode(train_text), dtype=torch.long)
+    val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long)
+    print(f"[urchin] train tokens: {len(train_ids)}  val tokens: {len(val_ids)}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[urchin] device: {device}"
+          + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+
+    # ---- model ------------------------------------------------------------
+    class UrchinLIF(torch.nn.Module):
+        """128-neuron Dale-law LIF recurrent layer with surrogate gradients.
+
+        `w_lat_raw` is reparameterized into a strictly Dale-signed matrix:
+        columns 0..102 (excitatory sources) clamped >= 0, columns 102..128
+        (inhibitory sources) clamped <= 0, diagonal forced to zero. This
+        matches the Rust `enforce_dale_law` invariant exactly.
+        """
+
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Parameter(torch.empty(vocab_size, URCHIN_NEURONS))
+            torch.nn.init.normal_(self.embed, std=0.25)
+            self.w_lat_raw = torch.nn.Parameter(
+                torch.randn(URCHIN_NEURONS, URCHIN_NEURONS) * 0.01)
+            self.w_dec = torch.nn.Parameter(
+                torch.randn(vocab_size, URCHIN_NEURONS) * 0.1)
+            self.b_dec = torch.nn.Parameter(torch.zeros(vocab_size))
+            col_sign = torch.where(
+                torch.arange(URCHIN_NEURONS) < URCHIN_EXCITATORY,
+                torch.ones(URCHIN_NEURONS), -torch.ones(URCHIN_NEURONS))
+            self.register_buffer("col_sign", col_sign.unsqueeze(1))  # [128,1]
+            self.register_buffer("off_diag", 1.0 - torch.eye(URCHIN_NEURONS))
+
+        @property
+        def w_lat(self):
+            # [j, i]: weight from source j onto target i (column-major export).
+            return self.w_lat_raw * self.col_sign * self.off_diag
+
+        def forward(self, tokens):
+            """tokens: [B, T] long. Returns mean cross-entropy loss.
+
+            Processes the sequence token-by-token carrying LIF state (the
+            deployment semantics of `step_token`), with full BPTT through
+            the surrogate-gradient settling loop inside each token.
+            """
+            b_sz, seq_len = tokens.shape
+            drive_all = ALPHA_EXC * (F.softplus(self.embed[tokens]) - LN2)  # [B,T,128]
+            v = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
+            vr = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
+            losses = []
+            for t in range(seq_len):
+                drive = drive_all[:, t]
+                spikes = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
+                for _ in range(SETTLE_STEPS):
+                    lat = spikes @ self.w_lat
+                    vr = vr * ALPHA_REF
+                    v = ALPHA_REF * v + drive + lat
+                    over = v - vr - V_TH
+                    spikes = torch.sigmoid(SURROGATE_ALPHA * over)
+                    # Soft spike reset (detached: reset is not a gradient path).
+                    sp = spikes.detach()
+                    v = v - V_TH * sp
+                    vr = vr + W_RESET * sp
+                # Decode from final membrane potentials (matches Rust decode).
+                logits = v @ self.w_dec.t() + self.b_dec
+                losses.append(F.cross_entropy(
+                    logits.reshape(-1, vocab_size), tokens[:, t]))
+            return torch.stack(losses).mean()
+
+    model = UrchinLIF().to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"[urchin] trainable parameters: {n_params:,}")
+
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, args.epochs))
+
+    def run_epoch(ids, train_mode):
+        if train_mode:
+            model.train()
+        else:
+            model.eval()
+        n_batches = max(1, len(ids) // (args.batch_size * args.seq_len))
+        total_loss, total_tokens, t0 = 0.0, 0, time.perf_counter()
+        opt.zero_grad(set_to_none=True)
+        for bi in range(n_batches):
+            chunk = ids[bi * args.batch_size * args.seq_len:
+                        (bi + 1) * args.batch_size * args.seq_len]
+            if len(chunk) < args.batch_size * args.seq_len:
+                break
+            batch = chunk.view(args.batch_size, args.seq_len)
+            if train_mode:
+                loss = model(batch)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+            else:
+                with torch.no_grad():
+                    loss = model(batch)
+            total_loss += loss.item()
+            total_tokens += batch.numel()
+            if (bi + 1) % 10 == 0 or bi + 1 == n_batches:
+                dt = max(1e-9, time.perf_counter() - t0)
+                print(f"  [epoch {bi + 1}/{n_batches}] "
+                      f"loss={total_loss / (bi + 1):.4f} "
+                      f"tokens/s={total_tokens / dt:,.0f}")
+        dt = max(1e-9, time.perf_counter() - t0)
+        return total_loss / n_batches, total_tokens / dt
+
+    # ---- training loop ----------------------------------------------------
+    peak_vram_mb = 0.0
+    for epoch in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
+        train_loss, train_tps = run_epoch(train_ids, True)
+        val_loss, _ = run_epoch(val_ids, False)
+        scheduler.step()
+        if device.type == "cuda":
+            peak_vram_mb = max(peak_vram_mb,
+                               torch.cuda.max_memory_allocated(device) / 2**20)
+        try:
+            import resource
+            peak_rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        except ImportError:
+            peak_rss_mb = 0.0
+        dt = time.perf_counter() - t0
+        print(f"[epoch {epoch}/{args.epochs}] train_loss={train_loss:.4f} "
+              f"val_loss={val_loss:.4f} tokens/s={train_tps:,.0f} "
+              f"time={dt:.1f}s lr={opt.param_groups[0]['lr']:.2e} "
+              f"peak_vram={peak_vram_mb:.0f}MB peak_rss={peak_rss_mb:.0f}MB")
+
+    # ---- Dale's Law check + export -----------------------------------------
+    w = model.w_lat.detach()
+    assert bool((w[:URCHIN_EXCITATORY] >= 0.0).all()), "Dale violation (excitatory)"
+    assert bool((w[URCHIN_EXCITATORY:] <= 0.0).all()), "Dale violation (inhibitory)"
+    assert bool((torch.diag(model.w_lat) == 0.0).all()), "diagonal must be zero"
+
+    w_lat_flat = [float(x) for x in model.w_lat.detach().reshape(-1).tolist()]
+    embed_flat = [float(x) for x in model.embed.detach().reshape(-1).tolist()]
+    w_dec_flat = [float(x) for x in model.w_dec.detach().reshape(-1).tolist()]
+    b_dec_flat = [float(x) for x in model.b_dec.detach().reshape(-1).tolist()]
+    write_urcn1(args.out, vocab_size, SETTLE_STEPS, ALPHA_EXC, ALPHA_REF,
+                V_TH, W_RESET, w_lat_flat, embed_flat, w_dec_flat, b_dec_flat)
+    print(f"[urchin] exported {args.out} "
+          f"(vocab={vocab_size}, neurons={URCHIN_NEURONS}, settle={SETTLE_STEPS})")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--text-file", help="plain UTF-8 training corpus")
+    src.add_argument("--db", help="knowledge.db with `chunks` train/test splits")
+    ap.add_argument("--vocab-size", type=int, default=512,
+                    help="tokenizer vocab cap (default 512)")
+    ap.add_argument("--epochs", type=int, default=3, help="training epochs")
+    ap.add_argument("--out", default="urchin.bin",
+                    help="output URCN1 weights path (default urchin.bin)")
+    ap.add_argument("--seed", type=int, default=1337, help="random seed")
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--seq-len", type=int, default=32,
+                    help="BPTT sequence length in tokens")
+    ap.add_argument("--lr", type=float, default=3e-3, help="peak AdamW LR")
+    args = ap.parse_args()
+    train(args)
+
+
+if __name__ == "__main__":
+    main()
