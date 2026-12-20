@@ -1,3 +1,5 @@
 pub mod room_socket;
 
-pub use room_socket::{default_socket_path, RoomInbound, RoomServer, MAX_PEERS, SOCIAL_CHANNEL};
+pub use room_socket::{
+    default_socket_path, tool_prefixed_summary, RoomInbound, RoomServer, MAX_PEERS, SOCIAL_CHANNEL,
+};

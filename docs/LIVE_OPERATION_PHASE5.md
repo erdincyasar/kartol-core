@@ -57,6 +57,14 @@ Full autonomous mode:
 > decays on the ~160 ms cognitive cycle. A steadily rising `btsp_updates` alongside `mean_mu` is the signature of
 > seconds-scale event binding — e.g., a human reply crediting an utterance the daemon made seconds earlier.
 
+> **Tool-call observability (`tool_calls` + `[tools=N]`):** the `daemon.jsonl` heartbeat now carries a cumulative
+> `tool_calls` field — the total number of tool calls executed by `LlmOrgan` across all completed LLM turns. In
+> addition, when a turn used at least one tool, its `evidence_summary` is prefixed with `[tools=N] ` before being
+> logged to `insights.jsonl` and broadcast to the room (`tool_prefixed_summary`, `src/ipc/room_socket.rs`), so the
+> live log immediately shows whether real tools executed on that turn — no public API changed. On the neurogenesis
+> side, despawned young neurons no longer leak: `reclaim_neuron_synapses` zeroes every incident synapse slot the
+> moment `evaluate_neurogenesis` prunes an immature neuron (see `docs/NEUROPLASTICITY_PHASE7.md`).
+
 > **Sticky VRAM exemption (`ea19b82`):** When `--llm-endpoint` is provided, `HardwareGovernor.regime_b_sticky`
 > is enabled and the ~7.5 GB Regime B VRAM exemption stays fixed for the entire run: because of the shared
 > `llama-server`'s VRAM, the core is not locked back into `Braked` after an LLM response returns.

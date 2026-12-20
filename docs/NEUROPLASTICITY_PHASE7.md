@@ -47,7 +47,7 @@ Reinforced synapses (`|dw| > 0.002`) accumulate a durable metaplasticity lock **
 |---|---|
 | Trigger | `maybe_spawn_neurogenesis`: `prediction_error >= 0.5` **AND** `mean_mu > 0.75` (`MU_NEUROGENESIS_GATE`) → `arena.spawn_neuron(REGION_ASSOCIATIVE, false, false)` (immature) |
 | Immature phase | No outgoing spikes; only accumulates eligibility (`accumulate_eligibility`) |
-| Evaluation | `evaluate_neurogenesis`: `target_eligibility >= 0.1` (`contribution_threshold`) → `set_mature(id, true)`; otherwise `despawn_neuron(id)` back into the free pool |
+| Evaluation | `evaluate_neurogenesis`: `target_eligibility >= 0.1` (`contribution_threshold`) → `set_mature(id, true)`; otherwise `despawn_neuron(id)` back into the free pool (the daemon then reclaims the incident synapses — zero-heap, see below) |
 
 ### Daemon wiring (`src/bin/kartol-daemon.rs`)
 
@@ -55,6 +55,7 @@ Reinforced synapses (`|dw| > 0.002`) accumulate a durable metaplasticity lock **
 - Fixed-size young-neuron queue `young_neurons: [(u32, u64); 8]` — max 8 concurrent young neurons, each with a **10 s** evaluation window (`now_us + 10_000_000`); expired entries are evaluated with swap-remove.
 - A spawn wires the young neuron with 2 incoming sensory synapses (weights `0.5`, delay `1_000 µs`) + 1 outgoing associative synapse (weight `0.4`), then resets `last_epistemic_err = 0.0` (at most one spawn per error burst).
 - Telemetry: `"active_neurons"`, `"mean_weight"`, `"mean_mu"` fields in the `daemon.jsonl` heartbeat.
+- **Zero-leak orphan-synapse reclamation (`reclaim_neuron_synapses`):** `despawn_neuron` only clears the arena bitmasks, so a despawned young neuron would leave its 2 incoming + 1 outgoing synapse slots alive forever. When `evaluate_neurogenesis` returns `false`, the daemon immediately calls the zero-heap `reclaim_neuron_synapses(&mut slabs, young_id)` helper: it clears `alive`/`weights`/`eligibility`/`metaplasticity` of every incident slot, rebuilds the free-slot stack (`rebuild_free_slots_and_count`), and returns the reclaimed count — the fixed slab pool never accumulates orphan edges over long uptimes. Verification: `reclaim_neuron_synapses_frees_all_incident_edges_on_despawn` (`src/bin/kartol-daemon.rs`).
 
 ---
 

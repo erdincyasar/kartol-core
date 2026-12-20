@@ -27,6 +27,21 @@ pub fn default_socket_path() -> PathBuf {
     PathBuf::from(format!("/tmp/kartol-{}/kartol.sock", euid))
 }
 
+/// Prefix an evidence summary with the number of tool calls executed on the
+/// LLM turn, so `insights.jsonl` immediately shows whether real tools ran.
+/// Returns the summary borrowed unchanged when no tools were used; existing
+/// `broadcast_utterance` / `record_insight` signatures stay untouched.
+pub fn tool_prefixed_summary<'a>(
+    summary: &'a str,
+    tool_calls_made: usize,
+) -> std::borrow::Cow<'a, str> {
+    if tool_calls_made > 0 {
+        std::borrow::Cow::Owned(format!("[tools={}] {}", tool_calls_made, summary))
+    } else {
+        std::borrow::Cow::Borrowed(summary)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum RoomInbound {
     PeerEntered,

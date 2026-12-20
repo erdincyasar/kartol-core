@@ -32,7 +32,9 @@ use kartol_core::dmn::episodic_replay::{
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::governor::{HardwareGovernor, SafetyMachine};
 use kartol_core::regime::LlmBackoff;
-use kartol_core::ipc::{default_socket_path, RoomInbound, RoomServer, SOCIAL_CHANNEL};
+use kartol_core::ipc::{
+    default_socket_path, tool_prefixed_summary, RoomInbound, RoomServer, SOCIAL_CHANNEL,
+};
 use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
@@ -312,6 +314,32 @@ fn preserve_curiosity_while_busy(
     llm_busy && peer_just_entered && !braked && worker_available
 }
 
+/// Zero-heap orphan-synapse reclamation for despawned young neurons.
+///
+/// `despawn_neuron` only clears the arena bitmasks and pushes the id back
+/// into the free pool; synapses the young neuron had accumulated (2 incoming
+/// sensory + 1 outgoing associative edges from the neurogenesis trigger)
+/// would stay alive forever, leaking slab slots and wiring dead endpoints
+/// over long uptimes. Clears the live state of every slot incident to
+/// `neuron`, rebuilds the free-slot stack when anything was cleared, and
+/// returns the number of reclaimed slots.
+fn reclaim_neuron_synapses(slabs: &mut SynapseSlabAllocator, neuron: u32) -> usize {
+    let mut reclaimed = 0usize;
+    for s in 0..slabs.capacity {
+        if slabs.alive[s] && (slabs.sources[s] == neuron || slabs.targets[s] == neuron) {
+            slabs.alive[s] = false;
+            slabs.weights[s] = 0.0;
+            slabs.eligibility[s] = 0.0;
+            slabs.metaplasticity[s] = 0.0;
+            reclaimed += 1;
+        }
+    }
+    if reclaimed > 0 {
+        slabs.rebuild_free_slots_and_count();
+    }
+    reclaimed
+}
+
 /// Event window (microseconds) for pending epistemic expectations swept by
 /// [`EpistemicPredictionEngine::step`].
 const EPISTEMIC_EVENT_WINDOW_US: u64 = 2_000_000;
@@ -393,6 +421,8 @@ fn main() -> io::Result<()> {
     // Phase 7B: behavioral timescale synaptic plasticity (BTSP) state.
     let btsp = BtspRule::default();
     let mut btsp_updates_acc: u64 = 0;
+    // Cumulative tool-call counter surfaced in the daemon.jsonl heartbeat.
+    let mut tool_calls_acc: u64 = 0;
     // Young-neuron evaluation queue: (neuron id, deadline_us). Max 8 concurrent
     // young neurons; each gets a 10 s evaluation window before maturing or
     // being despawned.
@@ -847,6 +877,8 @@ fn main() -> io::Result<()> {
                 inflight_had_human_msg = false;
                 if let LlmOutcome::Completed(v) = resp.outcome {
                     llm_backoff.record_success();
+                    // Cumulative tool-call telemetry for the heartbeat line.
+                    tool_calls_acc += v.tool_calls_made as u64;
                     // Summon delivered: drop the retry-once safety copy.
                     inflight_human_msg = None;
                     human_msg_retried = false;
@@ -863,6 +895,9 @@ fn main() -> io::Result<()> {
                             0.05,
                         );
                     }
+                    // Surface real tool execution in room/insight telemetry:
+                    // prefix the evidence summary with the tool-call count.
+                    let evidence = tool_prefixed_summary(&v.evidence_summary, v.tool_calls_made);
                     let mut utterance_broadcasted = false;
                     if v.utterance.trim().is_empty() {
                         // Silent endogenous observation: log to insights.jsonl
@@ -872,7 +907,7 @@ fn main() -> io::Result<()> {
                                 now_us / 1_000,
                                 v.verdict.as_str(),
                                 v.confidence,
-                                &v.evidence_summary,
+                                &evidence,
                             );
                         }
                     } else {
@@ -889,7 +924,7 @@ fn main() -> io::Result<()> {
                                     v.verdict.as_str(),
                                     v.confidence,
                                     &clean,
-                                    &v.evidence_summary,
+                                    &evidence,
                                 );
                                 utterance_broadcasted = true;
                             }
@@ -1145,7 +1180,13 @@ fn main() -> io::Result<()> {
             while yi < young_count {
                 let (young_id, deadline_us) = young_neurons[yi];
                 if now_us >= deadline_us {
-                    let _ = stdp.evaluate_neurogenesis(&mut arena, &slabs, young_id);
+                    let matured = stdp.evaluate_neurogenesis(&mut arena, &slabs, young_id);
+                    if !matured {
+                        // Despawns only clear the arena bitmasks; reclaim the
+                        // incident synapses immediately so the slab pool never
+                        // accumulates orphan edges over long uptimes.
+                        let _ = reclaim_neuron_synapses(&mut slabs, young_id);
+                    }
                     young_count -= 1;
                     young_neurons[yi] = young_neurons[young_count];
                 } else {
@@ -1332,7 +1373,7 @@ fn main() -> io::Result<()> {
 
             let _ = write!(
                 out,
-                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"mean_mu\":{:.3},\"llm_backoff_failures\":{},\"gpu_free_mb\":",
+                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"mean_mu\":{:.3},\"llm_backoff_failures\":{},\"tool_calls\":{},\"gpu_free_mb\":",
                 now_us / 1_000,
                 governor.state,
                 throttle,
@@ -1347,7 +1388,8 @@ fn main() -> io::Result<()> {
                 arena.active_count(),
                 mean_weight,
                 mean_alive_metaplasticity(&slabs),
-                llm_backoff.consecutive_failures
+                llm_backoff.consecutive_failures,
+                tool_calls_acc
             );
             match gpu_metrics {
                 Some(g) => {
@@ -1420,7 +1462,7 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::{
         endogenous_curiosity_ready, endogenous_summon_allowed, intrinsic_curiosity_drive,
-        peer_entered_curiosity_evidence, preserve_curiosity_while_busy,
+        peer_entered_curiosity_evidence, preserve_curiosity_while_busy, reclaim_neuron_synapses,
         should_arm_social_credit_timer, social_timeout_expired, AstrocyteGate,
         mean_alive_metaplasticity, CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN,
         EPISTEMIC_TRANSITION_GAIN, NeuronArena, SynapseSlabAllocator, ThreeFactorStdp,
@@ -1673,5 +1715,42 @@ mod tests {
             .expect("second spawn must also succeed");
         assert!(!stdp.evaluate_neurogenesis(&mut arena, &slabs, weak));
         assert!(!arena.is_active(weak), "weak young neuron returns to the free pool");
+    }
+
+    #[test]
+    fn reclaim_neuron_synapses_frees_all_incident_edges_on_despawn() {
+        // Mirror the daemon wiring: a young neuron gets 2 incoming sensory
+        // synapses + 1 outgoing associative synapse. Without reclamation,
+        // despawn_neuron (which only clears arena bitmasks) would leave all
+        // three slots alive forever, leaking the fixed slab pool.
+        let mut arena = NeuronArena::new(512);
+        let mut slabs = SynapseSlabAllocator::new(64);
+        let stdp = ThreeFactorStdp::default();
+        let young = stdp
+            .maybe_spawn_neurogenesis(&mut arena, 0.6, 0.9)
+            .expect("error burst over the metaplastic gate must spawn a young neuron");
+        assert!(slabs.add_synapse(5, young, 0.5, 1_000).is_some());
+        assert!(slabs.add_synapse(6, young, 0.5, 1_000).is_some());
+        assert!(slabs.add_synapse(young, 64 + (young % 64), 0.4, 1_000).is_some());
+        assert_eq!(slabs.alive_count, 3);
+
+        // No eligibility accumulated: the evaluation despawns the young neuron.
+        assert!(!stdp.evaluate_neurogenesis(&mut arena, &slabs, young));
+        assert!(!arena.is_active(young));
+        // despawn_neuron alone leaks the incident edges: they are still alive.
+        assert_eq!(slabs.alive_count, 3);
+
+        let reclaimed = reclaim_neuron_synapses(&mut slabs, young);
+        assert_eq!(reclaimed, 3);
+        assert_eq!(slabs.alive_count, 0);
+        // No alive slot may reference the despawned neuron anymore.
+        for s in 0..slabs.capacity {
+            if slabs.alive[s] {
+                assert_ne!(slabs.sources[s], young);
+                assert_ne!(slabs.targets[s], young);
+            }
+        }
+        // Reclaimed slots returned to the free pool and are reusable.
+        assert!(slabs.add_synapse(7, 8, 0.5, 1_000).is_some());
     }
 }
