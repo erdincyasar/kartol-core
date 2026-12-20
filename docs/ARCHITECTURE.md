@@ -95,7 +95,7 @@ src/
     ├── epistemic_prediction.rs   # Phase 6 Faz 3A: zero-heap EpistemicPredictionEngine -> bounded EpistemicSignal (prediction_error/omission/uncertainty/drive) for BG D1/D2; shares the single authoritative RuleTable with epistemic_bridge/KRTLCHK2 (no duplicate rule table — rules are passed in per call)
     └── population_encoder.rs     # Phase 6: zero-heap 2048-bit n-gram FlyHash Sdr2048 (64 active bits) + Top-8 projection to neurons 0..62
 └── bridge/                       # Phase 4.2 (Implemented): Autonomous Organ Tools & 2-Stage HTTP Client
-    ├── tool_broker.rs            # HostToolBroker (ToolPolicy::Autonomous default: read/write/run_command; optional ReadOnlyJailed)
+    ├── tool_broker.rs            # HostToolBroker (ToolPolicy::Autonomous default: read/write/run_command/fetch_url; optional ReadOnlyJailed); concurrent bounded pipe draining (8 KiB/stream) kills >64 KiB run_command deadlocks; fetch_url = http(s)-only direct curl argv, 256 KiB cap
     └── llm_organ.rs              # Pure-Rust TcpStream 2-stage LlmOrgan + non-blocking LlmWorkerHandle
 └── ipc/                          # Phase 4.2 (Implemented): Shared Room Unix Socket
     └── room_socket.rs            # 0600 Unix domain socket RoomServer (SOCIAL_CHANNEL=63) + insights.jsonl

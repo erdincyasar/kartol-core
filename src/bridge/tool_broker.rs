@@ -1,6 +1,6 @@
 //! Host tool broker providing perception and motor effectors (`list_dir`,
 //! `read_file_slice`, `search_code`, `read_telemetry_summary`, `write_file`,
-//! `append_file`, `run_command`).
+//! `append_file`, `run_command`, `fetch_url`).
 //!
 //! Defaults to [`ToolPolicy::Autonomous`] so `kartol-core` operates as a full
 //! autonomous agent bounded only by standard Linux OS user permissions.
@@ -177,7 +177,7 @@ impl HostToolBroker {
                 self.tool_search_code(&rel, &pattern)
             }
             "read_telemetry_summary" => self.telemetry_summary.clone(),
-            "write_file" | "append_file" | "run_command"
+            "write_file" | "append_file" | "run_command" | "fetch_url"
                 if self.policy == ToolPolicy::ReadOnlyJailed =>
             {
                 "error: tool disabled in ReadOnlyJailed mode".to_string()
@@ -218,6 +218,19 @@ impl HostToolBroker {
                     .unwrap_or(15)
                     .clamp(1, 60);
                 self.tool_run_command(&command, &cwd, timeout_secs)
+            }
+            "fetch_url" => {
+                let Some(url) = extract_json_str(args_json, "url") else {
+                    return "error: missing required 'url'".to_string();
+                };
+                let valid = (url.starts_with("http://") || url.starts_with("https://"))
+                    && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+                if !valid {
+                    return "error: invalid url (must start with http:// or https://)".to_string();
+                }
+                let timeout_secs =
+                    extract_json_u64(args_json, "timeout_secs").unwrap_or(10).clamp(1, 20);
+                self.tool_fetch_url(&url, timeout_secs)
             }
             _ => "error: unknown or forbidden tool".to_string(),
         };
@@ -357,6 +370,12 @@ impl HostToolBroker {
             Err(e) => return format!("error: failed to spawn command: {}", e),
         };
 
+        // Drain both pipes concurrently in bounded reader threads BEFORE
+        // waiting: on Linux any command emitting >64 KiB would otherwise fill
+        // the kernel pipe buffer and deadlock `try_wait()` until the timeout.
+        let stdout_reader = child.stdout.take().map(|p| spawn_bounded_reader(p));
+        let stderr_reader = child.stderr.take().map(|p| spawn_bounded_reader(p));
+
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let status = loop {
             match child.try_wait() {
@@ -365,6 +384,12 @@ impl HostToolBroker {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        if let Some(h) = stdout_reader {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_reader {
+                            let _ = h.join();
+                        }
                         return format!("error: command timed out after {}s", timeout_secs);
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -373,18 +398,14 @@ impl HostToolBroker {
             }
         };
 
-        let mut stdout_str = String::new();
-        let mut stderr_str = String::new();
-        if let Some(mut out) = child.stdout.take() {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut out, &mut buf);
-            stdout_str = String::from_utf8_lossy(&buf).into_owned();
-        }
-        if let Some(mut err) = child.stderr.take() {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut err, &mut buf);
-            stderr_str = String::from_utf8_lossy(&buf).into_owned();
-        }
+        let stdout_str = stdout_reader
+            .map(|h| h.join().unwrap_or_default())
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+        let stderr_str = stderr_reader
+            .map(|h| h.join().unwrap_or_default())
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
 
         self.write_or_exec_count = self.write_or_exec_count.saturating_add(1);
         let code = status.code().unwrap_or(-1);
@@ -392,6 +413,74 @@ impl HostToolBroker {
             "exit_code={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
             code,
             truncate_utf8(stdout_str, 4096),
+            truncate_utf8(stderr_str, 2048)
+        )
+    }
+
+    /// Fetch a URL read-only via direct `curl` argv (no shell interpolation),
+    /// bounded by `--max-time`, a 256 KiB `--max-filesize` cap, and the same
+    /// concurrent bounded pipe draining as [`Self::tool_run_command`].
+    fn tool_fetch_url(&mut self, url: &str, timeout_secs: u64) -> String {
+        let mut child = match Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                &timeout_secs.to_string(),
+                "--max-filesize",
+                "262144",
+                "--user-agent",
+                "kartol-core/2.4",
+                url,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return format!("error: failed to spawn curl: {}", e),
+        };
+
+        let stdout_reader = child.stdout.take().map(|p| spawn_bounded_reader(p));
+        let stderr_reader = child.stderr.take().map(|p| spawn_bounded_reader(p));
+
+        // `curl --max-time` already bounds the transfer; allow a small grace
+        // period on top before hard-killing so DNS/TLS setup is not cut short.
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.saturating_add(2));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_reader {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_reader {
+                            let _ = h.join();
+                        }
+                        return format!("error: fetch timed out after {}s", timeout_secs);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return format!("error: wait failed: {}", e),
+            }
+        };
+
+        let stdout_str = stdout_reader
+            .map(|h| h.join().unwrap_or_default())
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+        let stderr_str = stderr_reader
+            .map(|h| h.join().unwrap_or_default())
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+
+        let code = status.code().unwrap_or(-1);
+        format!(
+            "exit_code={}\n--- body ---\n{}\n--- stderr ---\n{}",
+            code,
+            truncate_utf8(stdout_str, MAX_SINGLE_TOOL_BYTES),
             truncate_utf8(stderr_str, 2048)
         )
     }
@@ -503,9 +592,36 @@ pub fn tools_schema_json(policy: ToolPolicy) -> &'static str {
             r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]"#
         }
         ToolPolicy::Autonomous => {
-            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}}]"#
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}}]"#
         }
     }
+}
+
+/// Spawn a lightweight reader thread that drains a child pipe to EOF while
+/// storing at most [`MAX_SINGLE_TOOL_BYTES`] (8 KiB); overflow is discarded
+/// cleanly so memory stays strictly bounded and the kernel pipe buffer never
+/// fills (which would deadlock the parent waiting on the child).
+fn spawn_bounded_reader<T>(mut pipe: T) -> std::thread::JoinHandle<Vec<u8>>
+where
+    T: std::io::Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        loop {
+            match std::io::Read::read(&mut pipe, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_SINGLE_TOOL_BYTES {
+                        let take = n.min(MAX_SINGLE_TOOL_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    })
 }
 
 pub(crate) fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
@@ -643,4 +759,54 @@ fn next_json_key(json: &str, from: usize) -> Option<(String, usize)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broker(policy: ToolPolicy) -> HostToolBroker {
+        HostToolBroker::new_with_policy(
+            std::env::temp_dir().as_path(),
+            "test telemetry".to_string(),
+            policy,
+        )
+        .expect("temp dir broker")
+    }
+
+    #[test]
+    fn run_command_drains_large_stdout_without_deadlock() {
+        let mut b = broker(ToolPolicy::Autonomous);
+        // Emits 128 KiB (> 64 KiB kernel pipe buffer): the old sequential
+        // read-after-wait implementation deadlocked until the timeout kill.
+        let out = b.execute_tool(
+            "run_command",
+            r#"{"command":"head -c 131072 /dev/zero | tr '\\0' 'a'","timeout_secs":5}"#,
+        );
+        assert!(
+            out.starts_with("exit_code=0"),
+            "expected exit_code=0 (no timeout), got: {}",
+            &out[..out.len().min(120)]
+        );
+        assert!(!out.contains("timed out"));
+    }
+
+    #[test]
+    fn fetch_url_rejects_non_http_schemes_and_read_only_mode() {
+        let mut b = broker(ToolPolicy::Autonomous);
+        let err = b.execute_tool("fetch_url", r#"{"url":"file:///etc/passwd"}"#);
+        assert_eq!(err, "error: invalid url (must start with http:// or https://)");
+        let err = b.execute_tool("fetch_url", r#"{"url":"ftp://example.com/x"}"#);
+        assert_eq!(err, "error: invalid url (must start with http:// or https://)");
+
+        let mut jailed = broker(ToolPolicy::ReadOnlyJailed);
+        let err = jailed.execute_tool("fetch_url", r#"{"url":"https://example.com"}"#);
+        assert_eq!(err, "error: tool disabled in ReadOnlyJailed mode");
+    }
+
+    #[test]
+    fn autonomous_schema_contains_fetch_url() {
+        assert!(tools_schema_json(ToolPolicy::Autonomous).contains("\"fetch_url\""));
+        assert!(!tools_schema_json(ToolPolicy::ReadOnlyJailed).contains("fetch_url"));
+    }
 }
