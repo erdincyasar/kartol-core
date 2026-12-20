@@ -11,7 +11,7 @@ Colab Pro — with zero impact on the pure-Rust SNN hot loop.
 | **1A** | Isolated Python sidecar: SQLite FTS5 knowledge builder (`tools/knowledge/`), stdlib-only query CLI, offline tests | ✅ Done (this doc) |
 | **1B** | Read-only `search_knowledge` tool in `tool_broker` invoking the query CLI (zero new crates, 0 MB VRAM) | ✅ Done |
 | **1C** | Hybrid search: FTS5 BM25 + 384D semantic cosine fused via RRF; `--lang`/`--source` filters; broker `lang` param | ✅ Done |
-| **2** | Offline SNN pretraining on the exported `train_events.jsonl` stream | Planned |
+| **2** | Offline SNN pretraining on the exported `train_events.jsonl` stream (Step 2A: zero-heap 384D→`Sdr2048` `SemanticProjector` ✅ Done) | In progress |
 | **3** | Live retrieval integration: daemon queries `knowledge.db` at cold-path only | Planned |
 | **4** | Evaluation & ablation harness (retrieval quality, latency, VRAM budget) | Planned |
 
@@ -171,3 +171,37 @@ Behavior contract:
 
 The tool list in `llm_organ.rs` system prompts mentions `search_knowledge`
 for both policies so the model knows it can query the knowledge base.
+## Step 2A — Zero-Heap 384D→`Sdr2048` Semantic Projector
+
+`src/cognition/semantic_projector.rs` adds a deterministic, locality-sensitive
+projection of dense 384D multilingual embeddings (`EMBEDDING_DIM = 384`) into
+the existing `Sdr2048` sparse distributed representation, giving the SNN
+sensory populations a cross-lingual semantic input channel that is fully
+independent of `PopulationEncoder`'s character n-gram FlyHash behavior (which
+is untouched).
+
+Design (zero heap — `#[derive(Clone, Copy)]`, stack-only buffers, no
+`Vec`/`Box`/`String`, no new crates):
+
+- **Sparse signed random projection**: each of the `SDR_BITS = 2048` output
+  units sums `FAN_IN = 16` deterministic `(input_idx, sign)` taps generated
+  on-the-fly from a splitmix64 hash of `(seed, bit_idx, tap)` — no stored
+  projection matrix, zero memory overhead.
+- **Stack-only WTA**: an 8 KiB `scores: [f32; 2048]` array plus a bounded
+  top-`active_bits` selection (descending sorted insertion, ties → lower
+  index); `popcount()` is always exactly `active_bits`.
+- `SemanticProjector::new(seed, active_bits)` clamps to
+  `MIN_SDR_ACTIVE_BITS..=MAX_SDR_ACTIVE_BITS`; `default_projector()` uses
+  seed `0x4B41_5254_4F4C_3902` and `DEFAULT_SDR_ACTIVE_BITS = 64`.
+- `project_384(&[f32; 384]) -> Sdr2048`, `project_slice(&[f32])` (wraps/pads
+  safely for non-384 lengths), and `project_to_snn_top_k` (delegates to
+  `PopulationEncoder::project_to_snn_top_k`) round out the API. Re-exported
+  from `src/cognition/mod.rs` and `src/lib.rs`.
+
+Locality guarantee (unit-tested offline): cosine-similar embeddings (e.g. a
+"translation" pair `v_tr = v_en + small noise`) yield `jaccard > 0.45` SDR
+overlap, while unrelated/opposite embeddings stay below `0.10`; projection is
+bit-exact deterministic with p99 latency `< 1_000 us` over 1000 runs.
+
+Verification: `cargo test --lib semantic_projector && cargo test --lib
+population_encoder && cargo test --test phase8_baseline`.

@@ -59,6 +59,7 @@ pub use cognition::{
     RuleProvenance, RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,
     TransitionRule, WorkspaceChannel, WorkspaceFocus,
     CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS,
+    SemanticProjector, EMBEDDING_DIM,
 };
 pub use bridge::{
     HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,

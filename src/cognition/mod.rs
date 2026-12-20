@@ -4,6 +4,7 @@ pub mod epistemic_prediction;
 pub mod global_workspace;
 pub mod metacognitive;
 pub mod population_encoder;
+pub mod semantic_projector;
 
 pub use contingency::{
     ActionKind, ChannelStats, ContingencyProfile, ContingencyTracker, SensoryLexicon,
@@ -27,3 +28,4 @@ pub use metacognitive::{CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS
 pub use population_encoder::{
     PopulationEncoder, Sdr2048, DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
 };
+pub use semantic_projector::{SemanticProjector, EMBEDDING_DIM};
