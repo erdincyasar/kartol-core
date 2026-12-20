@@ -134,3 +134,10 @@ If the daemon crashes and is restarted, add `--resume` with the same `--checkpoi
 - `tests/regime_phase3.rs` — RTX 4060 VRAM handover (`0 MiB` delta, `0` zombies).
 - `tests/live_organ_phase5.rs` — live `llama-server` parser resilience + `kartol-room` REPL/auto-reconnect.
 - `tests/policy_discovery_phase5.rs` — pure-Rust `policy.conf` restrictions, empty `--watch` endogenous + social discovery, and persistent external `--llm-endpoint` VRAM exemption (3 tests; full suite total: 46 tests).
+
+---
+
+## llama-server tool-call compatibility (Task 8 fix)
+
+- `parse_tool_calls` (`src/bridge/llm_organ.rs`) now scans **all** `"tool_calls"` key occurrences and accepts only the one whose value starts with `[`. Real `llama-server` responses place `"finish_reason":"tool_calls"` **before** the actual `"tool_calls":[...]` array; the old single-`find` parser matched that value, saw `"index":0` instead of `[`, and silently returned zero tool calls. Regression test: `parse_tool_calls_skips_finish_reason_tool_calls` (exact wire payload).
+- `format_assistant_tool_calls_msg` emits `"content":""` instead of `"content":null` so strict Jinja chat templates (e.g. `qwen4_sharp.jinja`) never fail with HTTP 400 on null assistant content during multi-step tool rounds.

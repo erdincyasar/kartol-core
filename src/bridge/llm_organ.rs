@@ -906,6 +906,20 @@ mod tests {
         let marker = "HUMAN_IN_ROOM=";
         assert!(stage_a[human_pos..].starts_with(&format!("{}ls -la calistir", marker)));
     }
+
+    /// Regression: llama-server emits `"finish_reason":"tool_calls"` BEFORE
+    /// the real `"tool_calls":[...]` array. The parser must skip occurrences
+    /// whose value is not a JSON array and still extract every real call.
+    #[test]
+    fn parse_tool_calls_skips_finish_reason_tool_calls() {
+        // Exact wire payload shape from a real llama-server response.
+        let resp = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"<think></think>\",\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"ls -la\\\"}\"},\"id\":\"bVy32a9JxB4cO835VmSDVC3rqrMbakqH\"}]}}]}";
+        let calls = super::parse_tool_calls(resp);
+        assert_eq!(calls.len(), 1, "finish_reason value must not shadow the real tool_calls array");
+        assert_eq!(calls[0].id, "bVy32a9JxB4cO835VmSDVC3rqrMbakqH");
+        assert_eq!(calls[0].name, "run_command");
+        assert_eq!(calls[0].arguments, "{\"command\":\"ls -la\"}");
+    }
 }
 
 /// Pure-Rust HTTP/1.1 `POST /v1/chat/completions` over `std::net::TcpStream`.
@@ -1092,7 +1106,10 @@ struct ParsedToolCall {
 }
 
 fn format_assistant_tool_calls_msg(calls: &[ParsedToolCall]) -> String {
-    let mut out = String::from("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[");
+    // `"content":""` (never `null`) so strict Jinja chat templates (e.g.
+    // `qwen4_sharp.jinja`) do not fail with HTTP 400 on null assistant
+    // content during multi-step tool rounds.
+    let mut out = String::from("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[");
     for (idx, tc) in calls.iter().enumerate() {
         if idx > 0 {
             out.push(',');
@@ -1146,19 +1163,30 @@ fn build_stage_b_body(model: &str, messages: &[String]) -> String {
 }
 
 fn parse_tool_calls(resp_json: &str) -> Vec<ParsedToolCall> {
-    let Some(tc_key_pos) = resp_json.find("\"tool_calls\"") else {
-        return Vec::new();
-    };
-    let rest = &resp_json[tc_key_pos + "\"tool_calls\"".len()..];
-    let Some(colon) = rest.find(':') else {
-        return Vec::new();
-    };
-    let after_colon = rest[colon + 1..].trim_start();
-    if !after_colon.starts_with('[') {
-        return Vec::new();
-    }
-    let Some(arr_slice) = extract_balanced(after_colon, '[', ']') else {
-        return Vec::new();
+    // Real llama-server responses place `"finish_reason":"tool_calls"` BEFORE
+    // the actual `"tool_calls":[...]` array, so a single `find` would match
+    // that key's VALUE and silently drop every tool call. Scan ALL occurrences
+    // of the key and accept only one whose value starts with `[`.
+    const KEY: &str = "\"tool_calls\"";
+    let mut search_from = 0usize;
+    let arr_slice = loop {
+        let Some(rel) = resp_json[search_from..].find(KEY) else {
+            return Vec::new();
+        };
+        let abs = search_from + rel + KEY.len();
+        search_from = abs;
+        let rest = resp_json[abs..].trim_start();
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let after_colon = after_colon.trim_start();
+        if !after_colon.starts_with('[') {
+            continue;
+        }
+        let Some(arr_slice) = extract_balanced(after_colon, '[', ']') else {
+            return Vec::new();
+        };
+        break arr_slice;
     };
 
     let mut out = Vec::new();
