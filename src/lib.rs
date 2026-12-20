@@ -60,6 +60,7 @@ pub use cognition::{
     TransitionRule, WorkspaceChannel, WorkspaceFocus,
     CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS,
     SemanticProjector, EMBEDDING_DIM,
+    SequencePrediction, SequencePredictionOrgan, URCHIN_NEURONS,
 };
 pub use bridge::{
     HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,

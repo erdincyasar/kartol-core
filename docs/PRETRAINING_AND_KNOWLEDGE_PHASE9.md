@@ -268,3 +268,68 @@ budget in debug builds.
 Verification: `cargo test --bin kartol-train && cargo test --test
 phase9_pretrain --test phase8_baseline --test phase8_replay_ablation
 --test persistence_phase3`.
+## Step 3A — Standalone URCHIN sequence prediction organ
+
+Step 3A adds `src/cognition/sequence_organ.rs`: an optional, standalone,
+zero-heap URCHIN-style `SequencePredictionOrgan`. It is deliberately
+self-contained and does NOT touch the existing ALIF `NeuronArena` pool or
+`kartol-daemon.rs`.
+
+### Model
+
+- 128 LIF neurons (`URCHIN_NEURONS = 128`), Dale's Law split: neurons
+  `0..URCHIN_EXCITATORY` (102, ~80%) are excitatory, `102..128` inhibitory.
+- Dale-signed lateral matrix `w_lat` (fixed `[f32; 128 * 128]`, column-major
+  so each source neuron's outgoing weights are one contiguous block):
+  columns `0..102` are `>= 0.0`, columns `102..128` are `<= 0.0`;
+  `enforce_dale_law()` clamps any drift.
+- Per token: softplus-clamped input drive
+  (`alpha_exc * (ln(1 + e^x) - ln 2)`), then `URCHIN_SETTLE_STEPS = 8`
+  lateral settling steps. Spikes are binary and zero-skip; each active
+  source neuron contributes its weight row directly. Heaviside spike rule:
+  `v_exc - v_res >= v_th` (soft reset `v_th`, adaptation increment
+  `w_reset`, leak `alpha_ref`).
+- Decode: two-pass argmax + softmax over `vocab_size` on the stack — no
+  logit `Vec` is ever allocated. Returns `SequencePrediction {
+  predicted_token, confidence, spike_count, prediction_error }`
+  (`prediction_error` is `0.0` for the standalone API since the actual next
+  token is unknown).
+
+### Zero-heap discipline
+
+All runtime state (`v_exc`, `v_res`, `spikes`, settling scratch) is
+fixed-size stack arrays `[f32; 128]`. Heap (`Vec`) exists only in the
+loaded-once weight tables (`embed`, `w_dec`, `b_dec`) at construction or
+`load_urcn1`. `step_token` allocates nothing. Measured p99 step latency at
+`vocab_size = 512` is well under the 1 ms budget in debug builds.
+
+### URCN1 binary format
+
+Little-endian, no dependencies:
+
+```
+[u8; 8]   magic "URCN1\0\0\0"
+u32       vocab_size
+u32       n_neurons (must be 128)
+u32       settle_steps
+f32       alpha_exc, alpha_ref, v_th, w_reset
+f32[]     w_lat   (128 * 128, column-major)
+f32[]     embed   (vocab_size * 128, row-major)
+f32[]     w_dec   (vocab_size * 128, row-major)
+f32[]     b_dec   (vocab_size)
+```
+
+`save_urcn1` / `load_urcn1` round-trip bit-exactly; the loader validates
+magic, neuron count, vocabulary size and buffer length.
+
+### Tests
+
+`cargo test --lib sequence_organ`:
+`dale_law_signs_are_strictly_enforced`,
+`urcn1_binary_roundtrip_matches_exact_inference`,
+`step_token_is_deterministic_and_fast` (bit-identical reset replay +
+p99 < 1_000 us at `vocab_size = 512`),
+`softplus_is_stable_for_extreme_inputs`.
+
+Verification: `cargo test --lib sequence_organ && cargo test --test
+phase8_baseline --test phase9_pretrain`.
