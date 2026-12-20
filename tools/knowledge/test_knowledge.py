@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Phase 9 Step 1A — offline unittest suite for the knowledge sidecar.
+
+Runs completely offline (no internet, no pip installs). Uses only stdlib.
+
+Run:  python3 -m unittest tools/knowledge/test_knowledge.py -v
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUILD = os.path.join(HERE, "build_knowledge.py")
+QUERY = os.path.join(HERE, "query_knowledge.py")
+
+PY = sys.executable or "python3"
+
+TR_TEXT = (
+    "# Türkçe Doküman\n\n"
+    "Kartol çekirdeği, saf Rust ile yazılmış olay güdümlü bir bilişsel "
+    "sistemdir. Bu belge, Türkçe dilinde bilgi tabanı altyapısını test "
+    "etmek için kullanılır. Sinir ağı eğitiminde çok dilli veri çok "
+    "önemlidir ve bu corpus tam olarak bu amaç için hazırlanmıştır.\n\n"
+    "Bilgi tabanı sorgulama aracı yalnızca standart kütüphane kullanır."
+)
+
+EN_TEXT = (
+    "# English Document\n\n"
+    "The Kartol core is an event-driven cognitive system written in pure "
+    "Rust. This document exists to verify that the knowledge base ingests "
+    "English markdown files correctly. Multilingual training data is "
+    "essential for a robust offline SNN pipeline.\n\n"
+    "The query tool uses only the Python standard library, so no heavy "
+    "machine-learning packages are required at query time."
+)
+
+
+def run_build(local_dir: str, db_path: str, extra=()) -> subprocess.CompletedProcess:
+    cmd = [PY, BUILD, "--db", db_path, "--local-dir", local_dir, *extra]
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+
+class KnowledgeBuildTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.corpus = os.path.join(self.tmp, "corpus")
+        os.makedirs(self.corpus)
+        with open(os.path.join(self.corpus, "turkish.md"), "w", encoding="utf-8") as fh:
+            fh.write(TR_TEXT)
+        with open(os.path.join(self.corpus, "english.txt"), "w", encoding="utf-8") as fh:
+            fh.write(EN_TEXT)
+        self.db1 = os.path.join(self.tmp, "kb1.db")
+        self.db2 = os.path.join(self.tmp, "kb2.db")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    # 1. Deterministic ingestion & SHA-256 deduplication.
+    def test_ingest_and_dedup(self):
+        r = run_build(self.corpus, self.db1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("docs inserted:      2", r.stdout)
+
+        conn = sqlite3.connect(self.db1)
+        docs = conn.execute("SELECT source, lang FROM documents ORDER BY id").fetchall()
+        conn.close()
+        self.assertEqual(len(docs), 2)
+        langs = {os.path.basename(s): l for s, l in docs}
+        self.assertEqual(langs["turkish.md"], "tr")
+        self.assertEqual(langs["english.txt"], "en")
+
+        # Re-ingesting the same corpus into a fresh DB must skip duplicates.
+        r2 = run_build(self.corpus, self.db1)  # same DB: everything is a duplicate
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("docs inserted:      0", r2.stdout)
+        self.assertIn("dedup skipped:      2", r2.stdout)
+
+    # 2. Document-level train/test split reproducibility with fixed seed.
+    def test_split_reproducible(self):
+        r1 = run_build(self.corpus, self.db1)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = run_build(self.corpus, self.db2)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        def splits(db):
+            conn = sqlite3.connect(db)
+            rows = conn.execute(
+                "SELECT d.source, c.chunk_idx, c.split "
+                "FROM chunks c JOIN documents d ON d.id=c.doc_id "
+                "ORDER BY d.source, c.chunk_idx"
+            ).fetchall()
+            conn.close()
+            return rows
+
+        self.assertEqual(splits(self.db1), splits(self.db2))
+        # Every chunk of a document must share the same split (no leakage).
+        conn = sqlite3.connect(self.db1)
+        bad = conn.execute(
+            "SELECT doc_id FROM chunks GROUP BY doc_id "
+            "HAVING COUNT(DISTINCT split) > 1"
+        ).fetchall()
+        conn.close()
+        self.assertEqual(bad, [])
+
+    # 3. FTS5 search returns relevant TR and EN snippets (incl. punctuation queries).
+    def test_fts_search(self):
+        r = run_build(self.corpus, self.db1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1, "--query", "bilişsel sistem"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("lang=tr", out.stdout)
+
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1, "--query", "cognitive Rust system"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("lang=en", out.stdout)
+
+        # Punctuation-heavy query must not raise sqlite3.OperationalError.
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1,
+             "--query", 'Rust! (pure) -- "event-driven"? *AND* NOT :'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+
+        # Empty result path exits 0 with the documented message.
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1, "--query", "zzzqqxx-no-such-term"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("no matching knowledge chunks", out.stdout)
+
+    # 4. --export-events writes valid JSONL with required fields.
+    def test_export_events(self):
+        events_path = os.path.join(self.tmp, "train_events.jsonl")
+        r = run_build(self.corpus, self.db1,
+                      extra=["--export-events", events_path, "--seed", "7"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(events_path))
+
+        conn = sqlite3.connect(self.db1)
+        train_count = conn.execute(
+            "SELECT COUNT(*) FROM chunks WHERE split='train'"
+        ).fetchone()[0]
+        conn.close()
+
+        with open(events_path, encoding="utf-8") as fh:
+            lines = [ln for ln in fh if ln.strip()]
+        self.assertEqual(len(lines), train_count)
+        for ln in lines:
+            ev = json.loads(ln)  # must be valid JSON
+            for key in ("doc_id", "chunk_idx", "lang", "source", "text"):
+                self.assertIn(key, ev)
+            self.assertIsInstance(ev["chunk_idx"], int)
+            self.assertIn(ev["lang"], ("tr", "en"))
+
+    # 5. Query CLI clamps limit and handles a missing DB gracefully.
+    def test_query_cli_robustness(self):
+        run_build(self.corpus, self.db1)
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1, "--query", "Kartol", "--limit", "99"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        n_lines = len([ln for ln in out.stdout.splitlines() if ln.startswith("[")])
+        self.assertLessEqual(n_lines, 10)
+
+        missing = os.path.join(self.tmp, "nope.db")
+        out = subprocess.run(
+            [PY, QUERY, "--db", missing, "--query", "anything"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("not initialized", out.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
