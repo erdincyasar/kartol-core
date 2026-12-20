@@ -338,6 +338,23 @@ impl LlmOrgan {
         }
 
         // ---- Stage B: enable_thinking=false + strict json_schema verdict ----
+        // Universal closing-"user" invariant: Qwen4 Jinja templates in
+        // llama-server reject a conversation that does not END on a "user"
+        // turn (HTTP 400). The text-only path above already pushed the
+        // closing turn, but a Stage A that exits after tool rounds (steps
+        // exhausted or wall timeout) leaves the list on "assistant"/"tool".
+        // Guarantee the first-person packaging turn here so BOTH exits are
+        // template-legal, without duplicating an existing user turn.
+        let ends_with_user = messages
+            .last()
+            .map(|m| m.starts_with("{\"role\":\"user\","))
+            .unwrap_or(false);
+        if !ends_with_user {
+            messages.push(format_role_msg(
+                "user",
+                "Now package YOUR own response as Kartol (first-person Turkish) using any tool outputs above into ONLY the strict JSON object (verdict, confidence, utterance, evidence_summary). Never refer to yourself as 'the agent' or critique yourself in the third person.",
+            ));
+        }
         let stage_b_body = build_stage_b_body(&self.config.model, &messages);
         let resp_b = match post_chat_completions(
             &self.config.endpoint,
@@ -370,7 +387,7 @@ impl LlmOrgan {
             .clamp(0.0, 1.0);
         let utterance = truncate_utf8(
             extract_json_str(json_slice, "utterance").unwrap_or_default(),
-            1024,
+            2048,
         );
         // Human-reply safety net: when a human spoke this session but Stage B
         // returned an empty/degenerate utterance, fall back to the raw Stage A
@@ -381,7 +398,7 @@ impl LlmOrgan {
             if let Some(fallback) = stage_a_fallback.as_deref() {
                 let clean = sanitize_room_utterance(fallback);
                 if !clean.is_empty() {
-                    utterance = truncate_utf8(clean, 1024);
+                    utterance = truncate_utf8(clean, 2048);
                 }
             }
         }
@@ -642,8 +659,8 @@ fn is_degenerate_text(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_stage_a_body, sanitize_room_utterance, system_prompt_for, INNER_THOUGHTS_CAP,
-        LlmConfig, LlmOrgan,
+        build_stage_a_body, build_stage_b_body, post_chat_completions,
+        sanitize_room_utterance, system_prompt_for, INNER_THOUGHTS_CAP, LlmConfig, LlmOrgan,
     };
     use crate::bridge::tool_broker::ToolPolicy;
     use std::time::Duration;
@@ -920,6 +937,116 @@ mod tests {
         assert_eq!(calls[0].name, "run_command");
         assert_eq!(calls[0].arguments, "{\"command\":\"ls -la\"}");
     }
+
+    /// When Stage A exhausts `max_tool_steps` still holding tool calls, the
+    /// message list ends on a `"tool"` result. The Stage B payload must still
+    /// close with the first-person `"user"` packaging turn (Qwen4 templates
+    /// reject trailing assistant/tool turns with HTTP 400).
+    #[test]
+    fn stage_b_closes_with_user_turn_after_tool_calls_exhaust_steps() {
+        use super::LlmOutcome;
+
+        // Stage A: one tool call (read_telemetry_summary is always available).
+        let stage_a_resp = "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"read_telemetry_summary\",\"arguments\":\"{}\"},\"id\":\"call_1\"}]}}]}";
+        // Stage B: a valid strict verdict so run_session completes.
+        let stage_b_resp = "{\"choices\":[{\"message\":{\"content\":\"{\\\"verdict\\\":\\\"INCONCLUSIVE\\\",\\\"confidence\\\":0.5,\\\"utterance\\\":\\\"\\\",\\\"evidence_summary\\\":\\\"mock\\\"}\"}}]}";
+
+        let (port, server) =
+            spawn_mock_server(vec![stage_a_resp.to_string(), stage_b_resp.to_string()]);
+
+        let mut organ = LlmOrgan::new({
+            let mut config = LlmConfig::default();
+            config.endpoint = format!("127.0.0.1:{}", port);
+            config.http_timeout = Duration::from_secs(5);
+            config.max_tool_steps = 1;
+            config
+        });
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut broker =
+            crate::bridge::tool_broker::HostToolBroker::new(&cwd, String::new()).expect("broker");
+
+        let outcome = organ.run_session(&mut broker, "{\"t_us\":0}", None);
+        assert!(matches!(outcome, LlmOutcome::Completed(_)), "outcome: {:?}", outcome);
+
+        let bodies = server.join().expect("mock server thread").expect("server io");
+        assert_eq!(bodies.len(), 2, "expected exactly Stage A + Stage B requests");
+        let stage_b = &bodies[1];
+
+        // The tool result must ride along, and the LAST message in the payload
+        // must be the closing user turn — no assistant/tool role after it.
+        let tool_pos = stage_b
+            .rfind("\"role\":\"tool\"")
+            .expect("tool result present in Stage B payload");
+        let closing = "\"role\":\"user\",\"content\":\"Now package YOUR own response as Kartol (first-person Turkish) using any tool outputs above";
+        let closing_pos = stage_b.rfind(closing).expect("closing user turn present");
+        assert!(
+            tool_pos < closing_pos,
+            "closing user turn must come AFTER the tool result"
+        );
+        for role in ["\"role\":\"assistant\"", "\"role\":\"tool\""] {
+            if let Some(pos) = stage_b.rfind(role) {
+                assert!(
+                    pos < closing_pos,
+                    "Stage B payload must not end on {} (HTTP 400 for Qwen4 templates)",
+                    role
+                );
+            }
+        }
+    }
+
+    /// Stage B must request 1024 tokens so multi-sentence Turkish verdicts
+    /// are not truncated mid-word (was 512).
+    #[test]
+    fn stage_b_body_uses_1024_max_tokens() {
+        let body = build_stage_b_body("qwen4-test", &[]);
+        assert!(body.contains("\"max_tokens\":1024"));
+        assert!(!body.contains("\"max_tokens\":512"));
+    }
+
+    /// Non-200 responses must carry up to 240 bytes of the (trimmed,
+    /// chunk-decoded) error body so daemon.err.log shows llama-server's exact
+    /// JSON rejection message instead of just the status line.
+    #[test]
+    fn post_chat_completions_includes_http_400_body_in_error() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock port");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // Drain the request up to the header separator.
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 {
+                raw.push(byte[0]);
+                if raw.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = "{\"error\":\"bad template\"}";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let err = post_chat_completions(
+            &format!("127.0.0.1:{}", port),
+            "{}",
+            Duration::from_secs(5),
+            None,
+        )
+        .expect_err("HTTP 400 must be an error");
+        let msg = err.to_string();
+        server.join().expect("server thread");
+
+        assert!(msg.contains("400"), "status in error: {}", msg);
+        assert!(msg.contains("bad template"), "body snippet in error: {}", msg);
+    }
 }
 
 /// Pure-Rust HTTP/1.1 `POST /v1/chat/completions` over `std::net::TcpStream`.
@@ -1011,10 +1138,30 @@ pub fn post_chat_completions(
             .skip(2)
             .collect::<Vec<_>>()
             .join(" ");
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("HTTP {} {}", status_code, truncate_utf8(reason, 80)),
-        ));
+        // Surface llama-server's exact rejection payload: up to 240 bytes of
+        // the trimmed error body (chunk-decoded when advertised) ride in the
+        // error string so daemon.err.log shows WHY the request failed,
+        // not just the bare status line.
+        let err_is_chunked = header_str
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked");
+        let err_body_bytes = if err_is_chunked {
+            decode_chunked(body_bytes).unwrap_or_else(|_| body_bytes.to_vec())
+        } else {
+            body_bytes.to_vec()
+        };
+        let err_body = truncate_utf8(String::from_utf8_lossy(&err_body_bytes).trim().to_string(), 240);
+        let msg = if err_body.is_empty() {
+            format!("HTTP {} {}", status_code, truncate_utf8(reason, 80))
+        } else {
+            format!(
+                "HTTP {} {}: {}",
+                status_code,
+                truncate_utf8(reason, 80),
+                err_body
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::Other, msg));
     }
 
     let is_chunked = header_str
@@ -1157,7 +1304,7 @@ fn build_stage_b_body(model: &str, messages: &[String]) -> String {
         out.push_str(m);
     }
     out.push_str(
-        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":512,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
+        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
     );
     out
 }
