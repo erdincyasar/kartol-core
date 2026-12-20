@@ -85,7 +85,47 @@ High 5-HT (calm, verified predictability) lowers impulsive exploration; low
 `0.05 + intrinsic_curiosity_drive` otherwise) is untouched — can never be
 starved by the modulator stack.
 
-## 4. Verification
+## 4. Zero-heap global workspace layer (Step 2A)
+
+`src/cognition/global_workspace.rs` adds three `Clone + Copy`, fixed-array-only
+structures — no `Vec`/`String`, no allocation, all O(1):
+
+- **`SpikingGlobalWorkspace`** (`WORKSPACE_FOCUS`) — a fixed 4-slot
+  Winner-Take-All competitive global access layer over
+  `WorkspaceChannel { Social, EpistemicTransition, OmissionSweep, DmnReplay }`:
+  - `submit(channel, salience)` accumulates salience per slot, clamped to
+    `[0.0, 2.2]`.
+  - `compete_and_broadcast()` runs one competition cycle: the highest slot is
+    the winner; if it reaches `ignition_threshold` (default `0.15`) the focus
+    is `active`, losing slots are laterally suppressed by `*= 1 - inhibition`
+    (default `0.35`), then every slot decays by `*= decay` (default `0.90`).
+    Below threshold, only the per-cycle decay applies and the focus stays
+    inactive.
+  - `WorkspaceFocus { winner, salience, margin, active }` reports the result;
+    `margin` is the winning minus second-highest salience (competition
+    clarity). `last_focus()`, `slots()`, and `clear()` round out the API.
+
+- **`InternalStateSummary`** (`INTERNAL_STATE`) — a zero-heap snapshot of
+  instant cognitive state: the four bus channels (DA, NE, ACh, 5-HT),
+  `surprise_z`, `epistemic_err`, and the current `WorkspaceFocus`, built via
+  `from_live(&NeuromodulatorBus, surprise_z, epistemic_err, focus)`.
+
+- **`AgentCapabilityModel`** (`AGENT_CAPABILITY_MODEL`) — experimental
+  Category B minimal behavioral self-prediction of action outcomes: per-slot
+  (`[f32; 4]`, one per `ActionCore` slot) EMA of predicted outcome success
+  (initialized to `0.5`, learning rate `alpha = 0.2`) plus observation counts
+  and an EMA of absolute action-outcome error. `observe_outcome` returns the
+  per-trial `action_outcome_error`; `mean_error()` tracks its EMA. Pure fixed
+  arrays — no heap, no traits.
+
+Deterministic unit tests (`src/cognition/global_workspace.rs`):
+
+- `wta_selects_highest_salience_and_suppresses_losers`.
+- `wta_stays_inactive_below_ignition_threshold`.
+- `agent_capability_model_reduces_action_outcome_error_on_stationary_regime`
+  (action-outcome error strictly decreases over 30 deterministic trials).
+
+## 5. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):
 

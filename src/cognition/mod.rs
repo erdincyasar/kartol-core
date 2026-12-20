@@ -1,6 +1,7 @@
 pub mod contingency;
 pub mod epistemic_bridge;
 pub mod epistemic_prediction;
+pub mod global_workspace;
 pub mod population_encoder;
 
 pub use contingency::{
@@ -16,6 +17,10 @@ pub use epistemic_bridge::{
 pub use epistemic_prediction::{
     EpistemicPredictionEngine, EpistemicSignal, DRIVE_MAX, EXPECTATION_VIOLATION_PENALTY,
     MAX_PENDING_EXPECTATIONS,
+};
+pub use global_workspace::{
+    AgentCapabilityModel, InternalStateSummary, SpikingGlobalWorkspace, WorkspaceChannel,
+    WorkspaceFocus,
 };
 pub use population_encoder::{
     PopulationEncoder, Sdr2048, DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
