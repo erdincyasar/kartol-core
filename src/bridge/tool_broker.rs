@@ -177,7 +177,7 @@ impl HostToolBroker {
                 self.tool_search_code(&rel, &pattern)
             }
             "read_telemetry_summary" => self.telemetry_summary.clone(),
-            // Strictly read-only knowledge search (Phase 9 Step 1B): allowed
+            // Strictly read-only knowledge search (Phase 9 Step 1C): allowed
             // under BOTH policies because it only reads the SQLite FTS5 sidecar.
             "search_knowledge" => {
                 let Some(query) = extract_json_str(args_json, "query") else {
@@ -188,7 +188,17 @@ impl HostToolBroker {
                 }
                 let limit =
                     extract_json_u64(args_json, "limit").unwrap_or(5).clamp(1, 10);
-                self.tool_search_knowledge(&query, limit)
+                // Optional language filter (e.g. "tr"): alphanumerics + '-' only,
+                // hard-capped at 8 chars so it can never smuggle CLI surprises.
+                let lang = extract_json_str(args_json, "lang")
+                    .map(|l| {
+                        l.chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                            .take(8)
+                            .collect::<String>()
+                    })
+                    .filter(|l| !l.is_empty());
+                self.tool_search_knowledge(&query, limit, lang.as_deref())
             }
             "write_file" | "append_file" | "run_command" | "fetch_url"
                 if self.policy == ToolPolicy::ReadOnlyJailed =>
@@ -498,13 +508,14 @@ impl HostToolBroker {
         )
     }
 
-    /// Phase 9 Step 1B — read-only knowledge search over the SQLite FTS5
+    /// Phase 9 Step 1C — read-only knowledge search over the SQLite FTS5
     /// sidecar DB via direct `python3` argv (zero shell interpolation, zero
     /// new crates, 0 MB VRAM). Runs strictly on the cold LLM organ worker
     /// thread; never touches the SNN hot loop. Reuses the same concurrent
     /// bounded pipe draining + hard timeout as [`Self::tool_run_command`] so
-    /// pipes can never deadlock.
-    fn tool_search_knowledge(&self, query: &str, limit: u64) -> String {
+    /// pipes can never deadlock. `lang` is an optional ISO-style language
+    /// filter forwarded to the query CLI as `--lang`.
+    fn tool_search_knowledge(&self, query: &str, limit: u64, lang: Option<&str>) -> String {
         // DB path: explicit env override first, else the standard state dir.
         let db_path = match std::env::var("KARTOL_KNOWLEDGE_DB") {
             Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
@@ -529,16 +540,18 @@ impl HostToolBroker {
             return "error: knowledge query script not found (tools/knowledge/query_knowledge.py)".to_string();
         }
 
-        let mut child = match Command::new("python3")
-            .arg(&script)
-            .args([
-                "--db",
-                &db_path.to_string_lossy(),
-                "--query",
-                query,
-                "--limit",
-                &limit.to_string(),
-            ])
+        let mut cmd = Command::new("python3");
+        cmd.arg(&script)
+            .arg("--db")
+            .arg(db_path.to_string_lossy().as_ref())
+            .arg("--query")
+            .arg(query)
+            .arg("--limit")
+            .arg(limit.to_string());
+        if let Some(lang) = lang {
+            cmd.arg("--lang").arg(lang);
+        }
+        let mut child = match cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -701,10 +714,10 @@ impl HostToolBroker {
 pub fn tools_schema_json(policy: ToolPolicy) -> &'static str {
     match policy {
         ToolPolicy::ReadOnlyJailed => {
-            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"}},"required":["query"],"additionalProperties":false}}}]"#
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8}},"required":["query"],"additionalProperties":false}}}]"#
         }
         ToolPolicy::Autonomous => {
-            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"}},"required":["query"],"additionalProperties":false}}}]"#
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8}},"required":["query"],"additionalProperties":false}}}]"#
         }
     }
 }

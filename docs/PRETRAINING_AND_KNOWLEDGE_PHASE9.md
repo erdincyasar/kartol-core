@@ -10,6 +10,7 @@ Colab Pro — with zero impact on the pure-Rust SNN hot loop.
 |-------|-------|--------|
 | **1A** | Isolated Python sidecar: SQLite FTS5 knowledge builder (`tools/knowledge/`), stdlib-only query CLI, offline tests | ✅ Done (this doc) |
 | **1B** | Read-only `search_knowledge` tool in `tool_broker` invoking the query CLI (zero new crates, 0 MB VRAM) | ✅ Done |
+| **1C** | Hybrid search: FTS5 BM25 + 384D semantic cosine fused via RRF; `--lang`/`--source` filters; broker `lang` param | ✅ Done |
 | **2** | Offline SNN pretraining on the exported `train_events.jsonl` stream | Planned |
 | **3** | Live retrieval integration: daemon queries `knowledge.db` at cold-path only | Planned |
 | **4** | Evaluation & ablation harness (retrieval quality, latency, VRAM budget) | Planned |
@@ -100,9 +101,45 @@ python3 tools/knowledge/build_knowledge.py --local-dir ./corpus \
 | `--query` | required | search text (safely sanitized for FTS5, `LIKE` fallback) |
 | `--limit` | `5` | top-K, clamped to `1..10` |
 | `--max-chars` | `320` | max snippet length |
+| `--lang` | — | filter: only chunks whose document `lang` equals this code (e.g. `tr`, `en`) |
+| `--source` | — | filter: substring match on `documents.source` |
+| `--query-vec-json` | — | precomputed query embedding as a JSON array of floats (deterministic testing / sidecar calls without loading a model) |
+| `--embed-model` | — | sentence-transformer model used to embed the query (lazy import; ignored when `--query-vec-json` is given) |
 
 Output lines: `[1] (lang=tr, source=..., score=...) <snippet>`; an empty
 result exits 0 with `no matching knowledge chunks`.
+
+## Step 1C — Hybrid Search (FTS5 BM25 + 384D Cosine via RRF)
+
+When a query vector is available (`--query-vec-json`, or `--embed-model` with
+`sentence-transformers` installed) **and** the `embeddings` table is
+non-empty, the query CLI runs in hybrid mode:
+
+1. **Lexical list**: FTS5 BM25 top-25 (with `LIKE` fallback), `--lang`/`--source` filters applied.
+2. **Semantic list**: pure-stdlib cosine similarity over `embeddings(chunk_id, dim, vec)`
+   (little-endian `f32` blobs via `struct.unpack(f"<{dim}f", blob)`), top-25;
+   rows whose dim differs from the query vector are skipped.
+3. **Fusion**: Reciprocal Rank Fusion — `rrf_score(id) = Σ 1/(60 + rank)`
+   across the two lists (rank 1-based), stable-sorted descending, then
+   clamped to `--limit`.
+
+Fallbacks (all exit 0):
+
+- No query vector or empty `embeddings` table → pure FTS5 BM25 (+ `LIKE`),
+  filters still applied (this is the zero-dependency default).
+- Malformed `--query-vec-json` → stderr warning + FTS-only fallback.
+- `--embed-model` without `sentence-transformers` installed → stderr
+  warning + FTS-only fallback (the lazy import only happens when the flag is
+  explicitly passed).
+
+```bash
+# Hybrid query with a precomputed 384D query vector (stdlib only)
+python3 tools/knowledge/query_knowledge.py \
+    --db ~/.local/state/kartol/knowledge.db \
+    --query "bilişsel sistem" \
+    --query-vec-json '[0.1, -0.2, ...]' \
+    --lang tr --limit 5
+```
 
 ## Step 1B Usage — `search_knowledge` host tool
 
@@ -111,8 +148,12 @@ read-only `search_knowledge` tool that shells out to the stdlib-only query
 CLI with **direct argv** (no shell interpolation):
 
 ```text
-python3 tools/knowledge/query_knowledge.py --db <path> --query <text> --limit <n>
+python3 tools/knowledge/query_knowledge.py --db <path> --query <text> --limit <n> [--lang <code>]
 ```
+
+Since Step 1C the tool schema also accepts an optional `lang` string
+(`maxLength: 8`, sanitized to ASCII alphanumerics + `-` in the broker) which
+is forwarded as `--lang` to the query CLI.
 
 Behavior contract:
 

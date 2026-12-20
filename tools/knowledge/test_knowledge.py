@@ -9,8 +9,10 @@ Run:  python3 -m unittest tools/knowledge/test_knowledge.py -v
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -188,6 +190,83 @@ class KnowledgeBuildTest(unittest.TestCase):
         )
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("not initialized", out.stdout)
+
+    # 6. Phase 9 Step 1C — hybrid RRF search with synthetic 384D embeddings
+    # (fully offline: no internet, no pip packages).
+    def test_hybrid_rrf_retrieves_semantic_match_without_lexical_overlap(self):
+        r = run_build(self.corpus, self.db1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        dim = 384
+        qvec = [math.sin(i * 0.61) for i in range(dim)]
+        # Turkish chunks get the query vector itself (cosine == 1.0); English
+        # chunks get a deterministic but misaligned vector.
+        en_vec = [math.sin(i * 0.37) for i in range(dim)]
+
+        conn = sqlite3.connect(self.db1)
+        rows = conn.execute(
+            "SELECT c.id, d.lang FROM chunks c JOIN documents d ON d.id=c.doc_id"
+        ).fetchall()
+        conn.close()
+        self.assertTrue(rows)
+        conn = sqlite3.connect(self.db1)
+        for cid, lang in rows:
+            blob = struct.pack(f"<{dim}f", *(qvec if lang == "tr" else en_vec))
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings(chunk_id, dim, vec) "
+                "VALUES (?, ?, ?)",
+                (cid, dim, blob),
+            )
+        conn.commit()
+        conn.close()
+
+        # Query token with zero lexical overlap with the corpus: FTS5 and the
+        # LIKE fallback both return nothing, so RRF must rank purely by the
+        # semantic cosine list — the TR chunk (cosine 1.0) has to be #1.
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1, "--query", "zzzqqxx",
+             "--query-vec-json", json.dumps(qvec)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+        lines = [ln for ln in out.stdout.splitlines() if ln.startswith("[")]
+        self.assertTrue(lines, out.stdout)
+        self.assertIn("lang=tr", lines[0])
+
+        # Malformed --query-vec-json degrades gracefully to FTS-only mode.
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1, "--query", "Kartol",
+             "--query-vec-json", "not-json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("lang=", out.stdout)
+
+    # 7. Phase 9 Step 1C — --lang / --source filters (FTS-only fallback path).
+    def test_lang_filter(self):
+        r = run_build(self.corpus, self.db1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1, "--query", "Kartol", "--lang", "tr"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = [ln for ln in out.stdout.splitlines() if ln.startswith("[")]
+        self.assertTrue(lines, out.stdout)
+        self.assertTrue(all("lang=tr" in ln for ln in lines), out.stdout)
+
+        # --source substring filter narrows results to the Turkish document.
+        out = subprocess.run(
+            [PY, QUERY, "--db", self.db1, "--query", "Kartol",
+             "--source", "turkish"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = [ln for ln in out.stdout.splitlines() if ln.startswith("[")]
+        self.assertTrue(lines, out.stdout)
+        self.assertTrue(all("turkish" in ln for ln in lines), out.stdout)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-"""Phase 9 Step 1A — kartol knowledge query CLI (stdlib only).
+"""Phase 9 Step 1C — kartol knowledge query CLI (stdlib only).
 
-Fast, read-only FTS5 search over `knowledge.db`. Uses ONLY the Python
-standard library (`sqlite3`, `argparse`, `json`, `sys`, `os`, `re`) so the
-live `kartol-daemon` never depends on heavyweight Python ML packages.
-0 MB VRAM, no external packages required at query time.
+Fast, read-only HYBRID search over `knowledge.db`:
+  * FTS5 BM25 lexical ranking (zero-dependency default), and
+  * 384D semantic cosine ranking over the `embeddings` table,
+combined with Reciprocal Rank Fusion (RRF) whenever a query vector is
+available (via `--query-vec-json` or `--embed-model`).
+
+Uses ONLY the Python standard library (`sqlite3`, `struct`, `math`,
+`argparse`, `json`, `sys`, `os`, `re`) so the live `kartol-daemon` never
+depends on heavyweight Python ML packages. `sentence_transformers` is
+lazy-imported ONLY when `--embed-model` is explicitly passed AND
+`--query-vec-json` is absent. 0 MB VRAM, no external packages required at
+query time.
+
+Optional filters: `--lang <code>` (documents.lang equality) and
+`--source <substr>` (documents.source substring match).
 
 Output format (compact plain text lines):
     [1] (lang=tr, source=..., score=...) <snippet>
@@ -17,9 +28,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
+import struct
 import sys
 
 DEFAULT_DB = os.path.join(
@@ -32,6 +45,11 @@ DEFAULT_DB = os.path.join(
 # would otherwise cause sqlite3.OperationalError syntax errors.
 _TOKEN_RE = re.compile(r"\w{1,64}", re.UNICODE)
 
+# Reciprocal Rank Fusion constants: rrf_score(id) = sum(1 / (RRF_K + rank))
+# across the active ranked lists; each list contributes its top CANDIDATE_K.
+RRF_K = 60.0
+CANDIDATE_K = 25
+
 
 def sanitize_query(raw: str) -> list[str]:
     """Extract clean search terms from arbitrary user input."""
@@ -40,9 +58,30 @@ def sanitize_query(raw: str) -> list[str]:
     return [t for t in tokens if len(t) >= 1][:32]
 
 
-def fts_search(conn: sqlite3.Connection, query: str, limit: int, max_chars: int):
-    """FTS5 search; falls back to LIKE on syntax error or empty result."""
+def _filter_sql(lang: str | None, source: str | None) -> tuple[str, list]:
+    """SQL WHERE fragment + params for optional lang/source filters."""
+    clauses: list[str] = []
+    params: list = []
+    if lang:
+        clauses.append("d.lang = ?")
+        params.append(lang)
+    if source:
+        clauses.append("d.source LIKE ?")
+        params.append(f"%{source}%")
+    return (" AND " + " AND ".join(clauses)) if clauses else "", params
+
+
+def fts_search(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int,
+    max_chars: int,
+    lang: str | None = None,
+    source: str | None = None,
+):
+    """FTS5 BM25 search; falls back to LIKE on syntax error or empty result."""
     terms = sanitize_query(query)
+    filt, params = _filter_sql(lang, source)
     if terms:
         fts_expr = " ".join(terms)
         try:
@@ -52,9 +91,9 @@ def fts_search(conn: sqlite3.Connection, query: str, limit: int, max_chars: int)
                 "FROM chunks_fts f "
                 "JOIN chunks c ON c.id = f.rowid "
                 "JOIN documents d ON d.id = c.doc_id "
-                "WHERE chunks_fts MATCH ? "
+                "WHERE chunks_fts MATCH ?" + filt + " "
                 "ORDER BY score LIMIT ?",
-                (fts_expr, limit),
+                (fts_expr, *params, limit),
             ).fetchall()
             if rows:
                 return rows
@@ -68,9 +107,104 @@ def fts_search(conn: sqlite3.Connection, query: str, limit: int, max_chars: int)
     return conn.execute(
         "SELECT c.id, d.lang, d.source, 0.0 AS score, c.text "
         "FROM chunks c JOIN documents d ON d.id = c.doc_id "
-        "WHERE c.text LIKE ? LIMIT ?",
-        (like, limit),
+        "WHERE c.text LIKE ?" + filt + " LIMIT ?",
+        (like, *params, limit),
     ).fetchall()
+
+
+def has_embeddings(conn: sqlite3.Connection) -> bool:
+    """True when the `embeddings` table exists AND holds at least one vector."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name='embeddings' LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        return conn.execute("SELECT 1 FROM embeddings LIMIT 1").fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def semantic_search(
+    conn: sqlite3.Connection,
+    qvec: list[float],
+    limit: int,
+    lang: str | None = None,
+    source: str | None = None,
+):
+    """Rank chunks by pure-stdlib cosine similarity to the query vector.
+
+    Vectors are little-endian f32 blobs (`struct.unpack(f"<{dim}f", blob)`)
+    written by build_knowledge.py `--embed-model`. Rows whose dim does not
+    match the query vector (different model) are skipped.
+    """
+    filt, params = _filter_sql(lang, source)
+    rows = conn.execute(
+        "SELECT e.chunk_id, e.dim, e.vec, d.lang, d.source, c.text "
+        "FROM embeddings e "
+        "JOIN chunks c ON c.id = e.chunk_id "
+        "JOIN documents d ON d.id = c.doc_id" + filt,
+        tuple(params),
+    ).fetchall()
+
+    q_norm = math.sqrt(sum(a * a for a in qvec))
+    if q_norm == 0.0:
+        return []
+
+    scored = []
+    for chunk_id, dim, blob, doc_lang, doc_source, text in rows:
+        if dim != len(qvec) or len(blob) != dim * 4:
+            continue  # vector from a different embedding model: skip
+        vec = struct.unpack(f"<{dim}f", blob)
+        dot = sum(a * b for a, b in zip(qvec, vec))
+        v_norm = math.sqrt(sum(b * b for b in vec))
+        if v_norm == 0.0:
+            continue
+        scored.append((dot / (q_norm * v_norm), chunk_id, doc_lang, doc_source, text))
+
+    scored.sort(key=lambda r: r[0], reverse=True)
+    return [
+        (chunk_id, doc_lang, doc_source, cos, text)
+        for cos, chunk_id, doc_lang, doc_source, text in scored[:limit]
+    ]
+
+
+def embed_query(model_name: str, query: str) -> list[float] | None:
+    """Embed the query with a sentence-transformer model (lazy import ONLY
+    when explicitly requested). Returns None on missing package so the CLI
+    degrades gracefully to FTS5-only search."""
+    try:
+        from sentence_transformers import SentenceTransformer  # lazy import
+    except ImportError:
+        print(
+            "warning: --embed-model requires `sentence-transformers` "
+            "(pip install sentence-transformers); falling back to FTS5-only "
+            "search.",
+            file=sys.stderr,
+        )
+        return None
+    model = SentenceTransformer(model_name)  # CUDA automatically if available
+    vec = model.encode([query], normalize_embeddings=True, show_progress_bar=False)
+    return [float(x) for x in vec[0]]
+
+
+def rrf_fuse(ranked_lists: list[list[tuple]]) -> list[tuple]:
+    """Reciprocal Rank Fusion across ranked lists.
+
+    rrf_score(id) = sum(1.0 / (60.0 + rank)) over the lists in which the
+    chunk appears (rank is 1-based within each list). Ties keep first-seen
+    order via a stable sort on descending score.
+    """
+    scores: dict[int, float] = {}
+    meta: dict[int, tuple] = {}
+    for rows in ranked_lists:
+        for rank, row in enumerate(rows, 1):
+            cid = row[0]
+            scores[cid] = scores.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+            meta[cid] = row
+    ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    return [meta[cid] for cid, _ in ordered]
 
 
 def format_snippet(text: str, max_chars: int) -> str:
@@ -80,9 +214,28 @@ def format_snippet(text: str, max_chars: int) -> str:
     return flat
 
 
+def parse_query_vec(raw: str) -> list[float] | None:
+    """Parse `--query-vec-json`; None when malformed (caller degrades to FTS)."""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        print("error: --query-vec-json is not valid JSON", file=sys.stderr)
+        return None
+    if not isinstance(parsed, list) or not parsed or not all(
+        isinstance(x, (int, float)) and not isinstance(x, bool) for x in parsed
+    ):
+        print(
+            "error: --query-vec-json must be a non-empty JSON array of numbers",
+            file=sys.stderr,
+        )
+        return None
+    return [float(x) for x in parsed]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only FTS5 query CLI for the kartol knowledge DB."
+        description="Read-only hybrid (FTS5 BM25 + 384D cosine RRF) query CLI "
+        "for the kartol knowledge DB."
     )
     parser.add_argument("--db", default=DEFAULT_DB, help="knowledge DB path")
     parser.add_argument("--query", required=True, help="search query text")
@@ -90,6 +243,20 @@ def main(argv: list[str] | None = None) -> int:
                         help="top-K results (default 5, clamped 1..10)")
     parser.add_argument("--max-chars", type=int, default=320,
                         help="max snippet characters (default 320)")
+    parser.add_argument("--lang", metavar="CODE",
+                        help="optional filter: only chunks whose document "
+                             "language equals this code (e.g. tr, en)")
+    parser.add_argument("--source", metavar="SUBSTR",
+                        help="optional filter: substring match on "
+                             "documents.source")
+    parser.add_argument("--query-vec-json", metavar="JSON",
+                        help="precomputed query embedding as a JSON array of "
+                             "floats (deterministic testing / sidecar calls "
+                             "without loading a model)")
+    parser.add_argument("--embed-model", metavar="NAME",
+                        help="sentence-transformer model used to embed the "
+                             "query (lazy import; ignored when "
+                             "--query-vec-json is given)")
     args = parser.parse_args(argv)
 
     limit = max(1, min(10, args.limit))
@@ -99,9 +266,32 @@ def main(argv: list[str] | None = None) -> int:
         print(f"knowledge base not initialized at {args.db}")
         return 0
 
+    # Resolve the query vector: explicit JSON first; model embedding only as
+    # an explicit opt-in (lazy import happens inside embed_query).
+    qvec: list[float] | None = None
+    if args.query_vec_json is not None:
+        qvec = parse_query_vec(args.query_vec_json)
+    elif args.embed_model is not None:
+        qvec = embed_query(args.embed_model, args.query)
+
     conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
     try:
-        rows = fts_search(conn, args.query, limit, max_chars)
+        if qvec is not None and has_embeddings(conn):
+            # Hybrid mode: fuse FTS5 BM25 top-K and semantic cosine top-K
+            # with Reciprocal Rank Fusion.
+            lexical = fts_search(
+                conn, args.query, CANDIDATE_K, max_chars, args.lang, args.source
+            )
+            semantic = semantic_search(
+                conn, qvec, CANDIDATE_K, args.lang, args.source
+            )
+            rows = rrf_fuse([lexical, semantic])[:limit]
+        else:
+            # Zero-dependency fallback: pure FTS5 BM25 (+ LIKE fallback),
+            # with --lang / --source filters applied.
+            rows = fts_search(
+                conn, args.query, limit, max_chars, args.lang, args.source
+            )
     finally:
         conn.close()
 
