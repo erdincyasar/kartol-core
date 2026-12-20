@@ -57,6 +57,15 @@ Full autonomous mode:
 > decays on the ~160 ms cognitive cycle. A steadily rising `btsp_updates` alongside `mean_mu` is the signature of
 > seconds-scale event binding — e.g., a human reply crediting an utterance the daemon made seconds earlier.
 
+> **Phase 8 workspace telemetry (`workspace_focus` / `internal_state`):** the `daemon.jsonl` heartbeat now carries
+> `workspace_focus` (winning WTA channel: `social`, `epistemic_transition`, `omission_sweep`, or `dmn_replay`),
+> `workspace_salience`, and `internal_state` (`da:{DA}/ne:{NE}/ach:{ACh}/ht:{5-HT}/z:{surprise_z}` compact form). The
+> same fields appear in the cold-path `telemetry_summary` sent with each `LlmRequest` as
+> `WORKSPACE_FOCUS={winner}:{salience},INTERNAL_STATE=da:.../ne:.../ach:.../ht:.../z:...`. The four-channel
+> Winner-Take-All global workspace (`src/cognition/global_workspace.rs`) lets social, epistemic, omission, and DMN
+> salience compete for the endogenous-curiosity summon; formatting happens only on the cold path, never in the SNN
+> hot loop. See `docs/COGNITIVE_ARCHITECTURE_PHASE8.md` (Step 2B).
+
 > **Tool-call observability (`tool_calls` + `[tools=N]`):** the `daemon.jsonl` heartbeat now carries a cumulative
 > `tool_calls` field — the total number of tool calls executed by `LlmOrgan` across all completed LLM turns. In
 > addition, when a turn used at least one tool, its `evidence_summary` is prefixed with `[tools=N] ` before being

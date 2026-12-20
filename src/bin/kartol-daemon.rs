@@ -23,8 +23,8 @@ use kartol_core::bridge::{
 };
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, EpistemicPredictionEngine,
-    FeatureChunker, RuleTable, SensoryLexicon, SynapticTagRing, PopulationEncoder,
-    DEFAULT_SDR_ACTIVE_BITS,
+    FeatureChunker, InternalStateSummary, RuleTable, SensoryLexicon, SpikingGlobalWorkspace,
+    SynapticTagRing, PopulationEncoder, WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
     run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace, MAX_LINKS,
@@ -742,6 +742,10 @@ fn main() -> io::Result<()> {
     // `dt` growth — drive only rises from real prediction errors, omissions,
     // and the one-time bootstrap awakening.
     let mut epistemic_engine = EpistemicPredictionEngine::new(EPISTEMIC_EVENT_WINDOW_US);
+    // Phase 8 Step 2B: zero-heap 4-slot WTA global workspace + last focus
+    // snapshot (kept across cycles for the JSONL heartbeat cold path).
+    let mut workspace = SpikingGlobalWorkspace::new();
+    let mut last_ws_focus = WorkspaceFocus::default();
     let mut curiosity_evidence = 0.0f32;
     let mut epistemic_bootstrapped = false;
     let pop_encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
@@ -857,6 +861,10 @@ fn main() -> io::Result<()> {
                         // 0.05 + (1.35 - 0.45) * 1.4 = 1.31, clearing
                         // N_OBSERVE's 0.95 purely through competition.
                         curiosity_evidence = peer_entered_curiosity_evidence(curiosity_evidence);
+                        // Phase 8 Step 2B: social salience enters the WTA
+                        // workspace directly; 1.35 clears the ignition floor and
+                        // out-competes background epistemic/DMN channels.
+                        workspace.submit(WorkspaceChannel::Social, 1.35);
                         peer_just_entered = true;
                         if let Some(ref mut room) = room_server {
                             room.broadcast_system(now_us / 1_000, "oda üyesi girdi (peer bağlandı)");
@@ -1088,6 +1096,10 @@ fn main() -> io::Result<()> {
                                     epistemic_engine.observe_transition(&mut rules, prev_fid, fid, ev.t_us);
                                 curiosity_evidence =
                                     (curiosity_evidence + sig.drive * EPISTEMIC_TRANSITION_GAIN).min(2.2);
+                                workspace.submit(
+                                    WorkspaceChannel::EpistemicTransition,
+                                    sig.drive * EPISTEMIC_TRANSITION_GAIN,
+                                );
                                 // Phase 7A: track the decaying peak prediction error
                                 // that gates silent-synapse neurogenesis.
                                 last_epistemic_err = last_epistemic_err.max(sig.prediction_error);
@@ -1205,6 +1217,10 @@ fn main() -> io::Result<()> {
                 let sweep = epistemic_engine.step(&mut rules, now_us);
                 curiosity_evidence =
                     (curiosity_evidence + sweep.prediction_error * EPISTEMIC_TRANSITION_GAIN).min(2.2);
+                workspace.submit(
+                    WorkspaceChannel::OmissionSweep,
+                    sweep.prediction_error * EPISTEMIC_TRANSITION_GAIN,
+                );
                 if sweep.omission > 0.0 {
                     refuted_this_cycle = true;
                 }
@@ -1271,6 +1287,14 @@ fn main() -> io::Result<()> {
             // DMN replay -> internal associative curiosity spark: freshly
             // replayed association links subtly raise epistemic drive, feeding
             // the D1/D2 competition through the same evidence channel.
+            if n_links > 0 {
+                // Phase 8 Step 2B: replay salience enters the WTA workspace;
+                // it competes like any other channel and never preempts social.
+                workspace.submit(
+                    WorkspaceChannel::DmnReplay,
+                    DMN_REPLAY_CURIOSITY_GAIN * (n_links.min(4) as f32),
+                );
+            }
             if n_links > 0
                 && !llm_busy
                 && governor.state != SafetyMachine::Braked
@@ -1279,6 +1303,23 @@ fn main() -> io::Result<()> {
                 curiosity_evidence =
                     (curiosity_evidence + DMN_REPLAY_CURIOSITY_GAIN * (n_links.min(4) as f32)).min(2.2);
             }
+
+            // Phase 8 Step 2B: once per cognitive cycle the 4 salience channels
+            // compete WTA-style; the ignited focus feeds curiosity evidence with
+            // max() only (never lowers initiative) and is gated exactly like the
+            // existing epistemic drive so PeerEntered / bootstrap responsiveness
+            // and preserve_curiosity_while_busy semantics stay intact.
+            let ws_focus = workspace.compete_and_broadcast();
+            last_ws_focus = ws_focus;
+            if ws_focus.active
+                && !llm_busy
+                && governor.state != SafetyMachine::Braked
+                && llm_worker.is_some()
+            {
+                curiosity_evidence = curiosity_evidence.max(ws_focus.salience).min(2.2);
+            }
+            let internal_state =
+                InternalStateSummary::from_live(&bus, last_surprise_z, last_epistemic_err, ws_focus);
 
             // Phase 8 Step 1B: live cognitive modulator drivers (NE surprise /
             // 5-HT calm stability, Boundary-1 safe: cognitive state only).
@@ -1377,14 +1418,21 @@ fn main() -> io::Result<()> {
                                 &rules,
                             );
                             let tel = format!(
-                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2},peer_present={},room_event={}",
+                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2},peer_present={},room_event={},WORKSPACE_FOCUS={}:{:.2},INTERNAL_STATE=da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}",
                                 window_spikes,
                                 arena.active_count(),
                                 throttle,
                                 metrics.cpu_util,
                                 metrics.ram_util,
                                 has_peer,
-                                if peer_just_entered { "peer_entered" } else { "none" }
+                                if peer_just_entered { "peer_entered" } else { "none" },
+                                ws_focus.winner.as_str(),
+                                ws_focus.salience,
+                                internal_state.dopamine,
+                                internal_state.noradrenaline,
+                                internal_state.acetylcholine,
+                                internal_state.serotonin,
+                                internal_state.surprise_z,
                             );
                             if worker.try_submit(LlmRequest {
                                 tag_id,
@@ -1394,6 +1442,9 @@ fn main() -> io::Result<()> {
                             }) {
                                 llm_busy = true;
                                 curiosity_evidence = 0.0;
+                                // Phase 8 Step 2B: consumed salience must not
+                                // re-trigger the same summon immediately.
+                                workspace.clear();
                                 governor.set_regime_b_active(true);
                                 // Clear the peer-entered social initiative only
                                 // once the summon actually submitted.
@@ -1443,6 +1494,9 @@ fn main() -> io::Result<()> {
                 }
             }
             let mean_weight = if w_cnt > 0 { w_sum / w_cnt as f32 } else { 0.0 };
+            // Phase 8 Step 2B: compact INTERNAL_STATE snapshot (cold path only).
+            let internal_snap =
+                InternalStateSummary::from_live(&bus, last_surprise_z, last_epistemic_err, last_ws_focus);
 
             let _ = write!(
                 out,
@@ -1466,10 +1520,10 @@ fn main() -> io::Result<()> {
             );
             match gpu_metrics {
                 Some(g) => {
-                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc);
+                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\"}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z);
                 }
                 None => {
-                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{}}}", desktop_events_acc, btsp_updates_acc);
+                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\"}}", desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z);
                 }
             }
             let _ = out.flush();

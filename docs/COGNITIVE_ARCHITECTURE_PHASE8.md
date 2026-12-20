@@ -85,7 +85,7 @@ High 5-HT (calm, verified predictability) lowers impulsive exploration; low
 `0.05 + intrinsic_curiosity_drive` otherwise) is untouched — can never be
 starved by the modulator stack.
 
-## 4. Zero-heap global workspace layer (Step 2A)
+## 4. Zero-heap global workspace layer (Step 2A — complete)
 
 `src/cognition/global_workspace.rs` adds three `Clone + Copy`, fixed-array-only
 structures — no `Vec`/`String`, no allocation, all O(1):
@@ -125,7 +125,63 @@ Deterministic unit tests (`src/cognition/global_workspace.rs`):
 - `agent_capability_model_reduces_action_outcome_error_on_stationary_regime`
   (action-outcome error strictly decreases over 30 deterministic trials).
 
-## 5. Verification
+## 5. Daemon WTA wiring and telemetry (Step 2B — complete)
+
+`SpikingGlobalWorkspace` is wired into the daemon's cognitive loop in
+[`kartol-daemon.rs`](../src/bin/kartol-daemon.rs). Four curiosity/salience
+channels feed the WTA competition directly, all zero-heap:
+
+| Channel | Source | Salience |
+|---|---|---|
+| `Social` | `PeerEntered` bus event | `1.35` (fixed priority) |
+| `EpistemicTransition` | `observe_transition` surprise | `sig.drive * EPISTEMIC_TRANSITION_GAIN` |
+| `OmissionSweep` | epistemic omission sweep | `sweep.prediction_error * EPISTEMIC_TRANSITION_GAIN` |
+| `DmnReplay` | DMN replay link count | `DMN_REPLAY_CURIOSITY_GAIN * min(n_links, 4)` |
+
+Competition and feeding rules:
+
+- Every 8th cognitive cycle (`tick_count % 8 == 0`) the daemon runs
+  `workspace.compete_and_broadcast()` and snapshots the result plus a live
+  `InternalStateSummary::from_live(&bus, surprise_z, epistemic_err, focus)`.
+- The winning salience feeds endogenous curiosity **max-only**:
+  `curiosity_evidence = max(curiosity_evidence, focus.salience).min(2.2)`,
+  gated exactly like the existing epistemic drive (not LLM-busy, not braked,
+  worker alive). `PeerEntered` social responsiveness, `epistemic_bootstrapped`,
+  and `preserve_curiosity_while_busy` are untouched — the workspace can only
+  raise curiosity evidence, never lower it, so Kartol's initiative is never
+  starved.
+- On a successful `LlmRequest` submit the daemon calls `workspace.clear()`
+  alongside `curiosity_evidence = 0.0`, so stale salience cannot re-trigger an
+  immediate second summon.
+
+New telemetry fields (cold path only — formatted solely when the
+`N_SUMMON_LLM` telemetry string is built or the JSONL heartbeat is written;
+the SNN hot loop stays allocation-free):
+
+- **`WORKSPACE_FOCUS={winner}:{salience:.2}`** and
+  **`INTERNAL_STATE=da:{DA:.2}/ne:{NE:.2}/ach:{ACh:.2}/ht:{5-HT:.2}/z:{surprise_z:.2}`**
+  are appended to the `telemetry_summary` passed to `LlmRequest`, e.g.
+  `...,WORKSPACE_FOCUS=social:1.35,INTERNAL_STATE=da:0.42/ne:0.31/ach:0.18/ht:0.07/z:1.24`.
+- The `daemon.jsonl` heartbeat carries `workspace_focus`, `workspace_salience`,
+  and `internal_state` (same `da/ne/ach/ht/z` compact form) fields.
+- All labels are strictly neutral — no self-referential labels anywhere in
+  code, logs, or prompt telemetry.
+
+Deterministic offline tests ([`tests/phase8_workspace.rs`](../tests/phase8_workspace.rs),
+no `llama-server` required):
+
+- `workspace_channel_provenance_and_wta_competition` — simultaneous input on
+  all four channels; the exact winning channel, positive `margin`, and
+  lateral suppression of losing slots are asserted.
+- `workspace_social_priority_beats_weak_dmn_replay` — `PeerEntered`-level
+  `Social` salience (`1.35`) cleanly beats background `DmnReplay` (`0.24`).
+- `agent_capability_model_behavioral_gate_l3` — a 200-step deterministic
+  multi-action regime with a mid-run regime shift at step 100; the
+  `AgentCapabilityModel` tracks the changing success rates (`mean_error`
+  below `0.20` in both regimes), with zero heap allocations on the measured
+  thread and per-step `p99 < 1000 µs`.
+
+## 6. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):
 
@@ -134,6 +190,10 @@ Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):
 - `dmn_replay_does_not_mutate_ruletable_baseline`.
 - `curiosity_channel_provenance_baseline`.
 - `checkpoint_krtlchk2_backward_compat`.
+
+Workspace WTA and capability-model gate (`tests/phase8_workspace.rs`, Step 2B):
+see section 5 above — channel provenance, social priority, and the L3
+behavioral gate all run offline.
 
 L3/L4 headless proof (`phase8_stage1b_headless_1000_steps_l3_l4` in
 [`kartol-daemon.rs`](../src/bin/kartol-daemon.rs)): a deterministic 1000-step
@@ -152,5 +212,5 @@ Run the full Phase 8 gate:
 
 ```bash
 cargo test --bin kartol-daemon \
-  && cargo test --test phase8_baseline --test sensory_phase2 --test persistence_phase3
+  && cargo test --test phase8_baseline --test phase8_workspace --test sensory_phase2 --test persistence_phase3
 ```
