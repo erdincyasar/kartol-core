@@ -129,6 +129,9 @@ bridge in one shot. Zero heap allocation: the eligibility trace lives in the exi
 - **Hawkes intensity (`hawkes_event`):** With `hawkes_base = 0.1`, `hawkes_alpha = 0.01` ($\text{ms}^{-1}$), `hawkes_beta = 0.5`:
   $$\text{accum} \leftarrow \text{accum} \cdot e^{-\Delta t_{\text{ms}} \cdot \alpha_H} + 1, \qquad \lambda_H = \text{hawkes\_base} + \beta_H \cdot \text{accum}$$
 - **Welford online z-score (`surprise_zscore`):** Tracks running mean $\bar{x}_n$ and $M_{2,n}$ in $O(1)$ time and $O(1)$ memory; $z = (x - \bar{x}_n) / \sqrt{M_{2,n}/(n-1)}$. Passes pre-filter iff $z > z_{\text{thresh}}$.
+- **Decoupled per-channel decay (`tick_decoupled`, Phase 8):** each cognitive channel relaxes with its own exponential factor:
+  $$x_i \leftarrow x_i \cdot e^{-\Delta t_{\text{ms}} / \tau_i}$$
+  with per-channel time constants $\tau_{\text{DA}} = 1.5\,\text{s}$ (`TAU_DOPAMINE_MS = 1_500`), $\tau_{\text{NE}} = 3.0\,\text{s}$ (`TAU_NORADRENALINE_MS = 3_000`), $\tau_{\text{ACh}} = 5.0\,\text{s}$ (`TAU_ACETYLCHOLINE_MS = 5_000`) and $\tau_{\text{5-HT}} = 20.0\,\text{s}$ (`TAU_SEROTONIN_MS = 20_000`). The legacy shared-$\tau$ `tick(dt_ms, tau_ms)` is kept unchanged for backward compatibility; zero heap allocation.
 
 ---
 

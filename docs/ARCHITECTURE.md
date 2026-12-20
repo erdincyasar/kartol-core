@@ -49,6 +49,14 @@
 > single plateau binds a 2.5 s-old eligibility trace in one shot ($\Delta w > 0.1$) while a metaplasticity-locked
 > + astrocyte-saturated synapse changes strictly less.
 
+> **Phase 8 — Decoupled Neuromodulator Decay & Baseline Invariants (`tests/phase8_baseline.rs`):** `NeuromodulatorBus`
+> gains `tick_decoupled(dt_ms)`, relaxing each cognitive channel with its own time constant (DA = 1.5 s, NE = 3.0 s,
+> ACh = 5.0 s, 5-HT = 20.0 s; `TAU_*_MS` constants) while the shared-$\tau$ `tick(dt_ms, tau_ms)` stays intact for
+> backward compatibility. An offline deterministic suite locks the four Phase 8 pre-verification invariants:
+> per-channel decay ordering and exactness, Boundary 1 (`HardwareGovernor` regime transitions never touch
+> `bus.serotonin`), DMN replay never mutating the `RuleTable`, bounded finite epistemic curiosity signals, and exact
+> `KRTLCHK2` round-trip of all four modulator channels. Zero heap allocation; `KRTLCHK2` layout unchanged.
+
 ---
 
 ## 2. Module Map (Exact Phase 1A Implementation)
@@ -69,7 +77,7 @@ src/
 │   ├── btsp.rs                   # BtspRule — behavioral-timescale eligibility trace + one-shot plateau remodeling (Phase 7B)
 │   └── stdp_three_factor.rs      # ThreeFactorStdp, AstrocyteGate (4th factor), metaplasticity relaxation, silent neurogenesis
 ├── modulator/
-│   └── bus.rs                    # NeuromodulatorBus (DA/NA/ACh/5-HT, O(1) Hawkes, Welford surprise)
+│   └── bus.rs                    # NeuromodulatorBus (DA/NA/ACh/5-HT, O(1) Hawkes, Welford surprise, decoupled per-channel decay — Phase 8)
 ├── governor/
 │   └── mod.rs                    # HardwareGovernor & SafetyMachine (Healthy/Warning/Braked/Recovering)
 ├── dmn/

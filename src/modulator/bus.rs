@@ -3,6 +3,12 @@
 //! a Surprise z-score pre-filter. Hardware metrics are NOT bound here (that
 //! is the exclusive job of `crate::governor::HardwareGovernor`).
 
+/// Phase 8 per-channel decay time constants (milliseconds).
+pub const TAU_DOPAMINE_MS: f32 = 1_500.0;
+pub const TAU_NORADRENALINE_MS: f32 = 3_000.0;
+pub const TAU_ACETYLCHOLINE_MS: f32 = 5_000.0;
+pub const TAU_SEROTONIN_MS: f32 = 20_000.0;
+
 /// Welford-style incremental surprise statistics (O(1), no allocation).
 pub struct NeuromodulatorBus {
     pub dopamine: f32,
@@ -53,6 +59,18 @@ impl NeuromodulatorBus {
         self.noradrenaline *= k;
         self.acetylcholine *= k;
         self.serotonin *= k;
+    }
+
+    /// Phase 8: decoupled per-channel exponential decay. Each cognitive
+    /// channel relaxes with its own time constant (DA = 1.5 s, NE = 3.0 s,
+    /// ACh = 5.0 s, 5-HT = 20.0 s) instead of a single shared `tau_ms`.
+    /// Zero heap allocation; [`tick`](Self::tick) stays intact for
+    /// backward compatibility.
+    pub fn tick_decoupled(&mut self, dt_ms: f32) {
+        self.dopamine *= (-(dt_ms / TAU_DOPAMINE_MS)).exp();
+        self.noradrenaline *= (-(dt_ms / TAU_NORADRENALINE_MS)).exp();
+        self.acetylcholine *= (-(dt_ms / TAU_ACETYLCHOLINE_MS)).exp();
+        self.serotonin *= (-(dt_ms / TAU_SEROTONIN_MS)).exp();
     }
 
     /// O(1) incremental Hawkes density update at event time `t_us`.
