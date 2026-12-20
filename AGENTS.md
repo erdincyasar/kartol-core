@@ -31,7 +31,7 @@ This document is the binding reference for all coding agents and human contribut
 | `neuron` | `src/neuron/ed_alif.rs` | `EventDrivenAlif` + Tsodyks-Markram STD + regional $\sigma$ homeostasis |
 | `gate` | `src/gate/dentate_gate.rs` | Feed-forward `DentateGate` seizure barrier (decoupled from serotonin) |
 | `pacemaker` | `src/pacemaker/endogenous.rs` | `EndogenousPacemaker` (discrete `Internal` SO + spindle waves) |
-| `plasticity` | `src/plasticity/stdp_three_factor.rs` | `ThreeFactorStdp`, metaplasticity relaxation, silent-synapse neurogenesis |
+| `plasticity` | `src/plasticity/stdp_three_factor.rs`, `btsp.rs` | `ThreeFactorStdp`, `AstrocyteGate` (AGMP 4th factor), `BtspRule` (behavioral-timescale plasticity), metaplasticity relaxation, silent-synapse neurogenesis — see `docs/NEUROPLASTICITY_PHASE7.md` |
 | `modulator` | `src/modulator/bus.rs` | `NeuromodulatorBus` (cognitive signals + $O(1)$ Hawkes + Welford surprise) |
 | `governor` | `src/governor/mod.rs` | `HardwareGovernor` / `SafetyMachine` (`metabolic_throttle` in `0.1..=1.0`) |
 | `dmn` | `src/dmn/episodic_replay.rs` | `EpisodicBuffer` (`RingBuffer<EpisodicTrace, 4096>`) + `run_dmn_replay_step` |

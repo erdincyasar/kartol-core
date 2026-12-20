@@ -1,0 +1,125 @@
+# KARTOL-CC v2.4 — Phase 7 Neuro-plasticity: Astrocytic Gating, Live Neurogenesis & BTSP
+
+Phase 7 adds three 2025–2026-grounded plasticity mechanisms to the SNN core: (7A) AGMP-inspired 4th-factor astrocytic gating with live silent-synapse neurogenesis, and (7B) behavioral-timescale synaptic plasticity (BTSP) that binds events separated by seconds. Everything is zero-heap, pure Rust, CPU-only, and the `KRTLCHK2` checkpoint format is unchanged. Phase 7C (`tests/plasticity_phase7.rs`) proves all three mechanisms deterministically offline.
+
+---
+
+## Scientific Motivation
+
+| Mechanism | Grounding | Problem it solves |
+|---|---|---|
+| **AGMP 4th factor** | Astrocyte-mediated metaplasticity gating (AGMP, *Frontiers in Neuroscience* 2026) | Millisecond STDP alone lets conflicting Task-2 updates erase Task-1 weights (catastrophic forgetting). Consistently active neurons must suppress their own plasticity. |
+| **Live neurogenesis + metaplasticity** | CLP-SNN-style on-demand neurogenesis with a metaplasticity lock | A saturated, locked substrate (`mean_mu > 0.75`) signals that existing circuits cannot explain new input — spawn young neurons and keep only those that earn eligibility. |
+| **BTSP** | Behavioral-timescale synaptic plasticity (Madar et al., *Journal of Neuroscience*, Nov 2025) | Classic millisecond STDP cannot bind sensory/behavioral events separated by 1–4 s in one shot. A slow eligibility trace + occasional dendritic plateau bridges the seconds-scale gap. |
+
+All three respect the repo invariants: 100% zero-heap hot loop, zero external crates, zero `if/else` action overrides, and zero changes to the `KRTLCHK2` binary format.
+
+---
+
+## Phase 7A — 4th-Factor Astrocyte Gate (AGMP) & Live Neurogenesis (`src/plasticity/stdp_three_factor.rs`, `bdc33e9`)
+
+### `AstrocyteGate`
+
+Zero-heap fixed array `state: [f32; 512]` (`MAX_ASTROCYTE_NEURONS = 512`; neurons beyond the bound are silently ignored).
+
+| Item | Exact rule |
+|---|---|
+| Spike stamp | `on_spike(neuron)`: `state[i] = (state[i] + 0.04).min(1.0)` |
+| Decay | `decay_all(dt_ms)`: every trace `*= exp(-dt_ms / tau_astro_ms)`, `tau_astro_ms = 30_000.0` (30 s) |
+| Plasticity gate | `plasticity_gate(neuron) = (1.0 - 0.85 * s).clamp(0.15, 1.0)` — saturated traces floor at **0.15**, quiet/new neurons stay at **1.0** |
+
+### `apply_astrocyte_gated` (three-factor + 4th factor)
+
+`ThreeFactorStdp` defaults: `eta = 0.01`, `beta = 0.3`, `w_max = 20.0`, `tau_mu_ms = 5_000.0`, `prediction_error_threshold = 0.5`, `contribution_threshold = 0.1`.
+
+```text
+m_eff = dopamine - beta * noradrenaline
+raw   = eta * m_eff * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0)
+dw    = raw >= 0 ? raw * (1 - w/w_max).max(0) : raw * (w/w_max).max(0)
+w    += dw   (floored at 0.0)
+```
+
+Reinforced synapses (`|dw| > 0.002`) accumulate a durable metaplasticity lock **before** relaxation: `mu += 0.08` (cap `0.95`), then `mu *= exp(-dt_ms / tau_mu_ms)`. The lock feeds the neurogenesis gate via `mean_alive_metaplasticity` (mean `mu` over alive synapses, `0.0` when empty).
+
+### Silent-synapse neurogenesis lifecycle (512-slot `NeuronArena`)
+
+| Stage | Rule |
+|---|---|
+| Trigger | `maybe_spawn_neurogenesis`: `prediction_error >= 0.5` **AND** `mean_mu > 0.75` (`MU_NEUROGENESIS_GATE`) → `arena.spawn_neuron(REGION_ASSOCIATIVE, false, false)` (immature) |
+| Immature phase | No outgoing spikes; only accumulates eligibility (`accumulate_eligibility`) |
+| Evaluation | `evaluate_neurogenesis`: `target_eligibility >= 0.1` (`contribution_threshold`) → `set_mature(id, true)`; otherwise `despawn_neuron(id)` back into the free pool |
+
+### Daemon wiring (`src/bin/kartol-daemon.rs`)
+
+- `astro.on_spike(ev.neuron)` on every mature spike; `astro.decay_all(160.0)` in the periodic cognitive cycle (`tick_count % 8 == 0`).
+- Fixed-size young-neuron queue `young_neurons: [(u32, u64); 8]` — max 8 concurrent young neurons, each with a **10 s** evaluation window (`now_us + 10_000_000`); expired entries are evaluated with swap-remove.
+- A spawn wires the young neuron with 2 incoming sensory synapses (weights `0.5`, delay `1_000 µs`) + 1 outgoing associative synapse (weight `0.4`), then resets `last_epistemic_err = 0.0` (at most one spawn per error burst).
+- Telemetry: `"active_neurons"`, `"mean_weight"`, `"mean_mu"` fields in the `daemon.jsonl` heartbeat.
+
+---
+
+## Phase 7B — Behavioral Timescale Synaptic Plasticity (`src/plasticity/btsp.rs`, `d9e1516`)
+
+### Constants (`BtspRule::default()`: `tau_ms = 3_000.0`, `plateau_threshold = 0.65`, `eta = 0.25`, `w_max = 20.0`)
+
+| Constant | Value | Role |
+|---|---|---|
+| `BTSP_TAU_ELIGIBILITY_MS` | `3_000.0` | Eligibility trace decay time constant (seconds scale) |
+| `BTSP_PLATEAU_THRESHOLD` | `0.65` | Minimum `\|plateau_signal\|` to trigger remodeling |
+| `BTSP_LR` | `0.25` | One-shot plateau learning rate (`eta`) |
+| `BTSP_ELI_MAX` | `2.0` | Trace saturation cap |
+| `BTSP_MIN_ELIGIBLE_TRACE` | `0.05` | Minimum trace to participate in a plateau |
+| `BTSP_CONSUME_FRACTION` | `0.25` | Trace retained after a plateau (`elig *= 0.25`) |
+| `BTSP_METAPLASTICITY_INCREMENT` / `_MAX` | `0.05` / `0.95` | Per-plateau lock growth and cap |
+| `BTSP_MIN_MEANINGFUL_DW` | `0.01` | Meaningful-update threshold |
+
+### Rules
+
+```text
+mark_presynaptic_spike: eligibility[s] = (eligibility[s] + strength).min(2.0)   for sources[s] == pre
+decay_eligibility:      eligibility[s] *= exp(-dt_ms / 3_000.0)                 for all alive s
+apply_plateau:          if |plateau_signal| < 0.65 -> return 0
+                        gate = (1.0 - mu).max(0.0) * astro.plasticity_gate(sources[s])
+                        raw  = 0.25 * plateau_signal * eligibility[s] * gate
+                        dw   = soft-bounded (same sign rule as ThreeFactorStdp, w_max = 20.0)
+                        |dw| > 0.01 -> mu += 0.05 (cap 0.95), remodeled += 1
+                        eligibility[s] *= 0.25   (partial consumption)
+```
+
+The update is gated by **both** the local metaplasticity lock and the Phase 7A astrocyte gate, so heavily reinforced or consistently active neurons change strictly less than fresh ones under the same plateau.
+
+### Plateau triggers in `kartol-daemon.rs`
+
+| Trigger | Signal |
+|---|---|
+| Mature spike | `btsp.mark_presynaptic_spike(&mut slabs, ev.neuron, 0.5)` inside `if arena.is_mature(ev.neuron)` |
+| Genuine high prediction error | `epistemic_engine.observe_transition(...)` with `sig.prediction_error >= btsp.plateau_threshold` → `btsp.apply_plateau(&mut slabs, sig.prediction_error, &astro)` |
+| Delayed human social credit | `pending_vocal_tag` resolved by a human utterance → `btsp.apply_plateau(&mut slabs, 0.85, &astro)` |
+| Decay cadence | `btsp.decay_eligibility(&mut slabs, 160.0)` in the periodic cognitive cycle (next to `astro.decay_all(160.0)`) |
+
+Telemetry: `"btsp_updates":<u64>` (`btsp_updates_acc`, cumulative remodeled-synapse count) in the `daemon.jsonl` heartbeat.
+
+---
+
+## Phase 7C — Verification (`tests/plasticity_phase7.rs`, `0f6f470`)
+
+Deterministic, **offline** A/B proof suite — no `llama-server`, no GPU VRAM; each test runs on the pure-Rust zero-heap core in milliseconds.
+
+| Test | Proves |
+|---|---|
+| `test_agmp_astrocyte_gate_reduces_catastrophic_forgetting` | Two identical Task-1 synapses (`w = 15.0`) receive the same conflicting refutation sequence (`dopamine = -1.0`, `noradrenaline = 0.5`, 6 rounds). The astrocyte-gated arm (saturated trace → gate 0.15) retains **strictly more** weight than the unlocked baseline (gate 1.0); both arms leave a metaplasticity footprint (`mean_alive_metaplasticity > 0.0`), and the gated arm's `mu` stays strictly below baseline. |
+| `test_neurogenesis_spawn_mature_and_prune_lifecycle` | `NeuronArena::new(512)` with 384 mature neurons + slab `mean_mu > 0.75`: two high-error spawns grow `active_count` 384 → 386 (both immature); earned eligibility (`0.15 >= 0.1`) matures neuron 1, unearned neuron 2 is despawned; final `active_count == 385`. |
+| `test_btsp_bridges_seconds_scale_delay_and_respects_lock` | Spikes stamped on a free synapse and a locked one (`mu = 0.8`, saturated astrocyte trace → gate 0.15); after `decay_eligibility(2_500.0)` (trace retains `exp(-2500/3000) ≈ 0.435`), one plateau (`1.0`) yields `dw_free > 0.1` on the free synapse while `dw_locked < dw_free`, and only the free synapse counts as remodeled. |
+
+Unit tests: 3 in `src/plasticity/btsp.rs` (`btsp_one_shot_binds_across_2_5_second_delay`, `btsp_ignores_subthreshold_plateau`, `btsp_respects_astrocyte_and_metaplasticity_protection`), 4 in `src/plasticity/stdp_three_factor.rs`, plus `neurogenesis_spawn_eligibility_mature_despawn_lifecycle` in `kartol-daemon`.
+
+### Reproduce
+
+```bash
+cargo test --test plasticity_phase7   # Phase 7 A/B proof suite (offline, no GPU)
+cargo test --lib                      # includes the 3 btsp unit tests
+cargo test --bin kartol-daemon        # includes the daemon neurogenesis lifecycle test
+```
+
+> [!NOTE]
+> `tests/regime_phase3.rs` is intentionally **not** part of this suite: it requires a GPU without shared VRAM and fails while a live `llama-server` holds VRAM.
