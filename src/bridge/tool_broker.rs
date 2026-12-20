@@ -1,6 +1,6 @@
 //! Host tool broker providing perception and motor effectors (`list_dir`,
 //! `read_file_slice`, `search_code`, `read_telemetry_summary`, `write_file`,
-//! `append_file`, `run_command`, `fetch_url`).
+//! `append_file`, `run_command`, `fetch_url`, `search_knowledge`).
 //!
 //! Defaults to [`ToolPolicy::Autonomous`] so `kartol-core` operates as a full
 //! autonomous agent bounded only by standard Linux OS user permissions.
@@ -177,6 +177,19 @@ impl HostToolBroker {
                 self.tool_search_code(&rel, &pattern)
             }
             "read_telemetry_summary" => self.telemetry_summary.clone(),
+            // Strictly read-only knowledge search (Phase 9 Step 1B): allowed
+            // under BOTH policies because it only reads the SQLite FTS5 sidecar.
+            "search_knowledge" => {
+                let Some(query) = extract_json_str(args_json, "query") else {
+                    return "error: missing required 'query'".to_string();
+                };
+                if query.trim().is_empty() {
+                    return "error: empty 'query'".to_string();
+                }
+                let limit =
+                    extract_json_u64(args_json, "limit").unwrap_or(5).clamp(1, 10);
+                self.tool_search_knowledge(&query, limit)
+            }
             "write_file" | "append_file" | "run_command" | "fetch_url"
                 if self.policy == ToolPolicy::ReadOnlyJailed =>
             {
@@ -485,6 +498,105 @@ impl HostToolBroker {
         )
     }
 
+    /// Phase 9 Step 1B — read-only knowledge search over the SQLite FTS5
+    /// sidecar DB via direct `python3` argv (zero shell interpolation, zero
+    /// new crates, 0 MB VRAM). Runs strictly on the cold LLM organ worker
+    /// thread; never touches the SNN hot loop. Reuses the same concurrent
+    /// bounded pipe draining + hard timeout as [`Self::tool_run_command`] so
+    /// pipes can never deadlock.
+    fn tool_search_knowledge(&self, query: &str, limit: u64) -> String {
+        // DB path: explicit env override first, else the standard state dir.
+        let db_path = match std::env::var("KARTOL_KNOWLEDGE_DB") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                PathBuf::from(home).join(".local/state/kartol/knowledge.db")
+            }
+        };
+        if !db_path.exists() {
+            return format!("knowledge base not initialized at {}", db_path.display());
+        }
+
+        // Locate the stdlib-only query CLI relative to the broker root, with a
+        // current-dir fallback (tests anchor the broker in a temp dir).
+        let script = self.root().join("tools/knowledge/query_knowledge.py");
+        let script = if script.exists() {
+            script
+        } else {
+            PathBuf::from("tools/knowledge/query_knowledge.py")
+        };
+        if !script.exists() {
+            return "error: knowledge query script not found (tools/knowledge/query_knowledge.py)".to_string();
+        }
+
+        let mut child = match Command::new("python3")
+            .arg(&script)
+            .args([
+                "--db",
+                &db_path.to_string_lossy(),
+                "--query",
+                query,
+                "--limit",
+                &limit.to_string(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return format!("error: failed to spawn python3: {}", e),
+        };
+
+        let stdout_reader = child.stdout.take().map(|p| spawn_bounded_reader(p));
+        let stderr_reader = child.stderr.take().map(|p| spawn_bounded_reader(p));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_reader {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_reader {
+                            let _ = h.join();
+                        }
+                        return "error: knowledge query timed out after 5s".to_string();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return format!("error: wait failed: {}", e),
+            }
+        };
+
+        let stdout_str = stdout_reader
+            .map(|h| h.join().unwrap_or_default())
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+        let stderr_str = stderr_reader
+            .map(|h| h.join().unwrap_or_default())
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+
+        let code = status.code().unwrap_or(-1);
+        if code != 0 {
+            return format!(
+                "error: knowledge query failed (exit_code={}): {}",
+                code,
+                truncate_utf8(stderr_str.trim().to_string(), 512)
+            );
+        }
+        let trimmed = stdout_str.trim();
+        if trimmed.is_empty() {
+            "(no output from knowledge query)".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     fn tool_search_code(&self, rel: &str, pattern: &str) -> String {
         let start = match self.resolve_path(rel, true) {
             Ok(p) => p,
@@ -589,10 +701,10 @@ impl HostToolBroker {
 pub fn tools_schema_json(policy: ToolPolicy) -> &'static str {
     match policy {
         ToolPolicy::ReadOnlyJailed => {
-            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]"#
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"}},"required":["query"],"additionalProperties":false}}}]"#
         }
         ToolPolicy::Autonomous => {
-            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}}]"#
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"}},"required":["query"],"additionalProperties":false}}}]"#
         }
     }
 }
@@ -886,7 +998,106 @@ mod tests {
 
     #[test]
     fn tools_schema_json_both_policies_are_valid_json() {
-        assert_valid_json_shape(tools_schema_json(ToolPolicy::ReadOnlyJailed));
-        assert_valid_json_shape(tools_schema_json(ToolPolicy::Autonomous));
+        let jailed = tools_schema_json(ToolPolicy::ReadOnlyJailed);
+        let autonomous = tools_schema_json(ToolPolicy::Autonomous);
+        assert_valid_json_shape(&jailed);
+        assert_valid_json_shape(&autonomous);
+        // Phase 9 Step 1B: the strictly read-only knowledge search tool must
+        // be advertised under BOTH policies.
+        assert!(jailed.contains("\"search_knowledge\""));
+        assert!(autonomous.contains("\"search_knowledge\""));
+    }
+
+    /// Both `search_knowledge` tests mutate `KARTOL_KNOWLEDGE_DB`; cargo runs
+    /// tests in parallel threads, so env access is serialized through this
+    /// mutex (poisoned locks are irrelevant here — the value still holds).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn search_knowledge_handles_missing_db_gracefully() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let missing =
+            std::env::temp_dir().join("kartol_knowledge_missing_test.db");
+        let _ = std::fs::remove_file(&missing);
+        std::env::set_var("KARTOL_KNOWLEDGE_DB", &missing);
+
+        // Strictly read-only: must work under BOTH policies and never panic.
+        for policy in [ToolPolicy::Autonomous, ToolPolicy::ReadOnlyJailed] {
+            let mut b = broker(policy);
+            let out = b.execute_tool("search_knowledge", r#"{"query":"anything"}"#);
+            assert!(
+                out.starts_with("knowledge base not initialized at "),
+                "unexpected output: {}",
+                out
+            );
+            assert!(out.contains("kartol_knowledge_missing_test.db"));
+        }
+
+        // Missing / whitespace-only query must be rejected cleanly too.
+        let mut b = broker(ToolPolicy::Autonomous);
+        assert_eq!(
+            b.execute_tool("search_knowledge", "{}"),
+            "error: missing required 'query'"
+        );
+        assert_eq!(
+            b.execute_tool("search_knowledge", r#"{"query":"   "}"#),
+            "error: empty 'query'"
+        );
+
+        std::env::remove_var("KARTOL_KNOWLEDGE_DB");
+    }
+
+    #[test]
+    fn search_knowledge_queries_real_temp_sqlite_db() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db_path = std::env::temp_dir()
+            .join(format!("kartol_knowledge_real_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+
+        // Build a tiny FTS5 knowledge DB matching the schema produced by
+        // tools/knowledge/build_knowledge.py (documents + chunks + external-
+        // content chunks_fts). Stdlib-only python3, direct argv — no shell.
+        let setup = r#"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.executescript("""
+CREATE TABLE documents(id INTEGER PRIMARY KEY, source TEXT NOT NULL, lang TEXT NOT NULL, license TEXT NOT NULL, sha256 TEXT UNIQUE NOT NULL, title TEXT);
+CREATE TABLE chunks(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL, chunk_idx INTEGER NOT NULL, text TEXT NOT NULL, token_est INTEGER NOT NULL, split TEXT NOT NULL);
+CREATE VIRTUAL TABLE chunks_fts USING fts5(text, content='chunks', content_rowid='id', tokenize='unicode61');
+""")
+conn.execute("INSERT INTO documents(id, source, lang, license, sha256, title) VALUES (1, 'phase9_test.md', 'en', 'MIT', 'deadbeef', 'Phase 9 test')")
+text = "The snn telemetry pipeline reports spike rates every tick."
+conn.execute("INSERT INTO chunks(id, doc_id, chunk_idx, text, token_est, split) VALUES (1, 1, 0, ?, 12, 'train')", (text,))
+conn.execute("INSERT INTO chunks_fts(rowid, text) VALUES (1, ?)", (text,))
+conn.commit()
+conn.close()
+"#;
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg(setup)
+            .arg(&db_path)
+            .status()
+            .expect("spawn python3 for test DB setup");
+        assert!(status.success(), "test DB setup failed");
+
+        std::env::set_var("KARTOL_KNOWLEDGE_DB", &db_path);
+        let mut b = broker(ToolPolicy::Autonomous);
+        let out = b.execute_tool(
+            "search_knowledge",
+            r#"{"query":"snn telemetry spike","limit":3}"#,
+        );
+        assert!(
+            out.contains("spike rates"),
+            "expected snippet in output, got: {}",
+            out
+        );
+        assert!(
+            out.contains("phase9_test.md"),
+            "expected source attribution in output, got: {}",
+            out
+        );
+
+        std::env::remove_var("KARTOL_KNOWLEDGE_DB");
+        let _ = std::fs::remove_file(&db_path);
     }
 }

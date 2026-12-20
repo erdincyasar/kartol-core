@@ -105,7 +105,7 @@ src/
     ├── metacognitive.rs           # Phase 8 Step 4A: zero-heap MetacognitiveMonitor composing AGENT_CAPABILITY_MODEL with fixed-bin calibration CALIBRATION_STATE (5-bin ECE + Brier EMA) and ACTION_OUTCOME_ERROR tracking; purely observational, no gates
     └── population_encoder.rs     # Phase 6: zero-heap 2048-bit n-gram FlyHash Sdr2048 (64 active bits) + Top-8 projection to neurons 0..62
 └── bridge/                       # Phase 4.2 (Implemented): Autonomous Organ Tools & 2-Stage HTTP Client
-    ├── tool_broker.rs            # HostToolBroker (ToolPolicy::Autonomous default: read/write/run_command/fetch_url; optional ReadOnlyJailed); concurrent bounded pipe draining (8 KiB/stream) kills >64 KiB run_command deadlocks; fetch_url = http(s)-only direct curl argv, 256 KiB cap
+    ├── tool_broker.rs            # HostToolBroker (ToolPolicy::Autonomous default: read/write/run_command/fetch_url; optional ReadOnlyJailed); concurrent bounded pipe draining (8 KiB/stream) kills >64 KiB run_command deadlocks; fetch_url = http(s)-only direct curl argv, 256 KiB cap; search_knowledge = Phase 9 Step 1B read-only SQLite FTS5 query via isolated python3 argv sidecar (KARTOL_KNOWLEDGE_DB, 5 s timeout, allowed under both policies)
     └── llm_organ.rs              # Pure-Rust TcpStream 2-stage LlmOrgan + non-blocking LlmWorkerHandle
 └── ipc/                          # Phase 4.2 (Implemented): Shared Room Unix Socket
     └── room_socket.rs            # 0600 Unix domain socket RoomServer (SOCIAL_CHANNEL=63) + insights.jsonl

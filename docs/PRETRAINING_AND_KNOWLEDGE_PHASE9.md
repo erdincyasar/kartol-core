@@ -9,7 +9,7 @@ Colab Pro — with zero impact on the pure-Rust SNN hot loop.
 | Stage | Scope | Status |
 |-------|-------|--------|
 | **1A** | Isolated Python sidecar: SQLite FTS5 knowledge builder (`tools/knowledge/`), stdlib-only query CLI, offline tests | ✅ Done (this doc) |
-| **1B** | Read-only `search_knowledge` tool in `tool_broker` invoking the query CLI (zero new crates, 0 MB VRAM) | Planned |
+| **1B** | Read-only `search_knowledge` tool in `tool_broker` invoking the query CLI (zero new crates, 0 MB VRAM) | ✅ Done |
 | **2** | Offline SNN pretraining on the exported `train_events.jsonl` stream | Planned |
 | **3** | Live retrieval integration: daemon queries `knowledge.db` at cold-path only | Planned |
 | **4** | Evaluation & ablation harness (retrieval quality, latency, VRAM budget) | Planned |
@@ -103,3 +103,30 @@ python3 tools/knowledge/build_knowledge.py --local-dir ./corpus \
 
 Output lines: `[1] (lang=tr, source=..., score=...) <snippet>`; an empty
 result exits 0 with `no matching knowledge chunks`.
+
+## Step 1B Usage — `search_knowledge` host tool
+
+The daemon's `HostToolBroker` (`src/bridge/tool_broker.rs`) exposes a
+read-only `search_knowledge` tool that shells out to the stdlib-only query
+CLI with **direct argv** (no shell interpolation):
+
+```text
+python3 tools/knowledge/query_knowledge.py --db <path> --query <text> --limit <n>
+```
+
+Behavior contract:
+
+- **DB path**: env `KARTOL_KNOWLEDGE_DB`, else `$HOME/.local/state/kartol/knowledge.db`.
+  Missing DB degrades gracefully to `knowledge base not initialized at <path>`
+  (never an error exit for the LLM organ).
+- **Policy**: allowed under BOTH `ToolPolicy::Autonomous` and
+  `ToolPolicy::ReadOnlyJailed`; advertised in `tools_schema_json` for both.
+- **Hardening**: ~5 s wall-clock timeout (child killed on expiry), bounded
+  concurrent pipe draining (8 KiB/stream, same machinery as `run_command`),
+  stderr truncated to 512 chars on non-zero exit, `limit` clamped to `1..10`.
+- **Budget**: zero new Rust crates; the Python sidecar is stdlib-only and
+  runs on the cold LLM organ worker thread — the SNN hot loop is untouched
+  (0 MB VRAM, no heap growth in the hot path).
+
+The tool list in `llm_organ.rs` system prompts mentions `search_knowledge`
+for both policies so the model knows it can query the knowledge base.
