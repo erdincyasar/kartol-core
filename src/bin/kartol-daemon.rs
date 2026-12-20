@@ -299,6 +299,50 @@ fn intrinsic_curiosity_drive(curiosity_evidence: f32) -> f32 {
     (curiosity_evidence - 0.45).max(0.0) * 1.4
 }
 
+/// Phase 8 Step 1B: live cognitive modulator drivers (pure, zero-heap).
+///
+/// - **Noradrenaline (`bus.noradrenaline`)** — epistemic surprise / prediction
+///   error: rises when the surprise z-score or the decaying prediction-error
+///   peak crosses its alerting thresholds.
+/// - **Serotonin (`bus.serotonin`)** — slow calm-stability / patience signal:
+///   gently grows while predictions stay verified (low error, calm z-score)
+///   and dampens on epistemic refutation.
+///
+/// BOUNDARY 1 (CRITICAL): serotonin is driven PURELY from cognitive state —
+/// never from `HardwareGovernor`, CPU/GPU temperature, VRAM or any hardware
+/// metric. `dopamine` and `acetylcholine` keep their existing daemon-side
+/// semantics and are untouched here.
+fn update_cognitive_modulators(
+    bus: &mut NeuromodulatorBus,
+    surprise_z: f32,
+    prediction_error: f32,
+    external_event: bool,
+    refuted: bool,
+) {
+    // Noradrenaline: alerting rise on high epistemic surprise / prediction
+    // error (external novelty also passes through the same driver).
+    if external_event || surprise_z > 1.2 || prediction_error > 0.25 {
+        let boost = (prediction_error * 0.35 + (surprise_z - 1.2).max(0.0) * 0.12).min(0.35);
+        bus.noradrenaline = (bus.noradrenaline + boost).clamp(0.0, 1.0);
+    }
+    // Serotonin: slow cognitive stability / patience signal.
+    if refuted {
+        // Refutation gently dampens calm stability.
+        bus.serotonin = (bus.serotonin * 0.85).max(0.0);
+    } else if prediction_error < 0.15 && surprise_z.abs() < 1.0 {
+        // Sustained non-refuted predictability grows calm stability.
+        bus.serotonin = (bus.serotonin + 0.03).min(1.0);
+    }
+}
+
+/// Phase 8 Step 1B: serotonin-modulated exploration-noise floor for the
+/// `N_EXPLORE` evidence channel. High 5-HT (calm, verified predictability)
+/// lowers impulsive exploration; the floor stays within `[0.05, 0.40]` so
+/// `ActionSelector` remains responsive and `N_SUMMON_LLM` is never starved.
+fn serotonin_exploration_noise(serotonin: f32) -> f32 {
+    (0.40 - 0.35 * serotonin.clamp(0.0, 1.0)).clamp(0.05, 0.40)
+}
+
 /// Pure predicate: keep `curiosity_evidence` alive across a cognitive cycle
 /// even though an LLM call is in flight, when a peer just entered the room.
 /// Without this, a `PeerEntered` arriving while the startup bootstrap summon
@@ -432,6 +476,9 @@ fn main() -> io::Result<()> {
     // and the last external sensory neuron seen (young-neuron wiring anchor).
     let mut last_epistemic_err: f32 = 0.0;
     let mut last_sensory_neuron: u32 = 0;
+    // Phase 8 Step 1B: per-cognitive-cycle flags for the live NE/5-HT drivers.
+    let mut external_event_this_cycle = false;
+    let mut refuted_this_cycle = false;
     let mut bus = NeuromodulatorBus::default();
     let mut governor = HardwareGovernor::default();
     // --llm-endpoint varsa VRAM muafiyeti tüm çalışma boyunca sabit açık kalır:
@@ -1018,6 +1065,9 @@ fn main() -> io::Result<()> {
                 bus.hawkes_event(ev.t_us);
                 let z = bus.surprise_zscore(drive);
                 last_surprise_z = z;
+                if ev.source == EventSource::External {
+                    external_event_this_cycle = true;
+                }
                 if bus.prefilter(z, 1.2) || ev.source == EventSource::External {
                     bus.dopamine = (bus.dopamine + 0.08).min(1.0);
                 }
@@ -1041,6 +1091,9 @@ fn main() -> io::Result<()> {
                                 // Phase 7A: track the decaying peak prediction error
                                 // that gates silent-synapse neurogenesis.
                                 last_epistemic_err = last_epistemic_err.max(sig.prediction_error);
+                                if sig.prediction_error > 0.0 || sig.omission > 0.0 {
+                                    refuted_this_cycle = true;
+                                }
                                 // Phase 7B: a genuine high prediction error is a
                                 // dendritic plateau candidate — one-shot BTSP
                                 // remodeling of all eligible synapses.
@@ -1118,7 +1171,9 @@ fn main() -> io::Result<()> {
 
         // Periodic cognitive cycle: STDP, DMN replay, contextual D1/D2 competition.
         if tick_count % 8 == 0 {
-            bus.tick(20.0, 2_000.0);
+            // Phase 8 Step 1B: decoupled per-channel decay (DA 1.5 s, NE 3.0 s,
+            // ACh 5.0 s, 5-HT 20.0 s) instead of a single shared tau.
+            bus.tick_decoupled(20.0);
             // Phase 7A: slow astrocyte relaxation across the ~160 ms cognitive cycle.
             astro.decay_all(160.0);
             // Phase 7B: decay the BTSP eligibility trace on the same ~160 ms cycle.
@@ -1150,6 +1205,9 @@ fn main() -> io::Result<()> {
                 let sweep = epistemic_engine.step(&mut rules, now_us);
                 curiosity_evidence =
                     (curiosity_evidence + sweep.prediction_error * EPISTEMIC_TRANSITION_GAIN).min(2.2);
+                if sweep.omission > 0.0 {
+                    refuted_this_cycle = true;
+                }
                 // Phase 7A: the neurogenesis trigger input decays gently each cycle.
                 last_epistemic_err = last_epistemic_err.max(sweep.prediction_error) * 0.92;
 
@@ -1222,6 +1280,18 @@ fn main() -> io::Result<()> {
                     (curiosity_evidence + DMN_REPLAY_CURIOSITY_GAIN * (n_links.min(4) as f32)).min(2.2);
             }
 
+            // Phase 8 Step 1B: live cognitive modulator drivers (NE surprise /
+            // 5-HT calm stability, Boundary-1 safe: cognitive state only).
+            update_cognitive_modulators(
+                &mut bus,
+                last_surprise_z,
+                last_epistemic_err,
+                external_event_this_cycle,
+                refuted_this_cycle,
+            );
+            external_event_this_cycle = false;
+            refuted_this_cycle = false;
+
             last_ctx_features = [
                 (burst_evidence * 0.5).clamp(0.0, 1.0),
                 if !has_peer { 1.0 } else { 0.0 },
@@ -1234,7 +1304,10 @@ fn main() -> io::Result<()> {
             ];
             let has_human_msg = pending_human_msg.is_some();
             let can_summon = !llm_busy && llm_worker.is_some() && llm_backoff.can_attempt(now_us);
-            let explore_evidence = burst_evidence.max(curiosity_evidence.min(0.85));
+            // Phase 8 Step 1B: serotonin-gated exploration-noise floor — calm
+            // (high 5-HT) lowers impulsive exploration within [0.05, 0.40].
+            let explore_noise = serotonin_exploration_noise(bus.serotonin);
+            let explore_evidence = burst_evidence.max(curiosity_evidence.min(0.85)).max(explore_noise);
             let intrinsic_summon =
                 if can_summon && endogenous_summon_allowed(
                     endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us),
@@ -1463,9 +1536,10 @@ mod tests {
     use super::{
         endogenous_curiosity_ready, endogenous_summon_allowed, intrinsic_curiosity_drive,
         peer_entered_curiosity_evidence, preserve_curiosity_while_busy, reclaim_neuron_synapses,
-        should_arm_social_credit_timer, social_timeout_expired, AstrocyteGate,
-        mean_alive_metaplasticity, CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN,
-        EPISTEMIC_TRANSITION_GAIN, NeuronArena, SynapseSlabAllocator, ThreeFactorStdp,
+        serotonin_exploration_noise, should_arm_social_credit_timer, social_timeout_expired,
+        update_cognitive_modulators, AstrocyteGate, mean_alive_metaplasticity,
+        CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN, EPISTEMIC_TRANSITION_GAIN, NeuronArena,
+        SynapseSlabAllocator, ThreeFactorStdp,
     };
 
     #[test]
@@ -1752,5 +1826,153 @@ mod tests {
         }
         // Reclaimed slots returned to the free pool and are reusable.
         assert!(slabs.add_synapse(7, 8, 0.5, 1_000).is_some());
+    }
+
+    /// Phase 8 Step 1B (L3/L4): deterministic headless 1000-step run over the
+    /// daemon's exact modulator + action-selection substrate.
+    ///
+    /// Phases: (a) calm predictable cycles, (b) surprise bursts, (c) refutation
+    /// events, (d) recovery. L3: all four cognitive channels rise above 0.05
+    /// at some point and stay inside [0, 1]; the independent per-channel decay
+    /// ordering is preserved; the ActionSelector never locks to 100%
+    /// N_SUMMON_LLM nor to zero activity. L4: per-step duration p99 < 1000 µs.
+    #[test]
+    fn phase8_stage1b_headless_1000_steps_l3_l4() {
+        use kartol_core::action::ActionSelection;
+        use kartol_core::modulator::NeuromodulatorBus;
+        use std::time::Instant;
+
+        let mut bus = NeuromodulatorBus::default();
+        let mut action_sel = ActionSelection::default();
+
+        // [N_OBSERVE, N_EXPLORE, N_CONSOLIDATE, N_SUMMON_LLM]
+        let mut counts = [0u32; 4];
+        // [dopamine, noradrenaline, acetylcholine, serotonin] peaks.
+        let mut max_seen = [0.0f32; 4];
+
+        // L4: fixed-size timing array (zero heap in the hot loop).
+        let mut durations_us = [0u64; 1000];
+
+        for step in 0..1000u32 {
+            // Deterministic phase schedule.
+            let (surprise_z, prediction_error, external, refuted) = if step < 300 {
+                (0.2, 0.05, false, false) // (a) calm predictable cycles
+            } else if step < 600 {
+                (2.5, 0.6, true, false) // (b) surprise bursts
+            } else if step < 700 {
+                (1.8, 0.4, false, true) // (c) refutation events
+            } else {
+                (0.1, 0.02, false, false) // (d) recovery
+            };
+
+            let t0 = Instant::now();
+
+            // Decoupled per-channel decay (daemon cognitive-cycle cadence).
+            bus.tick_decoupled(20.0);
+
+            // Live cognitive modulator drivers under test.
+            update_cognitive_modulators(&mut bus, surprise_z, prediction_error, external, refuted);
+
+            // Existing daemon-side drivers stay untouched: dopamine rises on
+            // prefilter-passing novelty / external events; acetylcholine rises
+            // when an LLM response lands (simulated every 50 steps).
+            if external || surprise_z > 2.0 {
+                bus.dopamine = (bus.dopamine + 0.08).clamp(0.0, 1.0);
+            }
+            if step % 50 == 0 {
+                bus.acetylcholine = (bus.acetylcholine + 0.15).clamp(0.0, 1.0);
+            }
+
+            // Action selection through the same evidence vector the daemon uses.
+            if step % 8 == 0 {
+                let explore_noise = serotonin_exploration_noise(bus.serotonin);
+                assert!(
+                    (0.05..=0.40).contains(&explore_noise),
+                    "exploration noise left [0.05, 0.40] at step {step}: {explore_noise}"
+                );
+                let burst_evidence: f32 = if (300..600).contains(&step) { 1.2 } else { 0.0 };
+                // Human-message summon (2.8) on a minority of cycles only, so
+                // the selector can never lock to 100% N_SUMMON_LLM.
+                let summon_evidence = if step % 64 == 0 { 2.8 } else { 0.05 };
+                let explore_evidence = burst_evidence.max(explore_noise);
+                let evidence = [
+                    0.55,
+                    explore_evidence,
+                    if bus.dopamine < 0.2 { 0.4 } else { 0.1 },
+                    summon_evidence,
+                ];
+                let ctx = [0.5, 0.0, 0.5, bus.acetylcholine.clamp(0.0, 1.0)];
+                let chosen = action_sel.select_contextual(ctx, evidence, bus.dopamine);
+                counts[ActionSelection::core_index(chosen)] += 1;
+            }
+
+            max_seen[0] = max_seen[0].max(bus.dopamine);
+            max_seen[1] = max_seen[1].max(bus.noradrenaline);
+            max_seen[2] = max_seen[2].max(bus.acetylcholine);
+            max_seen[3] = max_seen[3].max(bus.serotonin);
+
+            for v in [
+                bus.dopamine,
+                bus.noradrenaline,
+                bus.acetylcholine,
+                bus.serotonin,
+            ] {
+                assert!(
+                    (0.0..=1.0).contains(&v),
+                    "modulator channel left [0, 1] at step {step}: {v}"
+                );
+            }
+
+            durations_us[step as usize] = t0.elapsed().as_micros() as u64;
+        }
+
+        // ---- L3 assertions ----
+        // Every cognitive channel must rise above 0.05 somewhere in the run.
+        let names = ["dopamine", "noradrenaline", "acetylcholine", "serotonin"];
+        for (i, name) in names.iter().enumerate() {
+            assert!(
+                max_seen[i] > 0.05,
+                "{name} never rose above 0.05 (peak {})",
+                max_seen[i]
+            );
+        }
+
+        // Independent decay ordering: DA (1.5 s) decays fastest, 5-HT (20 s)
+        // slowest — one shared tau could not preserve this.
+        let mut probe = NeuromodulatorBus::default();
+        probe.dopamine = 1.0;
+        probe.noradrenaline = 1.0;
+        probe.acetylcholine = 1.0;
+        probe.serotonin = 1.0;
+        probe.tick_decoupled(20.0);
+        assert!(probe.dopamine < probe.noradrenaline, "DA must decay faster than NE");
+        assert!(
+            probe.noradrenaline < probe.acetylcholine,
+            "NE must decay faster than ACh"
+        );
+        assert!(
+            probe.acetylcholine < probe.serotonin,
+            "ACh must decay faster than 5-HT"
+        );
+
+        // The selector never locks to 100% N_SUMMON_LLM and never goes idle.
+        let total: u32 = counts.iter().sum();
+        assert!(total > 0, "action selector went idle");
+        assert!(
+            counts[3] < total,
+            "ActionSelector locked to 100% N_SUMMON_LLM"
+        );
+        assert!(
+            counts[0] + counts[1] + counts[2] > 0,
+            "no non-summon activity at all"
+        );
+
+        // ---- L4 assertion: per-step p99 < 1000 µs ----
+        durations_us.sort_unstable();
+        let p99 = durations_us[990];
+        assert!(
+            p99 < 1_000,
+            "per-step p99 = {p99} µs exceeds the 1000 µs budget"
+        );
     }
 }

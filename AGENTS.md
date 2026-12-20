@@ -32,7 +32,7 @@ This document is the binding reference for all coding agents and human contribut
 | `gate` | `src/gate/dentate_gate.rs` | Feed-forward `DentateGate` seizure barrier (decoupled from serotonin) |
 | `pacemaker` | `src/pacemaker/endogenous.rs` | `EndogenousPacemaker` (discrete `Internal` SO + spindle waves) |
 | `plasticity` | `src/plasticity/stdp_three_factor.rs`, `btsp.rs` | `ThreeFactorStdp`, `AstrocyteGate` (AGMP 4th factor), `BtspRule` (behavioral-timescale plasticity), metaplasticity relaxation, silent-synapse neurogenesis — see `docs/NEUROPLASTICITY_PHASE7.md` |
-| `modulator` | `src/modulator/bus.rs` | `NeuromodulatorBus` (cognitive signals + $O(1)$ Hawkes + Welford surprise) |
+| `modulator` | `src/modulator/bus.rs` | `NeuromodulatorBus` (cognitive signals + $O(1)$ Hawkes + Welford surprise); Phase 8 decoupled per-channel decay via `tick_decoupled` (DA 1.5 s, NE 3 s, ACh 5 s, 5-HT 20 s) — see `docs/COGNITIVE_ARCHITECTURE_PHASE8.md` |
 | `governor` | `src/governor/mod.rs` | `HardwareGovernor` / `SafetyMachine` (`metabolic_throttle` in `0.1..=1.0`) |
 | `dmn` | `src/dmn/episodic_replay.rs` | `EpisodicBuffer` (`RingBuffer<EpisodicTrace, 4096>`) + `run_dmn_replay_step` |
 | `action` | `src/action/basal_ganglia.rs` | `ActionSelection` D1/D2 competition + plastic contextual `[context][core]` D1/D2 reinforcement |

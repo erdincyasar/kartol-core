@@ -193,4 +193,5 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 - [docs/PERSISTENCE_PHASE3.md](docs/PERSISTENCE_PHASE3.md) — Atomic `KRTLCHK1` / `KRTLCHK2` binary checkpoint format, crash recovery, and daemon `--resume` lifecycle
 - [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md) — Live `Qwen4-35B-A3B` + `kartol-daemon` + `kartol-room` runbook (RTX 4060 flags, troubleshooting)
 - [docs/NEUROPLASTICITY_PHASE7.md](docs/NEUROPLASTICITY_PHASE7.md) — Phase 7 neuro-plasticity: AGMP 4th-factor astrocyte gating, live silent-synapse neurogenesis, BTSP behavioral-timescale plasticity, and the deterministic offline A/B proof suite
+- [docs/COGNITIVE_ARCHITECTURE_PHASE8.md](docs/COGNITIVE_ARCHITECTURE_PHASE8.md) — Phase 8 cognitive architecture: decoupled 4-channel modulator decay (DA 1.5 s / NE 3 s / ACh 5 s / 5-HT 20 s), live noradrenaline surprise & serotonin calm-stability drivers, serotonin-gated exploration noise, and the L3/L4 headless 1000-step proof
 - [LICENSE](LICENSE) — MIT License
