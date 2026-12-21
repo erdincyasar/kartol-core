@@ -145,6 +145,9 @@ def train(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[urchin] device: {device}"
           + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+    if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+        print(f"[urchin] NOTE: {torch.cuda.device_count()} GPUs visible; single-GPU "
+              "training uses cuda:0 only (16 GB on Kaggle T4), VRAM is NOT pooled.")
 
     # ---- model ------------------------------------------------------------
     class UrchinLIF(torch.nn.Module):
@@ -184,11 +187,13 @@ def train(args):
             the surrogate-gradient settling loop inside each token.
             """
             b_sz, seq_len = tokens.shape
+            if seq_len < 2:
+                raise ValueError("seq_len must be >= 2 for next-token prediction")
             drive_all = ALPHA_EXC * (F.softplus(self.embed[tokens]) - LN2)  # [B,T,128]
             v = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
             vr = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
             losses = []
-            for t in range(seq_len):
+            for t in range(seq_len - 1):
                 drive = drive_all[:, t]
                 spikes = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
                 for _ in range(SETTLE_STEPS):
@@ -204,7 +209,7 @@ def train(args):
                 # Decode from final membrane potentials (matches Rust decode).
                 logits = v @ self.w_dec.t() + self.b_dec
                 losses.append(F.cross_entropy(
-                    logits.reshape(-1, vocab_size), tokens[:, t]))
+                    logits.reshape(-1, vocab_size), tokens[:, t + 1]))
             return torch.stack(losses).mean()
 
     model = UrchinLIF().to(device)

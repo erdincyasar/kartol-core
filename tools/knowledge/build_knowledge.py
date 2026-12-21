@@ -45,9 +45,9 @@ CHUNK_MIN_CHARS = 200
 #   40% Turkish, 40% English (cosmopedia), 20% English (BabyLM).
 HF_PILOT_SOURCES = [
     # (share, lang, source_label, hf_dataset_ids)
-    (0.40, "tr", "cosmos-turkish/FineWeb2-TR", ["cosmosturkish/cosmos_tv3_tr"]),
-    (0.40, "en", "HuggingFaceTB/cosmopedia", ["HuggingFaceTB/cosmopedia-v2"]),
-    (0.20, "en", "BabyLM", ["maxadler/babyLM"]),
+    (0.40, "tr", "cosmos-turkish", ["ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0"]),
+    (0.40, "en", "HuggingFaceTB/cosmopedia", ["HuggingFaceTB/cosmopedia-v2", "HuggingFaceTB/cosmopedia"]),
+    (0.20, "en", "fineweb-edu", ["HuggingFaceFW/fineweb-edu"]),
 ]
 
 TURKISH_SPECIFIC = set("çğıöşüÇĞİÖŞÜ")

@@ -317,5 +317,33 @@ class KnowledgeBuildTest(unittest.TestCase):
         self.assertIn("kartol-train", r.stdout)
 
 
+class Phase9BugfixRegressionTest(unittest.TestCase):
+    """Regression guards for the Phase 9 pre-training bugfix (task-9)."""
+
+    def test_hf_pilot_sources_use_verified_dataset_ids(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("build_knowledge", BUILD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ids = {ds for _s, _l, _lab, dss in mod.HF_PILOT_SOURCES for ds in dss}
+        for good in ("ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0",
+                     "HuggingFaceTB/cosmopedia-v2",
+                     "HuggingFaceTB/cosmopedia",
+                     "HuggingFaceFW/fineweb-edu"):
+            self.assertIn(good, ids)
+        for bad in ("cosmosturkish/cosmos_tv3_tr", "maxadler/babyLM"):
+            self.assertNotIn(bad, ids)
+        self.assertAlmostEqual(sum(s for s, *_ in mod.HF_PILOT_SOURCES), 1.0)
+
+    def test_urchin_trainer_uses_next_token_target(self):
+        src_path = os.path.join(os.path.dirname(HERE), "urchin", "train_urchin.py")
+        with open(src_path, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("tokens[:, t + 1]", src)
+        self.assertNotIn("tokens[:, t])", src)
+        self.assertIn("for t in range(seq_len - 1):", src)
+        self.assertIn("seq_len must be >= 2", src)
+
+
 if __name__ == "__main__":
     unittest.main()

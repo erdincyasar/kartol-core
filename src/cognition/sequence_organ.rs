@@ -41,8 +41,9 @@ pub struct SequencePrediction {
     pub confidence: f32,
     /// Number of neurons that spiked in the final settling step.
     pub spike_count: u32,
-    /// `1.0 - prob(actual next token)`, or `0.0` when the actual next token
-    /// is unknown (the case for the standalone `step_token` API).
+    /// `1.0 - prob(token_id)` under the PREVIOUS step's decoder output, i.e.
+    /// how surprised the organ was by the token that actually arrived;
+    /// `0.0` on the first token after construction / `reset_state`.
     pub prediction_error: f32,
 }
 
@@ -86,6 +87,15 @@ pub struct SequencePredictionOrgan {
     spikes: [u8; URCHIN_NEURONS],
     /// Token predicted by the previous `step_token` call, if any.
     pub last_predicted: Option<u32>,
+    /// Membrane potentials after the previous `step_token` (decoder input
+    /// that produced the previous prediction).
+    prev_v_exc: [f32; URCHIN_NEURONS],
+    /// Whether `prev_v_exc` holds a valid previous state.
+    has_prev: bool,
+    /// Softmax max-logit / sum-exp of the previous decode (two-pass cache),
+    /// so the prediction error needs only one extra dot product.
+    prev_max_logit: f32,
+    prev_sum_exp: f32,
 }
 
 impl Default for SequencePredictionOrgan {
@@ -148,6 +158,10 @@ impl SequencePredictionOrgan {
             v_res: [0.0; URCHIN_NEURONS],
             spikes: [0; URCHIN_NEURONS],
             last_predicted: None,
+            prev_v_exc: [0.0; URCHIN_NEURONS],
+            has_prev: false,
+            prev_max_logit: 0.0,
+            prev_sum_exp: 0.0,
         }
     }
 
@@ -179,6 +193,25 @@ impl SequencePredictionOrgan {
         self.v_res = [0.0; URCHIN_NEURONS];
         self.spikes = [0; URCHIN_NEURONS];
         self.last_predicted = None;
+        self.prev_v_exc = [0.0; URCHIN_NEURONS];
+        self.has_prev = false;
+        self.prev_max_logit = 0.0;
+        self.prev_sum_exp = 0.0;
+    }
+
+    /// Probability of `token` under the previous decode, reusing the cached
+    /// two-pass softmax max/sum over `prev_v_exc`. Zero heap.
+    #[inline]
+    fn prev_softmax_prob(&self, token: usize) -> f32 {
+        if self.prev_sum_exp <= 0.0 {
+            return 0.0;
+        }
+        let row = &self.w_dec[token * URCHIN_NEURONS..(token + 1) * URCHIN_NEURONS];
+        let mut logit = self.b_dec[token];
+        for (w, vi) in row.iter().zip(self.prev_v_exc.iter()) {
+            logit += w * *vi;
+        }
+        (logit - self.prev_max_logit).exp() / self.prev_sum_exp
     }
 
     /// Event-driven serial CPU inference for one token.
@@ -200,6 +233,15 @@ impl SequencePredictionOrgan {
         if tok >= self.vocab_size {
             return SequencePrediction::default();
         }
+
+        // Real prediction error of the PREVIOUS step's forecast against the
+        // token that actually arrived: 1 - softmax(prev_logits)[token_id].
+        let prediction_error = if self.has_prev {
+            let p_actual = self.prev_softmax_prob(tok.min(self.vocab_size - 1));
+            (1.0 - p_actual).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         // Input drive (stack array, computed once per token).
         let mut drive = [0.0f32; URCHIN_NEURONS];
@@ -277,12 +319,15 @@ impl SequencePredictionOrgan {
         let spike_count = self.spikes.iter().map(|&s| s as u32).sum();
 
         self.last_predicted = Some(best as u32);
+        self.prev_v_exc = self.v_exc;
+        self.has_prev = true;
+        self.prev_max_logit = best_logit;
+        self.prev_sum_exp = sum_exp;
         SequencePrediction {
             predicted_token: best as u32,
             confidence,
             spike_count,
-            // The actual next token is unknown to the standalone organ API.
-            prediction_error: 0.0,
+            prediction_error,
         }
     }
 
@@ -401,6 +446,10 @@ impl SequencePredictionOrgan {
             v_res: [0.0; URCHIN_NEURONS],
             spikes: [0; URCHIN_NEURONS],
             last_predicted: None,
+            prev_v_exc: [0.0; URCHIN_NEURONS],
+            has_prev: false,
+            prev_max_logit: 0.0,
+            prev_sum_exp: 0.0,
         })
     }
 }
@@ -518,6 +567,34 @@ mod tests {
         durations.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p99 = durations[(durations.len() as f64 * 0.99) as usize];
         assert!(p99 < 1_000.0, "p99 step latency {p99} us exceeds 1_000 us budget");
+    }
+
+    #[test]
+    fn step_token_reports_nonzero_prediction_error_after_first_token() {
+        let mut organ = SequencePredictionOrgan::new_small_deterministic(64, 0x5EED);
+        let seq = [5u32, 12, 40, 3, 3, 61, 0, 27];
+        let first = organ.step_token(seq[0]);
+        assert_eq!(first.prediction_error, 0.0);
+        for &t in seq[1..].iter() {
+            let prev = organ.v_exc;
+            // Independent reference: materialize logits (test-only heap).
+            let logits: Vec<f32> = (0..organ.vocab_size)
+                .map(|k| {
+                    organ.b_dec[k]
+                        + (0..URCHIN_NEURONS)
+                            .map(|i| organ.w_dec[k * URCHIN_NEURONS + i] * prev[i])
+                            .sum::<f32>()
+                })
+                .collect();
+            let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let z: f32 = logits.iter().map(|l| (l - m).exp()).sum();
+            let expected = 1.0 - (logits[t as usize] - m).exp() / z;
+            let p = organ.step_token(t);
+            assert!(p.prediction_error > 0.0 && p.prediction_error <= 1.0, "{}", p.prediction_error);
+            assert!((p.prediction_error - expected).abs() < 1e-5, "{} vs {expected}", p.prediction_error);
+        }
+        organ.reset_state();
+        assert_eq!(organ.step_token(seq[0]).prediction_error, 0.0);
     }
 
     #[test]
