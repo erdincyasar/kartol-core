@@ -2,6 +2,8 @@
 
 ![KARTOL-CC](image/kartol-cc.jpeg)
 
+> **Experimental Research Prototype:** This repository is an active **experimental trial and research prototype** (*deneysel bir araştırma ve deneme projesidir*). Architectures, pretraining pipelines, and cognitive experiments are under continuous iteration and are **not** intended for production deployment.
+
 **KARTOL-CC** (*Evolvable Artificial Cognitive Core*) is an event-driven, developmental Spiking Neural Network (SNN) cognitive core implemented in pure Rust (CPU/AVX2, zero heap allocation in hot simulation loops).
 
 > **What KARTOL-CC is NOT:** It is not an LLM orchestration framework, RAG pipeline, or prompt router. External language models (`Qwen4-35B-A3B` via `llama.cpp`) are treated strictly as an external specialist organ (**Regime B**) invoked only when `ActionCore::N_SUMMON_LLM` wins basal-ganglia D1/D2 competition. When the LLM is offline (**Regime A**), the core sustains autonomous endogenous rhythm, associative replay, and continuous structural adaptation. No claim of subjective consciousness is made; the engineering target is functional autonomy and continuous developmental learning.
@@ -34,7 +36,7 @@ cargo build --release --bins
   --llm-endpoint 127.0.0.1:8080 \
   --llm-model qwen4-35b \
   --llm-api-key "$OPENAI_API_KEY" \
-  --policy ~/.config/kartol/policy.conf   # isteğe bağlı; yoksa tam açık keşif (örnek: docs/policy.conf.example)
+  --policy ~/.config/kartol/policy.conf   # optional; omitted = open autonomous discovery (example: docs/policy.conf.example)
 
 # In another terminal, join the shared room (SOCIAL_CHANNEL = 63)
 # Interactive REPL: /status (tail of insights.jsonl), /quit
@@ -52,27 +54,26 @@ cargo build --release --bins
 > multi-second one-shot binding (a plateau binds a 2.5 s-old trace while locks suppress it). Run with
 > `cargo test --test plasticity_phase7`.
 
-> **Görev 09 (LLM auth/model):** `--llm-model` verilmezse varsayılan `qwen4-35b-a3b` kullanılır.
-> `--llm-api-key` hiç verilmezse anahtar `KARTOL_LLM_API_KEY` → `OPENAI_API_KEY` sırasıyla denenir;
-> hiçbiri yoksa istekler anahtarsız gider (llama-server/Ollama uyumluluğu). Anahtar yalnızca
-> `Authorization: Bearer` başlığına yazılır; hiçbir log, JSONL çıktısı ya da hata mesajına
-> sızdırılmaz. Ayrıntı: `docs/LIVE_OPERATION_PHASE5.md`.
+> **LLM Auth & Model Defaults (Task 09):** When `--llm-model` is omitted, `qwen4-35b-a3b` is used by default.
+> When `--llm-api-key` is omitted, the key is resolved from `KARTOL_LLM_API_KEY` → `OPENAI_API_KEY`;
+> if neither is set, requests are sent without an auth header (compatible with local `llama-server` / Ollama).
+> The key is sent only in the `Authorization: Bearer` header and is never leaked to logs, JSONL output, or error messages.
+> Details: [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md).
 
-> **Sticky VRAM muafiyeti (`ea19b82`):** `--llm-endpoint` verildiğinde Regime B'nin ~7.5 GB'lık
-> VRAM muafiyeti tüm çalışma boyunca sabit açık kalır; paylaşılan `llama-server`'ın VRAM'i
-> çekirdeği tekrar `Braked`'e kilitlemez. `can_enter_regime_b` giriş kapısı da `regime_b_active`
-> true iken boş-VRAM kontrolünü atlar (paylaşılan VRAM zaten yerleşik); termal fren (`>= 92 C`)
-> ve CPU/RAM korumaları aynen sıkıdır. Doğrulama: `tests/governor_sticky.rs` +
-> `src/governor/mod.rs` birim testleri.
+> **Sticky VRAM Exemption (`ea19b82`):** When `--llm-endpoint` is provided, Regime B's ~7.5 GB VRAM
+> exemption remains active for the full session so a shared `llama-server` instance does not lock the core
+> into `Braked`. The `can_enter_regime_b` gate also skips the free-VRAM check while `regime_b_active` is
+> true; thermal braking (`>= 92 C`) and CPU/RAM protections remain strictly enforced.
+> Verification: `tests/governor_sticky.rs` + `src/governor/mod.rs` unit tests.
 
-> **Otonom Keşif & `policy.conf` (Görev 12):** Varsayılan olarak tüm araçlar ve kökler açıktır
-> (`daily_budget = 0` = yerel varsayılan sınırsız; `max_tool_steps = 12`, `http_timeout = 60 s`,
-> `wall_timeout = 180 s`), boş `--watch` dizininde bile içsel merak birikimiyle keşif akar.
-> İçsel merak çağrıları `--curiosity-cooldown-secs <N>` (varsayılan: 45; `0` = kapalı) refrakter
-> soğuma süresine tabidir; insan mesajları (`summon_evidence = 2.8`) bu kapıyı hiç görmez ve
-> her zaman anında çağrılır. İsteğe bağlı yol/komut kısıtlamaları `~/.config/kartol/policy.conf`
-> veya `--policy <PATH>` ile eklenebilir (şablon: [docs/policy.conf.example](docs/policy.conf.example)).
-> Doğrulama: `tests/policy_discovery_phase5.rs`.
+> **Autonomous Discovery & `policy.conf` (Task 12):** All tools and roots are open by default
+> (`daily_budget = 0` = unlimited locally; `max_tool_steps = 12`, `http_timeout = 60 s`,
+> `wall_timeout = 180 s`), allowing endogenous curiosity-driven discovery even on an empty `--watch` directory.
+> Endogenous curiosity summons obey `--curiosity-cooldown-secs <N>` (default: 45; `0` = disabled);
+> human messages (`summon_evidence = 2.8`) bypass this cooldown and are always handled immediately.
+> Optional path/command restrictions can be configured via `~/.config/kartol/policy.conf` or `--policy <PATH>`
+> (template: [docs/policy.conf.example](docs/policy.conf.example)).
+> Verification: `tests/policy_discovery_phase5.rs`.
 
 ---
 
@@ -178,9 +179,9 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 - **Phase 5 (Implemented — Cognitive Continuity & Live `Qwen4-35B-A3B` Operation):**
   - *Part 1 (Implemented):* `KRTLCHK2` pure-Rust binary persistence extending atomic checkpoints and `kartol-daemon --resume` to preserve all Phase 4 cognitive structures (`ContingencyTracker`, `SensoryLexicon`, `FeatureChunker`, `RuleTable`, `SynapticTagRing`, contextual D1/D2) with `KRTLCHK1` backward compatibility.
   - *Part 2 (Implemented):* Live `llama-server` (`Qwen4-35B-A3B`) parser resilience (`sanitize_llm_json_payload`: `<think>`/fence/prose stripping, HTTP error/timeout handling — `3998f52`), Regime B exponential `LlmBackoff` + `Braked` guard (`64bf0ec`), resilient interactive `kartol-room` session (`/status`, `/quit`, auto-reconnect with line resend — `00438ab`), 10 s endurance soak test with `KRTLCHK2` resume continuity (`tests/soak_phase5.rs`), sticky Regime-B VRAM exemption for shared `--llm-endpoint` (`ea19b82`, `tests/governor_sticky.rs`), and autonomous discovery limits + pure-Rust `policy.conf` guardrails (`--policy` / `~/.config/kartol/policy.conf`, `tests/policy_discovery_phase5.rs`). Hardening: endogenous curiosity refractory cooldown (`--curiosity-cooldown-secs`, default 45 s; human messages bypass it) and Regime-B shared-VRAM admission exemption (`can_enter_regime_b` skips the free-VRAM check while `regime_b_active`; unit tests in `src/governor/mod.rs` and `src/bin/kartol-daemon.rs`). Suite total: **45/46 tests passing** (1 env-dependent failure: `regime_phase3` `GovernorBraked` on a GPU with shared VRAM loaded). Live operation guide: [docs/LIVE_OPERATION_PHASE5.md](docs/LIVE_OPERATION_PHASE5.md).
-- **Phase 6 (Implemented):** *Faz 1* crash-isolated passive X11 desktop sensory transducer (`src/sensory/desktop_sensory.rs`, `--no-desktop-sensory`) + `PeerEntered` social spike on `SOCIAL_CHANNEL = 63`. *Faz 2* zero-heap 2048-bit n-gram FlyHash SDR (`src/cognition/population_encoder.rs`: `Sdr2048`, `PopulationEncoder`, WTA 64 active bits, Top-8 block projection) wired into the daemon — window-focus labels drive Top-8 sensory neurons (`0..62`, drive 0.65) and room utterances drive Top-4 content neurons (drive 0.55) so lexically similar inputs share SNN populations; `FeatureChunker` now evicts the weakest unpromoted chunk at saturation instead of dropping new pairs (`KRTLCHK2` codec unchanged). *Faz 3A* zero-heap epistemic prediction engine (`src/cognition/epistemic_prediction.rs`: `EpistemicPredictionEngine`, `EpistemicSignal`) — learned transition expectations with event-window expiry (omission), mismatch detection against the CLARION `RuleTable`, and per-feature uncertainty produce bounded curiosity signals (`prediction_error`, `omission`, `uncertainty`, `drive ≤ 2.2`) ready to feed the Basal Ganglia D1/D2 competition; no action selection in-module. Suite total: **85/86 tests passing** (1 env-dependent failure: `regime_phase3` `GovernorBraked` on a GPU with shared VRAM loaded). Guide: [docs/DESKTOP_SENSORY_PHASE6.md](docs/DESKTOP_SENSORY_PHASE6.md).
+- **Phase 6 (Implemented):** *Part 1* crash-isolated passive X11 desktop sensory transducer (`src/sensory/desktop_sensory.rs`, `--no-desktop-sensory`) + `PeerEntered` social spike on `SOCIAL_CHANNEL = 63`. *Part 2* zero-heap 2048-bit n-gram FlyHash SDR (`src/cognition/population_encoder.rs`: `Sdr2048`, `PopulationEncoder`, WTA 64 active bits, Top-8 block projection) wired into the daemon — window-focus labels drive Top-8 sensory neurons (`0..62`, drive 0.65) and room utterances drive Top-4 content neurons (drive 0.55) so lexically similar inputs share SNN populations; `FeatureChunker` now evicts the weakest unpromoted chunk at saturation instead of dropping new pairs (`KRTLCHK2` codec unchanged). *Part 3A* zero-heap epistemic prediction engine (`src/cognition/epistemic_prediction.rs`: `EpistemicPredictionEngine`, `EpistemicSignal`) — learned transition expectations with event-window expiry (omission), mismatch detection against the CLARION `RuleTable`, and per-feature uncertainty produce bounded curiosity signals (`prediction_error`, `omission`, `uncertainty`, `drive ≤ 2.2`) ready to feed the Basal Ganglia D1/D2 competition; no action selection in-module. Guide: [docs/DESKTOP_SENSORY_PHASE6.md](docs/DESKTOP_SENSORY_PHASE6.md).
 - **Phase 8 (Implemented — Cognitive Architecture, Complete):** Decoupled 4-channel neuromodulator decay (DA 1.5 s / NE 3 s / ACh 5 s / 5-HT 20 s), live NE surprise & 5-HT calm-stability drivers, serotonin-gated exploration noise, zero-heap 4-slot WTA global workspace with daemon telemetry, sleep-replay consolidation into the CLARION `RuleTable` with G0–G3 ablation gate, zero-heap `MetacognitiveMonitor` (5-bin `CALIBRATION_STATE` ECE + Brier EMA + `ACTION_OUTCOME_ERROR`) wired observationally into the daemon with cold-path calibration telemetry, and the L3/L4 headless 1000-step proof. Guide: [docs/COGNITIVE_ARCHITECTURE_PHASE8.md](docs/COGNITIVE_ARCHITECTURE_PHASE8.md).
-- **Phase 9 (Implemented — Pretraining & Knowledge Pipeline, Complete):** Offline-first deterministic knowledge pipeline running identically on laptop CPU, Kaggle 2xT4, and Colab Pro: `tools/knowledge/` Python sidecar (SQLite FTS5 builder with fixed-seed 40% TR / 40% EN / 20% EN pilot mix and `--local-dir` offline fallback, hybrid FTS5 BM25 + 384D semantic RRF search, stdlib-only query CLI, and `cloud_pilot_runner.py` single-entry pilot orchestrator emitting `pilot_manifest.json` with sizes + SHA-256 and exact laptop integration commands), zero-heap Rust `SemanticProjector` (384D→`Sdr2048` LSH), standalone zero-heap URCHIN `SequencePredictionOrgan` with URCN1 binary format and optional daemon `--urchin-weights` hook (off by default = zero behavior change), the `kartol-train` offline pretraining binary, an optional PyTorch trainer (`tools/urchin/train_urchin.py`) with bit-exact Python↔Rust equivalence tests (CI never needs PyTorch), and the complete offline acceptance suite. No new Rust crates; heavy Python packages lazy; zero GPU in the core. Guide: [docs/PRETRAINING_AND_KNOWLEDGE_PHASE9.md](docs/PRETRAINING_AND_KNOWLEDGE_PHASE9.md).
+- **Phase 9 (Implemented — Pretraining & Knowledge Pipeline, Hardened for Kaggle 2×T4):** Offline-first deterministic knowledge pipeline running on laptop CPU, Kaggle 2×T4 (15 GB VRAM per card, `--device cuda:0|cuda:1`), and Colab Pro: `tools/knowledge/` Python sidecar (SQLite FTS5 builder with verified 40% TR `ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0` + 40% EN `HuggingFaceTB/smollm-corpus`/`cosmopedia-v2` + 20% EN `HuggingFaceFW/fineweb-edu`/`sample-10BT` streaming mix, Unicode NFC + quality filtering, explicit `token_count_mode`, `ingest_progress` `--resume` recovery, `--local-dir` offline fallback, hybrid FTS5 BM25 + 384D semantic RRF search, and `cloud_pilot_runner.py` emitting `pilot_manifest.json`), zero-heap Rust `SemanticProjector` (384D→`Sdr2048` LSH), standalone zero-heap URCHIN `SequencePredictionOrgan` (URCN1 binary format, optional daemon `--urchin-weights`), `kartol-train` offline pretraining binary, and `tools/urchin/train_urchin.py` (smooth softplus Dale's Law, per-epoch atomic checkpoints + `--resume`, optional CUDA FP16 `--amp`, and bit-exact Python↔Rust equivalence tests). Current suite: **169/169 Rust release tests + 13/13 Python stdlib tests passing**. Guide: [docs/PRETRAINING_AND_KNOWLEDGE_PHASE9.md](docs/PRETRAINING_AND_KNOWLEDGE_PHASE9.md).
 
 ---
 
