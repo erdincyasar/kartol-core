@@ -446,11 +446,75 @@ const EPISTEMIC_TRANSITION_GAIN: f32 = 0.70;
 /// internal associative replay can keep curiosity alive.
 const DMN_REPLAY_CURIOSITY_GAIN: f32 = 0.08;
 
-/// Episodic-trace recording stride for the DMN: every Nth spike in the
-/// window records an `EpisodicTrace`. `4` replaces the old `16`, which at
-/// calm baseline firing (~0.95 Hz) starved internal associative replay with
-/// one trace per ~17 s.
-const DMN_TRACE_SPIKE_STRIDE: u64 = 4;
+/// Phase 10 Step 2B — zero-heap ring buffer of the most recently ACTIVE
+/// (actually spike-transmitting) synapses. Feeds `SynapticTagRing::tag_episode`
+/// so delayed human/world reward credit lands on the neural circuit that
+/// genuinely produced the behavior instead of hardcoded slot ids. Fixed
+/// stack array; O(1) record with immediate-duplicate skip; no heap ever.
+#[derive(Clone, Copy)]
+struct ActiveSynapseRing {
+    buf: [u32; 8],
+    len: usize,
+    head: usize,
+}
+
+impl ActiveSynapseRing {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 8],
+            len: 0,
+            head: 0,
+        }
+    }
+
+    /// Record a synapse that just transmitted a spike. Skips an immediate
+    /// duplicate of the most recent entry; overwrites the oldest slot when
+    /// full (O(1), zero heap).
+    fn record(&mut self, syn_id: u32) {
+        // Skip if this synapse is already tracked in the ring: a synapse that
+        // fires repeatedly within the same window must not occupy multiple
+        // slots. O(8) scan over the live region, zero heap.
+        let n = self.len.min(8);
+        for i in 0..n {
+            if self.buf[i] == syn_id {
+                return;
+            }
+        }
+        if self.len < 8 {
+            self.buf[self.len] = syn_id;
+            self.len += 1;
+        } else {
+            self.buf[self.head] = syn_id;
+            self.head = (self.head + 1) % 8;
+        }
+    }
+
+    /// Copy up to the 8 most recent active synapse ids (chronological, oldest
+    /// first) into `out`; returns the count. Zero heap.
+    fn snapshot(&self, out: &mut [u32; 8]) -> usize {
+        let n = self.len.min(8);
+        let start = if self.len < 8 { 0 } else { self.head };
+        for i in 0..n {
+            out[i] = self.buf[(start + i) % 8];
+        }
+        n
+    }
+
+    /// Snapshot filtered to synapses still alive in `slabs`. Zero heap.
+    fn snapshot_alive(&self, slabs: &SynapseSlabAllocator, out: &mut [u32; 8]) -> usize {
+        let mut all = [0u32; 8];
+        let n = self.snapshot(&mut all);
+        let mut m = 0usize;
+        for i in 0..n {
+            let id = all[i];
+            if (id as usize) < slabs.capacity && slabs.alive[id as usize] {
+                out[m] = id;
+                m += 1;
+            }
+        }
+        m
+    }
+}
 
 fn main() -> io::Result<()> {
     install_signal_handlers();
@@ -637,6 +701,10 @@ fn main() -> io::Result<()> {
 
     // Phase 4: optional shared room socket & non-blocking LLM organ.
     let mut last_promoted_feat: Option<u16> = None;
+    // Phase 10 Step 2B: causal feature-chain tracking for real episodic traces.
+    let mut prev2_promoted_feat: Option<u16> = None;
+    // Phase 10 Step 2B: zero-heap ring of recently active (spike-transmitting) synapses.
+    let mut active_syns = ActiveSynapseRing::new();
 
     let policy_config = match &cfg.policy_path {
         Some(p) => PolicyConfig::load_from_file(p).unwrap_or_else(|e| {
@@ -1216,6 +1284,22 @@ fn main() -> io::Result<()> {
                                     btsp_updates_acc +=
                                         btsp.apply_plateau(&mut slabs, sig.prediction_error, &astro) as u64;
                                 }
+                                // Phase 10 Step 2B: real causal episodic trace — record
+                                // the lived FeatureChunker chain (2 or 3 nodes of real
+                                // FeatureIds < MAX_FEATURES) instead of fabricated
+                                // neuron-id neighbors, so sleep replay consolidates
+                                // genuine transitive experiences.
+                                let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
+                                if let Some(p2) = prev2_promoted_feat {
+                                    if p2 != prev_fid && p2 != fid {
+                                        tr.push_node(p2 as u32);
+                                        tr.push_node(prev_fid as u32);
+                                    }
+                                }
+                                tr.push_node(prev_fid as u32);
+                                tr.push_node(fid as u32);
+                                dmn.push(tr);
+                                prev2_promoted_feat = Some(prev_fid);
                             }
                         }
                         // Register the best learned continuation out of `fid`
@@ -1256,6 +1340,9 @@ fn main() -> io::Result<()> {
                     let mut fan = 0usize;
                     for s in 0..slabs.capacity {
                         if slabs.alive[s] && slabs.sources[s] == ev.neuron {
+                            // Phase 10 Step 2B: causal STC credit — remember that
+                            // this synapse actually transmitted a spike.
+                            active_syns.record(s as u32);
                             // Silent-synapse eligibility: pre-synaptic activity onto
                             // a young (immature) post-neuron charges its eligibility
                             // tag instead of driving it.
@@ -1291,14 +1378,6 @@ fn main() -> io::Result<()> {
                             }
                         }
                     }
-                }
-                // Record sparse episodic trace for DMN.
-                if window_spikes % DMN_TRACE_SPIKE_STRIDE == 0 {
-                    let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
-                    tr.push_node(ev.neuron);
-                    tr.push_node((ev.neuron + 1) % total_neurons);
-                    tr.push_node((ev.neuron + 2) % total_neurons);
-                    dmn.push(tr);
                 }
             }
         }
@@ -1528,14 +1607,21 @@ fn main() -> io::Result<()> {
                                 inflight_human_msg = pending_human_msg.clone();
                             }
                             contingency.record_action(ActionKind::VocalProbe, now_us);
-                            let mut tagged_syns = [0u32; 4];
-                            let mut n_tag = 0usize;
-                            for s in 0..slabs.capacity {
-                                if slabs.alive[s] {
-                                    tagged_syns[n_tag] = s as u32;
-                                    n_tag += 1;
-                                    if n_tag >= 4 {
-                                        break;
+                            // Phase 10 Step 2B: causal active-synapse tagging — the
+                            // delayed reward modifies the circuit that actually
+                            // produced the behavior, not hardcoded slot ids.
+                            let mut tagged_syns = [0u32; 8];
+                            let mut n_tag = active_syns.snapshot_alive(&slabs, &mut tagged_syns);
+                            if n_tag == 0 {
+                                // Fallback ONLY before any synapse has fired: scan
+                                // up to 4 alive synapses as before.
+                                for s in 0..slabs.capacity {
+                                    if slabs.alive[s] {
+                                        tagged_syns[n_tag] = s as u32;
+                                        n_tag += 1;
+                                        if n_tag >= 4 {
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -1749,9 +1835,10 @@ mod tests {
         endogenous_curiosity_ready, endogenous_summon_allowed, feed_urchin_utf8_bytes,
         intrinsic_curiosity_drive, peer_entered_curiosity_evidence, preserve_curiosity_while_busy,
         reclaim_neuron_synapses, serotonin_exploration_noise, should_arm_social_credit_timer,
-        social_timeout_expired, update_cognitive_modulators, AstrocyteGate, mean_alive_metaplasticity,
-        CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN, EPISTEMIC_TRANSITION_GAIN, NeuronArena,
-        SequencePredictionOrgan, SynapseSlabAllocator, ThreeFactorStdp,
+        social_timeout_expired, update_cognitive_modulators, ActiveSynapseRing, AstrocyteGate,
+        mean_alive_metaplasticity, CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN,
+        EPISTEMIC_TRANSITION_GAIN, NeuronArena, SequencePredictionOrgan, SynapseSlabAllocator,
+        ThreeFactorStdp,
     };
 
     #[test]
@@ -2202,5 +2289,25 @@ mod tests {
             p99 < 1_000,
             "per-step p99 = {p99} µs exceeds the 1000 µs budget"
         );
+    }
+
+    #[test]
+    fn active_synapse_ring_tracks_recent_causal_synapses_not_slot_zero() {
+        // Phase 10 Step 2B: the ring must remember the synapses that actually
+        // transmitted spikes (42, 99, 17, 205 — the duplicate 99 is skipped),
+        // never the hardcoded first-4 slots [0, 1, 2, 3].
+        let mut ring = ActiveSynapseRing::new();
+        for id in [42u32, 99, 17, 99, 205] {
+            ring.record(id);
+        }
+        let mut slabs = SynapseSlabAllocator::new(256);
+        for id in [42u32, 99, 17, 205] {
+            slabs.alive[id as usize] = true;
+            slabs.sources[id as usize] = 7;
+        }
+        let mut out = [0u32; 8];
+        let n = ring.snapshot_alive(&slabs, &mut out);
+        assert_eq!(&out[..n], &[42, 99, 17, 205]);
+        assert_ne!(&out[..n], &[0, 1, 2, 3]);
     }
 }

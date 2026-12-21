@@ -200,6 +200,16 @@ no `llama-server` required):
 rewarded episodic traces into *replay-only* evidence inside the epistemic
 `RuleTable`, without ever touching external observational evidence.
 
+> **Phase 10 Step 2B — real causal traces.** The `EpisodicBuffer` in
+> `kartol-daemon.rs` / `kartol-train.rs` now records *real* 2/3-step
+> `FeatureChunker` promotion chains (`[prev2_fid, prev_fid, fid]` or
+> `[prev_fid, fid]`, valid `FeatureId < 128`) captured at genuine feature
+> transitions — not the former synthetic `(ev.neuron + 1) % total_neurons`
+> neighbor-index placeholders. Sleep replay therefore consolidates lived
+> `FeatureId → FeatureId` experiences into `RuleTable` (`tr.first() ->
+> tr.last()`), and transitive chains `A -> X, X -> B` synthesize real
+> `A -> B` shortcuts.
+
 ### Provenance states
 
 Every `TransitionRule` carries a `RuleProvenance` tag

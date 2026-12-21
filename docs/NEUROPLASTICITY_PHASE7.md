@@ -100,6 +100,19 @@ The update is gated by **both** the local metaplasticity lock and the Phase 7A a
 
 Telemetry: `"btsp_updates":<u64>` (`btsp_updates_acc`, cumulative remodeled-synapse count) in the `daemon.jsonl` heartbeat.
 
+### Causal active-synapse credit (`ActiveSynapseRing` → `SynapticTagRing`, Phase 10 Step 2B)
+
+Delayed human/world reward no longer tags hardcoded first-4 alive synapses.
+`kartol-daemon.rs` maintains a zero-heap `ActiveSynapseRing { buf: [u32; 8], .. }`
+fed by `active_syns.record(s)` inside the mature spike propagation loop, so
+the ring holds the synapses that *actually transmitted spikes* (duplicates
+skipped, oldest overwritten when full). When `N_SUMMON_LLM` fires,
+`snapshot_alive(&slabs, ..)` filters the ring to still-alive synapses and
+passes those to `stc.tag_episode(...)`, so delayed social/world credit
+(`+0.75` / `-0.55`) modifies the neural circuit that produced the behavior.
+A fallback scan of up to 4 alive synapses applies only before any synapse has
+fired.
+
 ---
 
 ## Phase 7C — Verification (`tests/plasticity_phase7.rs`, `0f6f470`)

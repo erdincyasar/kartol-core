@@ -64,8 +64,6 @@ const MIN_FEATURE_SPIKES: u32 = 2;
 /// an unbounded drain would blow the per-step latency budget. Capping keeps
 /// the hot step O(constant) and deterministic; leftover events are dropped.
 const MAX_EVENTS_PER_ITEM: usize = 16;
-/// DMN trace stride over spikes (daemon-identical).
-const TRACE_STRIDE: u64 = 4;
 /// Total neurons in the daemon-equivalent topology.
 const TOTAL_NEURONS: u32 = 384;
 /// One quiet window in simulated time (200 ms of no external events).
@@ -504,8 +502,9 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
     let mut step_samples: Vec<u64> = Vec::with_capacity(items.len() * epochs);
 
     let mut events_processed = 0usize;
-    let mut window_spikes: u64 = 0;
     let mut last_promoted_feat: Option<u16> = None;
+    // Phase 10 Step 2B: causal feature-chain tracking for real episodic traces.
+    let mut prev2_promoted_feat: Option<u16> = None;
     let mut replay_consolidated = 0usize;
     let mut items_done = 0usize;
 
@@ -551,7 +550,6 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                 let drive = gate.filter(raw_drive);
                 if let Some(release) = alif.on_event(&mut arena, ev.neuron, ev.t_us, drive) {
                     astro.on_spike(ev.neuron);
-                    window_spikes += 1;
                     bus.hawkes_event(ev.t_us);
                     let z = bus.surprise_zscore(drive);
                     // Dopamine reinforcement (daemon-identical rule). NEVER
@@ -593,6 +591,20 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                                             &astro,
                                         );
                                     }
+                                    // Phase 10 Step 2B: real causal episodic trace —
+                                    // lived FeatureChunker chain (2 or 3 nodes of real
+                                    // FeatureIds < MAX_FEATURES), daemon-identical.
+                                    let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
+                                    if let Some(p2) = prev2_promoted_feat {
+                                        if p2 != prev_fid && p2 != fid {
+                                            tr.push_node(p2 as u32);
+                                            tr.push_node(prev_fid as u32);
+                                        }
+                                    }
+                                    tr.push_node(prev_fid as u32);
+                                    tr.push_node(fid as u32);
+                                    dmn.push(tr);
+                                    prev2_promoted_feat = Some(prev_fid);
                                 }
                             }
                             if let Some(rule) = epe.best_match(&rules, fid) {
@@ -635,13 +647,6 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                                 }
                             }
                         }
-                    }
-                    if window_spikes % TRACE_STRIDE == 0 {
-                        let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
-                        tr.push_node(ev.neuron);
-                        tr.push_node((ev.neuron + 1) % TOTAL_NEURONS);
-                        tr.push_node((ev.neuron + 2) % TOTAL_NEURONS);
-                        dmn.push(tr);
                     }
                 }
             }
