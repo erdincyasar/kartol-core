@@ -28,6 +28,8 @@ pub const URCHIN_EXCITATORY: usize = 102;
 pub const URCHIN_SETTLE_STEPS: usize = 8;
 /// Magic header of the `URCN1` binary weight format.
 pub const URCN1_MAGIC: [u8; 8] = *b"URCN1\0\0\0";
+/// Byte length of the fixed `URCN1` header: 8 magic + 3 `u32` + 4 `f32`.
+pub const URCN1_HEADER_LEN: usize = URCN1_MAGIC.len() + 3 * 4 + 4 * 4;
 
 /// ln(2), used to center softplus so that zero input yields zero drive.
 const LN2: f32 = std::f32::consts::LN_2;
@@ -370,11 +372,11 @@ impl SequencePredictionOrgan {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
 
-        let mut o: usize;
-        if buf.len() < 40 || buf[0..8] != URCN1_MAGIC {
+        if buf.len() < URCN1_HEADER_LEN || buf[..URCN1_MAGIC.len()] != URCN1_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad URCN1 magic"));
         }
-        o = 8; // skip the 8-byte magic header
+        // Read cursor starts right after the validated magic header.
+        let mut o = URCN1_MAGIC.len();
         let read_u32 = |o: &mut usize| -> io::Result<u32> {
             if *o + 4 > buf.len() {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated URCN1"));
@@ -384,10 +386,7 @@ impl SequencePredictionOrgan {
             *o += 4;
             Ok(u32::from_le_bytes(b))
         };
-        let read_f32 = |o: &mut usize| -> io::Result<f32> {
-            let v = read_u32(o)?;
-            Ok(f32::from_le_bytes(v.to_le_bytes()))
-        };
+        let read_f32 = |o: &mut usize| -> io::Result<f32> { Ok(f32::from_bits(read_u32(o)?)) };
         let vocab_size = read_u32(&mut o)? as usize;
         let n_neurons = read_u32(&mut o)? as usize;
         let settle_steps = read_u32(&mut o)? as usize;
@@ -405,10 +404,7 @@ impl SequencePredictionOrgan {
         let v_th = read_f32(&mut o)?;
         let w_reset = read_f32(&mut o)?;
 
-        let n_lat = URCHIN_NEURONS * URCHIN_NEURONS;
-        // Header is 40 bytes: 8 magic + 3 u32 + 4 f32.
-        let expected = 8 + 12 + 16 + (n_lat + vocab_size * URCHIN_NEURONS * 2 + vocab_size) * 4;
-        if buf.len() < expected {
+        if buf.len() < urcn1_len(vocab_size) {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated URCN1 weight block",
@@ -417,15 +413,13 @@ impl SequencePredictionOrgan {
         let read_f32_slice = |o: &mut usize, n: usize| -> io::Result<Vec<f32>> {
             let mut out = vec![0.0f32; n];
             for x in out.iter_mut() {
-                let v = read_u32(o)?;
-                *x = f32::from_le_bytes(v.to_le_bytes());
+                *x = read_f32(o)?;
             }
             Ok(out)
         };
         let mut w_lat = [0.0f32; URCHIN_NEURONS * URCHIN_NEURONS];
         for x in w_lat.iter_mut() {
-            let v = read_u32(&mut o)?;
-            *x = f32::from_le_bytes(v.to_le_bytes());
+            *x = read_f32(&mut o)?;
         }
         let embed = read_f32_slice(&mut o, vocab_size * URCHIN_NEURONS)?;
         let w_dec = read_f32_slice(&mut o, vocab_size * URCHIN_NEURONS)?;
@@ -456,7 +450,7 @@ impl SequencePredictionOrgan {
 
 /// Expected `URCN1` file size for a given vocabulary.
 fn urcn1_len(vocab_size: usize) -> usize {
-    40 + (URCHIN_NEURONS * URCHIN_NEURONS + vocab_size * URCHIN_NEURONS * 2 + vocab_size) * 4
+    URCN1_HEADER_LEN + (URCHIN_NEURONS * URCHIN_NEURONS + vocab_size * URCHIN_NEURONS * 2 + vocab_size) * 4
 }
 
 /// Softplus `ln(1 + exp(x))` centered so that `softplus_centered(0) = 0`,
@@ -595,6 +589,34 @@ mod tests {
         }
         organ.reset_state();
         assert_eq!(organ.step_token(seq[0]).prediction_error, 0.0);
+    }
+
+    #[test]
+    fn load_urcn1_rejects_bad_magic_and_truncation() {
+        let dir = std::env::temp_dir();
+        let good = dir.join("urcn1_reject_good.bin");
+        SequencePredictionOrgan::new_small_deterministic(16, 9).save_urcn1(&good).unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        assert_eq!(bytes.len(), urcn1_len(16));
+        // Must match tools/urchin/export_urcn1.py struct "<8sIIIffff".
+        assert_eq!(URCN1_HEADER_LEN, 36);
+
+        let bad = dir.join("urcn1_reject_bad.bin");
+        let mut corrupt = bytes.clone();
+        corrupt[0] = b'X';
+        std::fs::write(&bad, &corrupt).unwrap();
+        let e = SequencePredictionOrgan::load_urcn1(&bad).err().expect("bad magic");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        std::fs::write(&bad, &bytes[..URCN1_HEADER_LEN - 1]).unwrap();
+        assert!(SequencePredictionOrgan::load_urcn1(&bad).is_err());
+
+        std::fs::write(&bad, &bytes[..bytes.len() - 1]).unwrap();
+        let e = SequencePredictionOrgan::load_urcn1(&bad).err().expect("truncated");
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+
+        let _ = std::fs::remove_file(&good);
+        let _ = std::fs::remove_file(&bad);
     }
 
     #[test]
