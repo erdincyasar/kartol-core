@@ -1575,7 +1575,11 @@ fn main() -> io::Result<()> {
                 last_report_inotify = raw_inotify_acc;
             }
 
-            let dt_s = (now_us.saturating_sub(last_report_us) as f32 / 1_000_000.0).max(1e-3);
+            // Floor the rate denominator at `report_us` so the immediate startup
+            // heartbeat (emitted at `t_ms ≈ 1`) does not divide an initial burst
+            // by a 1 ms window and falsely trip `DentateGate` or telemetry.
+            let report_s = (report_us as f32 / 1_000_000.0).max(1e-3);
+            let dt_s = (now_us.saturating_sub(last_report_us) as f32 / 1_000_000.0).max(report_s);
             let active = arena.active_count().max(1);
             let firing_hz = window_spikes as f32 / (active as f32 * dt_s);
             let _ = gate.update(firing_hz);
