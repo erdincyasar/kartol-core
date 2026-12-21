@@ -11,7 +11,7 @@
 
 use super::population_encoder::{
     PopulationEncoder, Sdr2048, DEFAULT_SDR_ACTIVE_BITS, MAX_SDR_ACTIVE_BITS, MIN_SDR_ACTIVE_BITS,
-    SDR_BITS, SDR_WORDS, TOP_K_SPIKES,
+    SDR_BITS, TOP_K_SPIKES,
 };
 
 /// Dimensionality of the multilingual sentence embeddings (e.g. paraphrase

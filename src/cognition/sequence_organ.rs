@@ -370,7 +370,7 @@ impl SequencePredictionOrgan {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
 
-        let mut o = 0usize;
+        let mut o: usize;
         if buf.len() < 40 || buf[0..8] != URCN1_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad URCN1 magic"));
         }
@@ -414,7 +414,7 @@ impl SequencePredictionOrgan {
                 "truncated URCN1 weight block",
             ));
         }
-        let mut read_f32_slice = |o: &mut usize, n: usize| -> io::Result<Vec<f32>> {
+        let read_f32_slice = |o: &mut usize, n: usize| -> io::Result<Vec<f32>> {
             let mut out = vec![0.0f32; n];
             for x in out.iter_mut() {
                 let v = read_u32(o)?;
