@@ -236,6 +236,8 @@ def ingest_hf_pilot(
 
     inserted = 0
     skipped = 0
+    since_commit = 0
+    commit_every = 250
     for share, lang, label, dataset_ids in HF_PILOT_SOURCES:
         target_chars = int(max_tokens * 4 * share)
         got_chars = 0
@@ -259,9 +261,16 @@ def ingest_hf_pilot(
                     skipped += 1
                 else:
                     inserted += 1
+                    since_commit += 1
+                    if since_commit >= commit_every:
+                        conn.commit()
+                        since_commit = 0
                 got_chars += len(text)
                 if got_chars >= target_chars:
                     break
+        if since_commit > 0:
+            conn.commit()
+            since_commit = 0
     return inserted, skipped
 
 
@@ -270,21 +279,24 @@ def maybe_embed(conn: sqlite3.Connection, model_name: str) -> int:
     try:
         from sentence_transformers import SentenceTransformer
     except ImportError:
-        try:
-            import onnxruntime  # noqa: F401  (probe availability, lazy import)
-        except ImportError:
-            print(
-                "error: --embed-model requires `sentence-transformers` "
-                "(pip install sentence-transformers).",
-                file=sys.stderr,
-            )
-            sys.exit(2)
+        print(
+            "error: --embed-model requires `sentence-transformers` "
+            "(pip install sentence-transformers).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     model = SentenceTransformer(model_name)  # CUDA automatically if available
-    rows = conn.execute("SELECT id, text FROM chunks ORDER BY id").fetchall()
+    # Skip chunks that already have embeddings so an interrupted run resumes cleanly.
+    rows = conn.execute(
+        "SELECT c.id, c.text FROM chunks c "
+        "LEFT JOIN embeddings e ON e.chunk_id = c.id "
+        "WHERE e.chunk_id IS NULL ORDER BY c.id"
+    ).fetchall()
     n = 0
     batch_size = 64
-    for start in range(0, len(rows), batch_size):
+    commit_every_batches = 8
+    for b_idx, start in enumerate(range(0, len(rows), batch_size), start=1):
         batch = rows[start : start + batch_size]
         vecs = model.encode(
             [r[1] for r in batch],
@@ -300,6 +312,10 @@ def maybe_embed(conn: sqlite3.Connection, model_name: str) -> int:
                 (chunk_id, len(vec), blob),
             )
             n += 1
+        if b_idx % commit_every_batches == 0:
+            conn.commit()
+    if n:
+        conn.commit()
     return n
 
 

@@ -164,7 +164,8 @@ def train(args):
             self.embed = torch.nn.Parameter(torch.empty(vocab_size, URCHIN_NEURONS))
             torch.nn.init.normal_(self.embed, std=0.25)
             self.w_lat_raw = torch.nn.Parameter(
-                torch.randn(URCHIN_NEURONS, URCHIN_NEURONS) * 0.01)
+                torch.full((URCHIN_NEURONS, URCHIN_NEURONS), -4.6)
+                + torch.randn(URCHIN_NEURONS, URCHIN_NEURONS) * 0.1)
             self.w_dec = torch.nn.Parameter(
                 torch.randn(vocab_size, URCHIN_NEURONS) * 0.1)
             self.b_dec = torch.nn.Parameter(torch.zeros(vocab_size))
@@ -177,7 +178,10 @@ def train(args):
         @property
         def w_lat(self):
             # [j, i]: weight from source j onto target i (column-major export).
-            return self.w_lat_raw * self.col_sign * self.off_diag
+            # softplus(w_lat_raw) > 0 is C^inf smooth (no dead-gradient clamp,
+            # no kink at 0 like abs), so col_sign strictly enforces Dale's Law
+            # at every forward/backward step and at export.
+            return F.softplus(self.w_lat_raw) * self.col_sign * self.off_diag
 
         def forward(self, tokens):
             """tokens: [B, T] long. Returns mean cross-entropy loss.
@@ -192,10 +196,11 @@ def train(args):
             drive_all = ALPHA_EXC * (F.softplus(self.embed[tokens]) - LN2)  # [B,T,128]
             v = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
             vr = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
+            # Carry `spikes` across tokens to match Rust `SequencePredictionOrgan::step_token`.
+            spikes = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
             losses = []
             for t in range(seq_len - 1):
                 drive = drive_all[:, t]
-                spikes = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
                 for _ in range(SETTLE_STEPS):
                     lat = spikes @ self.w_lat
                     vr = vr * ALPHA_REF
@@ -233,7 +238,8 @@ def train(args):
                         (bi + 1) * args.batch_size * args.seq_len]
             if len(chunk) < args.batch_size * args.seq_len:
                 break
-            batch = chunk.view(args.batch_size, args.seq_len)
+            batch = chunk.view(args.batch_size, args.seq_len).to(
+                device, non_blocking=True)
             if train_mode:
                 loss = model(batch)
                 loss.backward()
