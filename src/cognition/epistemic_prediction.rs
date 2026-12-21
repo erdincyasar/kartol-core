@@ -49,6 +49,29 @@ impl EpistemicSignal {
         self.drive = (self.prediction_error + self.omission + self.uncertainty).clamp(0.0, DRIVE_MAX);
         self
     }
+
+    /// Phase 10 Step 2A: selective biological dopamine for epistemic learning
+    /// progress (Noisy-TV resistant, zero-heap pure function).
+    ///
+    /// - Refuted / omitted expectations (`prediction_error > 0.0 || omission > 0.0`)
+    ///   yield `0.0`: a contradicted expectation raises epistemic error and
+    ///   noradrenaline, NOT dopamine — this blocks random Noisy-TV channels
+    ///   that keep refuting rules.
+    /// - Otherwise, if the best matching rule is confident (`uncertainty < 0.85`),
+    ///   the prediction was confirmed by the world: mastery reward `0.12`.
+    /// - Otherwise (unrefuted first-encounter discovery on a genuinely new
+    ///   feature transition), a small exploration spark `0.07` lets coherent
+    ///   multi-step bursts cross `REPLAY_MIN_DOPAMINE = 0.35`.
+    #[inline]
+    pub fn learning_dopamine_delta(&self) -> f32 {
+        if self.prediction_error > 0.0 || self.omission > 0.0 {
+            0.0
+        } else if self.uncertainty < 0.85 {
+            0.12
+        } else {
+            0.07
+        }
+    }
 }
 
 /// A learned expectation: feature `pre_feature` should be followed by
@@ -398,5 +421,58 @@ mod tests {
         // No internal rule table: an empty external table is maximally uncertain.
         let rules = RuleTable::new();
         assert_eq!(e.uncertainty_for(&rules, 0), 1.0);
+    }
+
+    /// Phase 10 Step 2A: learning-progress dopamine rewards confirmed mastery
+    /// and novel discovery sparks, but NEVER pays refuted / omitted signals
+    /// (Noisy-TV resistance).
+    #[test]
+    fn learning_dopamine_rewards_mastery_and_blocks_refutation() {
+        // Refuted expectation -> zero dopamine.
+        let refuted = EpistemicSignal {
+            prediction_error: 1.0,
+            omission: 0.0,
+            uncertainty: 0.2,
+            ..Default::default()
+        };
+        assert_eq!(refuted.learning_dopamine_delta(), 0.0);
+
+        // Omitted expectation -> zero dopamine even with tiny uncertainty.
+        let omitted = EpistemicSignal {
+            prediction_error: 0.0,
+            omission: 1.0,
+            uncertainty: 0.1,
+            ..Default::default()
+        };
+        assert_eq!(omitted.learning_dopamine_delta(), 0.0);
+
+        // Unrefuted first-encounter discovery (high uncertainty) -> 0.07 spark.
+        let novel = EpistemicSignal {
+            prediction_error: 0.0,
+            omission: 0.0,
+            uncertainty: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(novel.learning_dopamine_delta(), 0.07);
+
+        // Confirmed prediction on a known transition (low uncertainty) -> 0.12.
+        let confirmed = EpistemicSignal {
+            prediction_error: 0.0,
+            omission: 0.0,
+            uncertainty: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(confirmed.learning_dopamine_delta(), 0.12);
+
+        // End-to-end: a satisfied learned expectation pays mastery dopamine,
+        // while a violated one pays nothing.
+        let mut e = engine();
+        let mut rules = RuleTable::new();
+        e.expect(5, 9, 0);
+        let good = e.observe_transition(&mut rules, 5, 9, 100);
+        assert!(good.learning_dopamine_delta() > 0.0);
+        e.expect(5, 9, 200);
+        let bad = e.observe_transition(&mut rules, 5, 11, 300);
+        assert_eq!(bad.learning_dopamine_delta(), 0.0);
     }
 }

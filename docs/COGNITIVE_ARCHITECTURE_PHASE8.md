@@ -62,9 +62,17 @@ The daemon feeds the helper from live cognitive state only:
 engine reports `prediction_error > 0` or `omission > 0` (both in the
 observe-transition and sweep paths). Both flags reset after each cycle.
 
-`dopamine` (+0.08 on prefilter-passing novelty / external events) and
-`acetylcholine` (+0.15 on LLM response) keep their existing daemon-side
-semantics and are untouched by this phase.
+`dopamine` (+0.08 on prefilter-passing novelty) keeps its existing daemon-side
+semantics and is untouched by this phase. Since Phase 10 Step 2A the
+unconditional external-event dopamine path was removed: dopamine now rises
+only from amplitude surprise (`z > 1.2`) and selective epistemic
+learning-progress rewards (`EpistemicSignal::learning_dopamine_delta`:
+`+0.12` confirmed prediction mastery, `+0.07` unrefuted novel-transition
+discovery spark, `0.0` on refuted/omitted expectations). Monotonous
+single-channel spam or constantly refuted Noisy-TV transitions therefore
+never saturate dopamine (Boundary 6). `acetylcholine` (+0.15 on LLM
+response) keeps its existing daemon-side semantics and is untouched by
+this phase.
 
 > [!IMPORTANT] Boundary 1 (CRITICAL)
 > Serotonin is driven **purely from cognitive state** — never from

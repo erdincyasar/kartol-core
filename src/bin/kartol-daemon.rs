@@ -1168,7 +1168,10 @@ fn main() -> io::Result<()> {
                 if ev.source == EventSource::External {
                     external_event_this_cycle = true;
                 }
-                if bus.prefilter(z, 1.2) || ev.source == EventSource::External {
+                // Phase 10 Step 2A: selective dopamine — amplitude surprise only.
+                // Monotonous repetitive external spikes no longer saturate the
+                // modulator (Noisy-TV resistance); learning progress pays below.
+                if bus.prefilter(z, 1.2) {
                     bus.dopamine = (bus.dopamine + 0.08).min(1.0);
                 }
                 if ev.source == EventSource::External && ev.neuron < 64 {
@@ -1186,6 +1189,14 @@ fn main() -> io::Result<()> {
                                 // refutation) directly in the shared rule table.
                                 let sig =
                                     epistemic_engine.observe_transition(&mut rules, prev_fid, fid, ev.t_us);
+                                // Phase 10 Step 2A: epistemic learning-progress
+                                // dopamine — confirmed mastery (0.12) or novel
+                                // discovery spark (0.07); refuted transitions pay
+                                // nothing (Noisy-TV resistance).
+                                let da_lp = sig.learning_dopamine_delta();
+                                if da_lp > 0.0 {
+                                    bus.dopamine = (bus.dopamine + da_lp).min(1.0);
+                                }
                                 curiosity_evidence =
                                     (curiosity_evidence + sig.drive * EPISTEMIC_TRANSITION_GAIN).min(2.2);
                                 workspace.submit(

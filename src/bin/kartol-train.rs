@@ -555,8 +555,10 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                     bus.hawkes_event(ev.t_us);
                     let z = bus.surprise_zscore(drive);
                     // Dopamine reinforcement (daemon-identical rule). NEVER
-                    // touches serotonin (Boundary 1).
-                    if ev.source == EventSource::External || bus.prefilter(z, 1.2) {
+                    // touches serotonin (Boundary 1). Phase 10 Step 2A:
+                    // amplitude surprise only — monotonous repetitive external
+                    // spikes no longer saturate the modulator.
+                    if bus.prefilter(z, 1.2) {
                         bus.dopamine = (bus.dopamine + 0.08).min(1.0);
                     }
                     if ev.source == EventSource::External && ev.neuron < 64 {
@@ -574,6 +576,14 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                                         fid,
                                         ev.t_us,
                                     );
+                                    // Phase 10 Step 2A: epistemic learning-progress
+                                    // dopamine — confirmed mastery (0.12) or novel
+                                    // discovery spark (0.07); refuted transitions
+                                    // pay nothing (Noisy-TV resistance).
+                                    let da_lp = sig.learning_dopamine_delta();
+                                    if da_lp > 0.0 {
+                                        bus.dopamine = (bus.dopamine + da_lp).min(1.0);
+                                    }
                                     // High prediction error = dendritic plateau
                                     // candidate (one-shot BTSP remodeling).
                                     if sig.prediction_error >= btsp.plateau_threshold {
@@ -961,5 +971,45 @@ mod tests {
             assert_eq!(spikes[4 + k], sem[k] % SENSORY_PROJECTION_BOUND);
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Phase 10 Step 2A: monotonous repetitive external spam on a single
+    /// sensory neuron must NOT saturate dopamine. The old unconditional
+    /// `|| ev.source == EventSource::External` rule pinned the bus at 1.0;
+    /// the selective amplitude-surprise gate leaves identical drives unpaid
+    /// (Welford z collapses to 0.0 once the running statistics converge).
+    #[test]
+    fn monotonous_single_neuron_spam_does_not_saturate_dopamine() {
+        let mut bus = NeuromodulatorBus::default();
+        let neuron = 5u32; // single sensory-region neuron, spammed identically
+        assert!(neuron < SENSORY_PROJECTION_BOUND);
+        let drive = 1.0f32;
+        let raw_drive = drive * 14.0; // external spike scaling (daemon-identical)
+        let mut legacy_dopamine = 0.0f32;
+        for i in 0..200u64 {
+            let t_us = i * 20_000; // 20 ms cadence between identical spikes
+            let _ = t_us;
+            let z = bus.surprise_zscore(raw_drive);
+            // Selective gate (exact rule from the simulation loop above):
+            // amplitude surprise only — boring repetition pays nothing.
+            if bus.prefilter(z, 1.2) {
+                bus.dopamine = (bus.dopamine + 0.08).min(1.0);
+            }
+            // Contrast: the legacy unconditional external rule would pay on
+            // every single identical spike and pin the bus to saturation.
+            legacy_dopamine = (legacy_dopamine + 0.08).min(1.0);
+            bus.tick_decoupled(20.0);
+            legacy_dopamine *= (-(20.0 / 1_500.0f32)).exp();
+        }
+        assert!(
+            bus.dopamine < 0.15,
+            "monotonous external spam saturated dopamine: {}",
+            bus.dopamine
+        );
+        assert!(
+            legacy_dopamine > 0.9,
+            "legacy unconditional rule should saturate (control): {}",
+            legacy_dopamine
+        );
     }
 }
