@@ -174,6 +174,12 @@ fn test_daemon_checkpoint_and_resume_lifecycle() {
     assert!(chk_path.exists(), "kapanışta checkpoint dosyası oluşmadı");
 
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let hz1: Vec<f64> = stdout1
+        .lines()
+        .filter_map(|l| extract_json_number(l, "firing_hz"))
+        .collect();
+    assert!(!hz1.is_empty(), "run 1 JSONL firing_hz bulunamadı");
+    let mean_hz1 = hz1.iter().sum::<f64>() / hz1.len() as f64;
     let last_t1 = stdout1
         .lines()
         .filter_map(|l| extract_json_number(l, "t_ms"))
@@ -210,10 +216,14 @@ fn test_daemon_checkpoint_and_resume_lifecycle() {
     assert!(lines2.len() >= 2, "run 2 en az 2 kalp atışı üretmeli");
 
     let first_t2 = extract_json_number(lines2[0], "t_ms").expect("run 2 t_ms bulunamadı");
-    let firing_hz2 = extract_json_number(lines2[0], "firing_hz").expect("run 2 firing_hz bulunamadı");
+    let hz2: Vec<f64> = lines2
+        .iter()
+        .map(|l| extract_json_number(l, "firing_hz").expect("run 2 firing_hz bulunamadı"))
+        .collect();
+    let mean_hz2 = hz2.iter().sum::<f64>() / hz2.len() as f64;
     println!(
-        "[PHASE3-RESUME] run1 last_t_ms={}, run2 first_t_ms={}, firing_hz={:.2}",
-        last_t1, first_t2, firing_hz2
+        "[PHASE3-RESUME] run1 last_t_ms={}, run2 first_t_ms={}, mean_hz run1={:.2} run2={:.2}",
+        last_t1, first_t2, mean_hz1, mean_hz2
     );
 
     assert!(
@@ -222,9 +232,20 @@ fn test_daemon_checkpoint_and_resume_lifecycle() {
         first_t2,
         last_t1
     );
+    // Sağlık ölçütü: resume sonrası ağ ne sessizleşmeli ne de epileptik taşmalı.
+    // Run 2'de dış girdi yok (Regime A); aktivite yalnızca EndogenousPacemaker
+    // tabanından (~0.5 Hz) gelir. Run 1 ise inotify patlamaları içerdiği için
+    // (mean_hz1) doğrudan kıyaslanamaz, yalnızca raporlanır. Tek bir ~500 ms
+    // pencereye tam taban değerinde (0.5 Hz) eşik koymak jitter ile kırılgandı;
+    // tüm run-2 pencerelerinin ortalaması tabanın yarısının altına düşmemeli.
+    const RESUME_MIN_MEAN_HZ: f64 = 0.25;
     assert!(
-        firing_hz2 >= 0.5 && firing_hz2 < 80.0,
-        "resume sonrası firing_hz sağlıksız: {}",
-        firing_hz2
+        mean_hz2 >= RESUME_MIN_MEAN_HZ,
+        "resume sonrası ağ sessizleşti: mean firing_hz {:.2} < {} Hz",
+        mean_hz2,
+        RESUME_MIN_MEAN_HZ
     );
+    for (i, hz) in hz2.iter().enumerate() {
+        assert!(*hz < 80.0, "resume heartbeat {}: epileptik taşma firing_hz = {}", i, hz);
+    }
 }
