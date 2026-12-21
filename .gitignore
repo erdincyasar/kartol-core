@@ -7,3 +7,6 @@ local-run/
 /docs/main_work_qwen4
 /docs/general_update
 /docs/general_upgrade
+# Python bytecode cache
+__pycache__/
+*.pyc
