@@ -426,6 +426,24 @@ class Phase9BugfixRegressionTest(unittest.TestCase):
         self.assertIn("for t in range(seq_len - 1):", src)
         self.assertIn("seq_len must be >= 2", src)
 
+    def test_urchin_byte256_tokenizer_matches_utf8_bytes(self):
+        # Phase 10 Step 1B: ByteTokenizer is stdlib-only (no torch import at
+        # module level) and must match Rust `str::as_bytes()` bit-for-bit.
+        src_path = os.path.join(os.path.dirname(HERE), "urchin", "train_urchin.py")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("train_urchin", src_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tok = mod.ByteTokenizer()
+        self.assertEqual(tok.vocab_size, 256)
+        text = "Türkçe İstanbul ğüşiöç"
+        self.assertEqual(tok.build(text), 256)
+        self.assertEqual(tok.encode(text), list(text.encode("utf-8")))
+        # Multi-byte Turkish characters must expand to >1 UTF-8 byte each
+        # (lossless parity with the Rust daemon's byte streaming).
+        self.assertGreater(len(tok.encode("İ")), 1)
+        self.assertGreater(len(tok.encode("ğ")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

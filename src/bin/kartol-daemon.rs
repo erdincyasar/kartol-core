@@ -303,6 +303,25 @@ fn peer_entered_curiosity_evidence(prev: f32) -> f32 {
     (prev + PEER_ENTERED_CURIOSITY_BUMP).min(2.2)
 }
 
+/// Phase 10 Step 1B: feed up to `MAX_URCHIN_BYTES` UTF-8 bytes into a byte-level
+/// (`vocab_size == 256`) URCHIN organ and return the peak `prediction_error`
+/// observed across the slice.
+/// Zero heap allocation; returns `0.0` if `organ.vocab_size != 256` or `bytes` is empty.
+fn feed_urchin_utf8_bytes(organ: &mut SequencePredictionOrgan, bytes: &[u8]) -> f32 {
+    const MAX_URCHIN_BYTES: usize = 64;
+    if organ.vocab_size != 256 || bytes.is_empty() {
+        return 0.0;
+    }
+    let mut peak_err = 0.0f32;
+    for &b in bytes.iter().take(MAX_URCHIN_BYTES) {
+        let pred = organ.step_token(b as u32);
+        if pred.prediction_error > peak_err {
+            peak_err = pred.prediction_error;
+        }
+    }
+    peak_err
+}
+
 /// Pure helper: endogenous curiosity drive term of the D1/D2 evidence vector.
 /// The full `N_SUMMON_LLM` evidence is `0.05 + intrinsic_curiosity_drive(c)`.
 fn intrinsic_curiosity_drive(curiosity_evidence: f32) -> f32 {
@@ -871,6 +890,15 @@ fn main() -> io::Result<()> {
                             drive: 0.65,
                         });
                     }
+                    // Phase 10 Step 1B: stream the raw UTF-8 label bytes through a
+                    // byte-level (vocab_size == 256) URCHIN organ — bounded 64-byte
+                    // stack-only slice, zero heap. No-op for legacy non-256 organs.
+                    if let Some(organ) = seq_organ.as_mut() {
+                        let peak_err = feed_urchin_utf8_bytes(organ, ev.label_str().as_bytes());
+                        if peak_err > 0.0 {
+                            workspace.submit(WorkspaceChannel::EpistemicTransition, peak_err * 0.4);
+                        }
+                    }
                 }
                 burst_evidence = (burst_evidence + 0.12).min(1.8);
             }
@@ -941,6 +969,19 @@ fn main() -> io::Result<()> {
                                 neuron: n % 62,
                                 drive: 0.55,
                             });
+                        }
+                        // Phase 10 Step 1B: stream the utterance UTF-8 bytes through
+                        // a byte-level (vocab_size == 256) URCHIN organ — bounded
+                        // 64-byte stack-only slice, zero heap. No-op for legacy
+                        // non-256 organs.
+                        if let Some(organ) = seq_organ.as_mut() {
+                            let peak_err = feed_urchin_utf8_bytes(organ, text.as_bytes());
+                            if peak_err > 0.0 {
+                                workspace.submit(
+                                    WorkspaceChannel::EpistemicTransition,
+                                    peak_err * 0.4,
+                                );
+                            }
                         }
                         pending_human_msg = Some(text);
                     }
@@ -1174,17 +1215,22 @@ fn main() -> io::Result<()> {
                         }
                         last_promoted_feat = Some(fid);
                         // Phase 9 Step 3B: feed the promoted feature token through
-                        // the optional standalone URCHIN organ. The standalone API
-                        // reports `prediction_error = 0.0`, so the epistemic submit
-                        // below stays dormant until a future weights format carries
-                        // an expected next token. Zero work when the flag is absent.
+                        // the optional standalone URCHIN organ — LEGACY fallback
+                        // only. Byte-level (`vocab_size == 256`) organs receive real
+                        // UTF-8 bytes at the live text sensory entry points instead,
+                        // so FeatureId numbers must never pollute them. `step_token`
+                        // reports the real `1.0 - prev_softmax_prob(tok)` prediction
+                        // error once a previous token exists. Zero work when the flag
+                        // is absent.
                         if let Some(organ) = seq_organ.as_mut() {
-                            let organ_pred = organ.step_token(fid as u32);
-                            if organ_pred.prediction_error > 0.0 {
-                                workspace.submit(
-                                    WorkspaceChannel::EpistemicTransition,
-                                    organ_pred.prediction_error * 0.4,
-                                );
+                            if organ.vocab_size != 256 {
+                                let organ_pred = organ.step_token(fid as u32);
+                                if organ_pred.prediction_error > 0.0 {
+                                    workspace.submit(
+                                        WorkspaceChannel::EpistemicTransition,
+                                        organ_pred.prediction_error * 0.4,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1689,13 +1735,29 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        endogenous_curiosity_ready, endogenous_summon_allowed, intrinsic_curiosity_drive,
-        peer_entered_curiosity_evidence, preserve_curiosity_while_busy, reclaim_neuron_synapses,
-        serotonin_exploration_noise, should_arm_social_credit_timer, social_timeout_expired,
-        update_cognitive_modulators, AstrocyteGate, mean_alive_metaplasticity,
+        endogenous_curiosity_ready, endogenous_summon_allowed, feed_urchin_utf8_bytes,
+        intrinsic_curiosity_drive, peer_entered_curiosity_evidence, preserve_curiosity_while_busy,
+        reclaim_neuron_synapses, serotonin_exploration_noise, should_arm_social_credit_timer,
+        social_timeout_expired, update_cognitive_modulators, AstrocyteGate, mean_alive_metaplasticity,
         CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN, EPISTEMIC_TRANSITION_GAIN, NeuronArena,
-        SynapseSlabAllocator, ThreeFactorStdp,
+        SequencePredictionOrgan, SynapseSlabAllocator, ThreeFactorStdp,
     };
+
+    #[test]
+    fn feed_urchin_utf8_bytes_matches_turkish_utf8_and_ignores_non256() {
+        // Phase 10 Step 1B: byte-level (vocab 256) organs consume real UTF-8
+        // bytes; legacy non-256 organs are ignored (fid fallback path).
+        let mut byte_organ = SequencePredictionOrgan::new_small_deterministic(256, 42);
+        let mut legacy_organ = SequencePredictionOrgan::new_small_deterministic(64, 42);
+        // Non-256 organ: ignored, zero error (no panic on arbitrary byte ids).
+        assert_eq!(feed_urchin_utf8_bytes(&mut legacy_organ, "İstanbul".as_bytes()), 0.0);
+        // Empty slice: no-op.
+        assert_eq!(feed_urchin_utf8_bytes(&mut byte_organ, &[]), 0.0);
+        // Multi-byte Turkish UTF-8: every byte is a valid token id (< 256) and
+        // the organ must report a real (nonzero) peak prediction error.
+        let peak = feed_urchin_utf8_bytes(&mut byte_organ, "İstanbul".as_bytes());
+        assert!(peak > 0.0, "byte-level organ must report real prediction error, got {peak}");
+    }
 
     #[test]
     fn endogenous_summon_does_not_arm_social_timer() {

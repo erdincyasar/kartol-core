@@ -8,8 +8,12 @@ lazily at runtime so this file can be inspected (and its module-level
 helpers imported) on machines without PyTorch.
 
 Training setup:
-  - Character-level tokenizer built from the corpus (id 0 = unknown).
-  - Next-character prediction: input t_0..t_{n-1}, target t_1..t_n.
+  - Universal UTF-8 byte-level tokenizer by default (`--tokenizer-mode
+    byte256`, vocab_size = 256, byte values 0..=255 — matches Rust
+    `str::as_bytes()` bit-for-bit, no external vocab files needed);
+    legacy `--tokenizer-mode char` keeps the character-level tokenizer
+    (built from the corpus, id 0 = unknown).
+  - Next-token prediction: input t_0..t_{n-1}, target t_1..t_n.
   - Surrogate-gradient BPTT through the multi-step lateral settling loop
     (Sigmoid surrogate, alpha = 4.0).
   - Dale's Law enforced STRUCTURALLY during training via a fixed per-column
@@ -111,6 +115,19 @@ class CharTokenizer:
         return [m.get(c, 0) for c in text]
 
 
+class ByteTokenizer:
+    """Universal lossless UTF-8 byte tokenizer (vocab_size = 256, ids 0..255).
+    Matches Rust `str::as_bytes()` 100% bit-for-bit without external vocab files.
+    """
+    vocab_size = 256
+
+    def build(self, _text):
+        return 256
+
+    def encode(self, text):
+        return list(text.encode("utf-8", errors="replace"))
+
+
 # ---------------------------------------------------------------------------
 # Trainer (torch imported lazily inside `train`).
 # ---------------------------------------------------------------------------
@@ -134,9 +151,16 @@ def train(args):
     else:
         train_text, val_text = load_corpus_from_file(args.text_file)
 
-    tok = CharTokenizer(args.vocab_size)
-    vocab_size = tok.build(train_text)
-    print(f"[urchin] vocab size: {vocab_size} (cap {args.vocab_size})")
+    if args.tokenizer_mode == "byte256":
+        # Phase 10 Step 1B: universal lossless UTF-8 byte tokenizer — matches
+        # Rust `str::as_bytes()` bit-for-bit, no external vocab files needed.
+        tok = ByteTokenizer()
+        vocab_size = tok.build(train_text)
+        print(f"[urchin] tokenizer: byte256 (universal UTF-8 bytes, vocab {vocab_size})")
+    else:
+        tok = CharTokenizer(args.vocab_size)
+        vocab_size = tok.build(train_text)
+        print(f"[urchin] vocab size: {vocab_size} (cap {args.vocab_size})")
 
     train_ids = torch.tensor(tok.encode(train_text), dtype=torch.long)
     val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long)
@@ -231,7 +255,21 @@ def train(args):
         opt, T_max=max(1, args.epochs))
 
     use_amp = bool(args.amp and device.type == "cuda")
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp) if device.type == "cuda" else None
+    # Phase 10 Step 1B: modern torch.amp API (PyTorch 2.x) — zero FutureWarnings.
+    if device.type == "cuda":
+        if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+            scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+        else:
+            scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    else:
+        scaler = None
+
+    def _autocast_ctx(use_amp):
+        """torch.amp.autocast wrapper (PyTorch 2.x API, legacy fallback)."""
+        if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+            return torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp)
+        return torch.cuda.amp.autocast(enabled=use_amp, dtype=torch.float16)
+
     if args.amp and device.type != "cuda":
         print("[urchin] NOTE: --amp ignored on CPU (FP32 active)")
 
@@ -244,7 +282,7 @@ def train(args):
         scheduler.load_state_dict(ckpt["scheduler"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         global_step = int(ckpt.get("global_step", 0))
-        if "vocab" in ckpt:
+        if ckpt.get("tokenizer_mode", "char") == "char" and "vocab" in ckpt:
             tok.char_to_id = ckpt["vocab"]
             train_ids = torch.tensor(tok.encode(train_text), dtype=torch.long)
             val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long)
@@ -271,7 +309,7 @@ def train(args):
                 device, non_blocking=True)
             if train_mode:
                 if use_amp:
-                    with torch.cuda.amp.autocast(dtype=torch.float16):
+                    with _autocast_ctx(use_amp):
                         loss = model(batch)
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
@@ -288,7 +326,7 @@ def train(args):
             else:
                 with torch.no_grad():
                     if use_amp:
-                        with torch.cuda.amp.autocast(dtype=torch.float16):
+                        with _autocast_ctx(use_amp):
                             loss = model(batch)
                     else:
                         loss = model(batch)
@@ -332,7 +370,8 @@ def train(args):
                     "scheduler": scheduler.state_dict(),
                     "epoch": epoch,
                     "global_step": global_step,
-                    "vocab": tok.char_to_id,
+                    "tokenizer_mode": args.tokenizer_mode,
+                    "vocab": tok.char_to_id if args.tokenizer_mode == "char" else None,
                     "args": vars(args),
                 },
                 tmp_path,
@@ -361,7 +400,9 @@ def main():
     src.add_argument("--text-file", help="plain UTF-8 training corpus")
     src.add_argument("--db", help="knowledge.db with `chunks` train/test splits")
     ap.add_argument("--vocab-size", type=int, default=512,
-                    help="tokenizer vocab cap (default 512)")
+                    help="tokenizer vocab cap (default 512, --tokenizer-mode char only)")
+    ap.add_argument("--tokenizer-mode", choices=["byte256", "char"], default="byte256",
+                    help="tokenization mode (default byte256: universal lossless UTF-8 bytes, vocab 256)")
     ap.add_argument("--epochs", type=int, default=3, help="training epochs")
     ap.add_argument("--out", default="urchin.bin",
                     help="output URCN1 weights path (default urchin.bin)")

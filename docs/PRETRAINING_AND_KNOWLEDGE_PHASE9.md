@@ -386,19 +386,25 @@ phase8_baseline --test phase9_pretrain`.
     `{tokens, predicted, spike_counts, confidences}` JSON.
 - **`train_urchin.py`** — self-contained PyTorch trainer (torch imported
   lazily; runs on Kaggle 2xT4, Colab Pro A100/L4, or a local RTX 4060).
-  Character-level tokenizer; next-character objective; surrogate-gradient
-  BPTT (Sigmoid surrogate, `alpha = 4.0`) through the 8-step lateral
-  settling loop; Dale's Law enforced *structurally* via per-column sign
-  reparameterization (columns `0..102` clamped ≥ 0, `102..128` clamped
-  ≤ 0, zero diagonal — identical to Rust `enforce_dale_law`); AdamW +
-  cosine LR; logs real tokens/s, peak VRAM/RSS and train/val loss per
-  epoch; exports URCN1 directly via `write_urcn1`.
+  Universal UTF-8 byte-level tokenizer by default (`--tokenizer-mode
+  byte256`, `vocab_size = 256`, byte values `0..=255`): lossless Turkish
+  and English parity with `kartol-daemon` — the encoding matches Rust
+  `str::as_bytes()` bit-for-bit without external vocabulary files
+  (`--tokenizer-mode char` keeps the legacy character-level tokenizer for
+  backward compatibility). Checkpoints record `"tokenizer_mode"`. Next-token
+  objective; surrogate-gradient BPTT (Sigmoid surrogate, `alpha = 4.0`)
+  through the 8-step lateral settling loop; Dale's Law enforced
+  *structurally* via per-column sign reparameterization (columns `0..102`
+  clamped ≥ 0, `102..128` clamped ≤ 0, zero diagonal — identical to Rust
+  `enforce_dale_law`); AdamW + cosine LR; modern `torch.amp` API
+  (PyTorch 2.x, zero `FutureWarning`s); logs real tokens/s, peak VRAM/RSS
+  and train/val loss per epoch; exports URCN1 directly via `write_urcn1`.
 
 ```bash
 # From a knowledge.db built in Step 1A (train/test splits):
 python3 tools/urchin/train_urchin.py --db knowledge.db --epochs 3 --out urchin.bin
-# Or from a plain text corpus:
-python3 tools/urchin/train_urchin.py --text-file corpus.txt --vocab-size 512 --out urchin.bin
+# Or from a plain text corpus (legacy character tokenizer):
+python3 tools/urchin/train_urchin.py --text-file corpus.txt --tokenizer-mode char --vocab-size 512 --out urchin.bin
 ```
 
 ### Daemon flag `--urchin-weights <path>` (OFF by default)
@@ -406,11 +412,20 @@ python3 tools/urchin/train_urchin.py --text-file corpus.txt --vocab-size 512 --o
 `kartol-daemon` gains an optional CLI flag. When omitted, the organ is
 never allocated: **zero memory, zero behavior change**. When provided, the
 daemon loads `SequencePredictionOrgan::load_urcn1` at startup (a load
-failure only prints a stderr warning — never crashes) and feeds each newly
-promoted feature token through `organ.step_token(fid)` inside the cognitive
-cycle, optionally submitting `prediction_error * 0.4` to
-`WorkspaceChannel::EpistemicTransition`. The standalone organ API reports
-`prediction_error = 0.0`, so that submit stays dormant by design.
+failure only prints a stderr warning — never crashes).
+
+**Phase 10 Step 1B — universal 256-byte UTF-8 streaming:** when the loaded
+organ has `vocab_size == 256` (the default `--tokenizer-mode byte256`
+training recipe), the daemon feeds real incoming UTF-8 bytes from live text
+sensory events — room utterances (`RoomInbound::HumanUtterance`) and X11
+window focus labels (`DesktopEventKind::WindowFocus`) — through
+`organ.step_token(byte as u32)` via the pure zero-heap helper
+`feed_urchin_utf8_bytes` (bounded 64-byte stack-only slice, no heap
+allocation in the hot loop), submitting the peak `prediction_error * 0.4`
+to `WorkspaceChannel::EpistemicTransition`. When `organ.vocab_size != 256`
+(legacy fixtures), the daemon instead keeps the legacy fallback: the
+promoted `FeatureId` is fed through `organ.step_token(fid)` at the cognitive
+cycle hook, and byte-level organs are never polluted with FeatureId numbers.
 
 ### Python↔Rust equivalence test
 
