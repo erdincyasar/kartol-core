@@ -23,7 +23,8 @@ use kartol_core::bridge::{
 };
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, EpistemicPredictionEngine,
-    FeatureChunker, InternalStateSummary, MetacognitiveMonitor, RuleTable, SensoryLexicon,
+    FeatureChunker, InternalStateSummary, MetacognitiveMonitor, RuleStatus, RuleTable,
+    SensoryLexicon,
     SequencePredictionOrgan, SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder,
     WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
 };
@@ -516,6 +517,39 @@ impl ActiveSynapseRing {
     }
 }
 
+/// Phase 10 Step 3A: pick an endogenous exploration target neuron.
+///
+/// Prefers the anchor associative neuron of the least-observed (highest
+/// epistemic uncertainty) unrefuted rule's pre-feature chunk; falls back to
+/// a deterministic rotation across the associative region. Always returns a
+/// neuron in `64..320`; zero heap.
+fn pick_exploration_target(rules: &RuleTable, chunker: &FeatureChunker, cursor: &mut u32) -> u32 {
+    let mut best: Option<(u32, u16)> = None;
+    for i in 0..rules.len {
+        let r = &rules.rules[i];
+        if r.status == RuleStatus::Refuted {
+            continue;
+        }
+        let better = match best {
+            Some((b, _)) => r.obs_count < b,
+            None => true,
+        };
+        if better {
+            best = Some((r.obs_count, r.pre_feature));
+        }
+    }
+    if let Some((_, pre)) = best {
+        if let Some(chunk) = chunker.get(pre) {
+            if chunk.promoted || chunk.co_count > 0 {
+                return 64 + (chunk.n_b % 256);
+            }
+        }
+    }
+    let t = 80 + (*cursor % 240);
+    *cursor = cursor.wrapping_add(17);
+    t
+}
+
 fn main() -> io::Result<()> {
     install_signal_handlers();
     let cfg = parse_args();
@@ -705,6 +739,8 @@ fn main() -> io::Result<()> {
     let mut prev2_promoted_feat: Option<u16> = None;
     // Phase 10 Step 2B: zero-heap ring of recently active (spike-transmitting) synapses.
     let mut active_syns = ActiveSynapseRing::new();
+    // Phase 10 Step 3A: deterministic rotation cursor for embodied N_EXPLORE targets.
+    let mut explore_cursor: u32 = 0;
 
     let policy_config = match &cfg.policy_path {
         Some(p) => PolicyConfig::load_from_file(p).unwrap_or_else(|e| {
@@ -1110,6 +1146,53 @@ fn main() -> io::Result<()> {
                         ActionSelection::core_index(ActionCore::N_SUMMON_LLM),
                         verdict_outcome,
                     );
+                    // Phase 10 Step 3A: organ-to-SNN experiential feedback.
+                    // Re-encode the organ's own discovery through the same
+                    // sensory encoder so STDP / FeatureChunker /
+                    // EpisodicBuffer learn from what the organ found.
+                    // EventSource::Internal + neurons 0..62 keep
+                    // ContingencyTracker from misattributing Kartol's own
+                    // findings as external human/object events!
+                    if !v.evidence_summary.trim().is_empty() {
+                        let sdr = pop_encoder.encode_ngram_flyhash(&v.evidence_summary);
+                        let top = PopulationEncoder::project_to_snn_top_k(&sdr);
+                        let fb_drive = 4.0 + 4.0 * v.confidence.clamp(0.0, 1.0);
+                        for &n in top.iter().take(4) {
+                            let _ = queue.push(Event {
+                                t_us: now_us,
+                                class: EventClass::Telemetry,
+                                source: EventSource::Internal,
+                                neuron: n % 62,
+                                drive: fb_drive,
+                            });
+                        }
+                        // Endogenous discoveries close their own STC loop
+                        // here; human-initiated summons still wait for the
+                        // human social reply via pending_vocal_tag.
+                        if !was_human_initiated {
+                            match v.verdict {
+                                VerdictKind::Supported => {
+                                    let _ = stc.apply_delayed_credit(
+                                        resp.tag_id,
+                                        0.35 * v.confidence.clamp(0.2, 1.0),
+                                        &stdp,
+                                        &mut slabs,
+                                        &mut action_sel,
+                                    );
+                                }
+                                VerdictKind::Refuted => {
+                                    let _ = stc.apply_delayed_credit(
+                                        resp.tag_id,
+                                        -0.25,
+                                        &stdp,
+                                        &mut slabs,
+                                        &mut action_sel,
+                                    );
+                                }
+                                VerdictKind::Inconclusive => {}
+                            }
+                        }
+                    }
                     // Surface real tool execution in room/insight telemetry:
                     // prefix the evidence summary with the tool-call count.
                     let evidence = tool_prefixed_summary(&v.evidence_summary, v.tool_calls_made);
@@ -1693,6 +1776,32 @@ fn main() -> io::Result<()> {
                         }
                     }
                 }
+                // Phase 10 Step 3A: embodied N_EXPLORE — a real endogenous
+                // substrate effect with zero LLM dependency (Boundary 2/3).
+                // One discrete internal probe into the associative region
+                // (64..320), a gentle attentional acetylcholine nudge, and a
+                // SynapticTagRing episode over the recently active synapses.
+                ActionCore::N_EXPLORE => {
+                    let target_neuron =
+                        pick_exploration_target(&rules, &chunker, &mut explore_cursor);
+                    let _ = queue.push(Event {
+                        t_us: now_us,
+                        class: EventClass::Control,
+                        source: EventSource::Internal,
+                        neuron: target_neuron,
+                        drive: 6.0,
+                    });
+                    bus.acetylcholine = (bus.acetylcholine + 0.03).min(1.0);
+                    let mut tagged_syns = [0u32; 8];
+                    let n_tag = active_syns.snapshot_alive(&slabs, &mut tagged_syns);
+                    let _ = stc.tag_episode(
+                        now_us,
+                        ActionCore::N_EXPLORE,
+                        last_ctx_features,
+                        &tagged_syns[..n_tag],
+                        None,
+                    );
+                }
                 _ => {}
             }
             // Phase 8 Step 4B: gentle local action-outcome feedback for
@@ -1833,10 +1942,12 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::{
         endogenous_curiosity_ready, endogenous_summon_allowed, feed_urchin_utf8_bytes,
-        intrinsic_curiosity_drive, peer_entered_curiosity_evidence, preserve_curiosity_while_busy,
+        intrinsic_curiosity_drive, peer_entered_curiosity_evidence, pick_exploration_target,
+        preserve_curiosity_while_busy,
         reclaim_neuron_synapses, serotonin_exploration_noise, should_arm_social_credit_timer,
         social_timeout_expired, update_cognitive_modulators, ActiveSynapseRing, AstrocyteGate,
-        mean_alive_metaplasticity, CURIOSITY_DECAY_IDLE, DMN_REPLAY_CURIOSITY_GAIN,
+        mean_alive_metaplasticity, FeatureChunker, RuleTable, CURIOSITY_DECAY_IDLE,
+        DMN_REPLAY_CURIOSITY_GAIN,
         EPISTEMIC_TRANSITION_GAIN, NeuronArena, SequencePredictionOrgan, SynapseSlabAllocator,
         ThreeFactorStdp,
     };
@@ -2309,5 +2420,32 @@ mod tests {
         let n = ring.snapshot_alive(&slabs, &mut out);
         assert_eq!(&out[..n], &[42, 99, 17, 205]);
         assert_ne!(&out[..n], &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn pick_exploration_target_stays_in_associative_region_and_rotates() {
+        let mut rules = RuleTable::new();
+        let mut chunker = FeatureChunker::new();
+        let mut cursor = 0u32;
+        // Empty rule table: deterministic rotation across the associative region.
+        for step in 0..16u32 {
+            let t = pick_exploration_target(&rules, &chunker, &mut cursor);
+            assert!(
+                (64..320).contains(&t),
+                "exploration target {t} escaped the associative region"
+            );
+            assert_eq!(t, 80 + ((step * 17) % 240));
+        }
+        // Build a promoted chunk (n_a=10, n_b=33) via alternating co-firings.
+        let neurons = [10u32, 33, 10, 33, 10, 33];
+        let times = [100u64, 200, 300, 400, 500, 600];
+        for i in 0..neurons.len() {
+            chunker.observe_sensory_spike(neurons[i], times[i], 5_000, 2);
+        }
+        // One unrefuted rule whose pre-feature points at chunk id 0.
+        rules.record_outcome(0, 7, true, 1_000);
+        let t = pick_exploration_target(&rules, &chunker, &mut cursor);
+        assert_eq!(t, 64 + 33);
+        assert!((64..320).contains(&t));
     }
 }

@@ -74,6 +74,18 @@ Full autonomous mode:
 > side, despawned young neurons no longer leak: `reclaim_neuron_synapses` zeroes every incident synapse slot the
 > moment `evaluate_neurogenesis` prunes an immature neuron (see `docs/NEUROPLASTICITY_PHASE7.md`).
 
+> **Organ-to-SNN experiential feedback & embodied `N_EXPLORE` (Phase 10 Step 3A):** every completed LLM turn with a
+> non-empty `evidence_summary` is re-encoded through the daemon's own `PopulationEncoder`; the Top-4 projected
+> neurons (`n % 62`, confidence-scaled drive `4.0..8.0`) are pushed back into the SNN as `EventSource::Internal`
+> telemetry spikes so STDP, `FeatureChunker`, and `EpisodicBuffer` learn from the organ's discoveries — internal
+> sourcing keeps `ContingencyTracker` from misattributing Kartol's own findings as external human/object events.
+> Endogenous turns also close their own STC credit loop immediately on verdict (`Supported` positive, `Refuted`
+> negative delayed credit); human-initiated summons still wait for the human reply via `pending_vocal_tag`.
+> Meanwhile `ActionCore::N_EXPLORE` acts directly on the neural body: one discrete internal probe into the
+> highest-uncertainty associative target (or deterministic rotation), a gentle acetylcholine nudge, and
+> `ActiveSynapseRing` → `SynapticTagRing` tagging — fully offline with zero LLM dependency. Verification:
+> `pick_exploration_target_stays_in_associative_region_and_rotates`.
+
 > **Sticky VRAM exemption (`ea19b82`):** When `--llm-endpoint` is provided, `HardwareGovernor.regime_b_sticky`
 > is enabled and the ~7.5 GB Regime B VRAM exemption stays fixed for the entire run: because of the shared
 > `llama-server`'s VRAM, the core is not locked back into `Braked` after an LLM response returns.
