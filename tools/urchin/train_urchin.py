@@ -142,12 +142,17 @@ def train(args):
     val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long)
     print(f"[urchin] train tokens: {len(train_ids)}  val tokens: {len(val_ids)}")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.device == "auto":
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+        if device.type == "cuda" and not torch.cuda.is_available():
+            raise SystemExit(f"error: --device {args.device} requested but CUDA is not available")
     print(f"[urchin] device: {device}"
-          + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
+          + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
     if torch.cuda.is_available() and torch.cuda.device_count() > 1:
         print(f"[urchin] NOTE: {torch.cuda.device_count()} GPUs visible; single-GPU "
-              "training uses cuda:0 only (16 GB on Kaggle T4), VRAM is NOT pooled.")
+              f"training uses {device} only (15 GB per T4 on Kaggle), VRAM is NOT pooled.")
 
     # ---- model ------------------------------------------------------------
     class UrchinLIF(torch.nn.Module):
@@ -225,7 +230,31 @@ def train(args):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=max(1, args.epochs))
 
+    use_amp = bool(args.amp and device.type == "cuda")
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp) if device.type == "cuda" else None
+    if args.amp and device.type != "cuda":
+        print("[urchin] NOTE: --amp ignored on CPU (FP32 active)")
+
+    start_epoch = 1
+    global_step = 0
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location=device)
+        model.load_state_dict(ckpt["model"])
+        opt.load_state_dict(ckpt["opt"])
+        scheduler.load_state_dict(ckpt["scheduler"])
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        global_step = int(ckpt.get("global_step", 0))
+        if "vocab" in ckpt:
+            tok.char_to_id = ckpt["vocab"]
+            train_ids = torch.tensor(tok.encode(train_text), dtype=torch.long)
+            val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long)
+        print(f"[urchin] resumed from {args.resume} (next epoch={start_epoch}, global_step={global_step})")
+
+    if args.checkpoint_dir:
+        os.makedirs(args.checkpoint_dir, exist_ok=True)
+
     def run_epoch(ids, train_mode):
+        nonlocal global_step
         if train_mode:
             model.train()
         else:
@@ -241,14 +270,28 @@ def train(args):
             batch = chunk.view(args.batch_size, args.seq_len).to(
                 device, non_blocking=True)
             if train_mode:
-                loss = model(batch)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step()
+                if use_amp:
+                    with torch.cuda.amp.autocast(dtype=torch.float16):
+                        loss = model(batch)
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss = model(batch)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    opt.step()
                 opt.zero_grad(set_to_none=True)
+                global_step += 1
             else:
                 with torch.no_grad():
-                    loss = model(batch)
+                    if use_amp:
+                        with torch.cuda.amp.autocast(dtype=torch.float16):
+                            loss = model(batch)
+                    else:
+                        loss = model(batch)
             total_loss += loss.item()
             total_tokens += batch.numel()
             if (bi + 1) % 10 == 0 or bi + 1 == n_batches:
@@ -261,7 +304,7 @@ def train(args):
 
     # ---- training loop ----------------------------------------------------
     peak_vram_mb = 0.0
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
         train_loss, train_tps = run_epoch(train_ids, True)
         val_loss, _ = run_epoch(val_ids, False)
@@ -279,6 +322,22 @@ def train(args):
               f"val_loss={val_loss:.4f} tokens/s={train_tps:,.0f} "
               f"time={dt:.1f}s lr={opt.param_groups[0]['lr']:.2e} "
               f"peak_vram={peak_vram_mb:.0f}MB peak_rss={peak_rss_mb:.0f}MB")
+        if args.checkpoint_dir:
+            ckpt_path = os.path.join(args.checkpoint_dir, "urchin_latest.pt")
+            tmp_path = ckpt_path + ".tmp"
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "opt": opt.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "vocab": tok.char_to_id,
+                    "args": vars(args),
+                },
+                tmp_path,
+            )
+            os.replace(tmp_path, ckpt_path)
 
     # ---- Dale's Law check + export -----------------------------------------
     w = model.w_lat.detach()
@@ -311,6 +370,25 @@ def main():
     ap.add_argument("--seq-len", type=int, default=32,
                     help="BPTT sequence length in tokens")
     ap.add_argument("--lr", type=float, default=3e-3, help="peak AdamW LR")
+    ap.add_argument(
+        "--device",
+        choices=["auto", "cpu", "cuda:0", "cuda:1"],
+        default="auto",
+        help="training device (default auto: cuda:0 if available else cpu; Kaggle 2xT4 VRAM is not pooled)",
+    )
+    ap.add_argument(
+        "--checkpoint-dir",
+        help="optional directory for atomic per-epoch checkpoints (urchin_latest.pt)",
+    )
+    ap.add_argument(
+        "--resume",
+        help="resume training from a previously saved .pt checkpoint",
+    )
+    ap.add_argument(
+        "--amp",
+        action="store_true",
+        help="enable CUDA FP16 mixed precision (autocast + GradScaler); FP32 is default",
+    )
     args = ap.parse_args()
     train(args)
 

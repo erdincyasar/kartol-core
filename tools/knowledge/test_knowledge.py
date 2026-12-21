@@ -325,15 +325,97 @@ class Phase9BugfixRegressionTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("build_knowledge", BUILD)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        ids = {ds for _s, _l, _lab, dss in mod.HF_PILOT_SOURCES for ds in dss}
+        ids = {repo for _s, _l, _lab, repo, _cfg, _lic in mod.HF_PILOT_SOURCES}
         for good in ("ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0",
-                     "HuggingFaceTB/cosmopedia-v2",
-                     "HuggingFaceTB/cosmopedia",
+                     "HuggingFaceTB/smollm-corpus",
                      "HuggingFaceFW/fineweb-edu"):
             self.assertIn(good, ids)
         for bad in ("cosmosturkish/cosmos_tv3_tr", "maxadler/babyLM"):
             self.assertNotIn(bad, ids)
         self.assertAlmostEqual(sum(s for s, *_ in mod.HF_PILOT_SOURCES), 1.0)
+
+    def test_verified_hf_sources_have_configs_and_licenses(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("build_knowledge", BUILD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        by_repo = {
+            repo: (share, lang, label, cfg, lic)
+            for share, lang, label, repo, cfg, lic in mod.HF_PILOT_SOURCES
+        }
+        self.assertEqual(len(by_repo), 3)
+        self.assertAlmostEqual(sum(s for s, *_ in mod.HF_PILOT_SOURCES), 1.0)
+        self.assertEqual(by_repo["ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0"][3], None)
+        self.assertEqual(by_repo["ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0"][4], "CC-BY-4.0")
+        self.assertEqual(by_repo["HuggingFaceTB/smollm-corpus"][3], "cosmopedia-v2")
+        self.assertEqual(by_repo["HuggingFaceTB/smollm-corpus"][4], "ODC-By-1.0")
+        self.assertEqual(by_repo["HuggingFaceFW/fineweb-edu"][3], "sample-10BT")
+        self.assertEqual(by_repo["HuggingFaceFW/fineweb-edu"][4], "ODC-By-1.0")
+
+    def test_nfc_normalization_and_quality_filter(self):
+        import importlib.util
+        import unicodedata
+        spec = importlib.util.spec_from_file_location("build_knowledge", BUILD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        decomposed = "Tu\u0308rkc\u0327e I\u0307stanbul o\u0308g\u0306renme " * 6
+        norm = mod.normalize_text(decomposed)
+        self.assertEqual(norm, unicodedata.normalize("NFC", norm))
+        self.assertIn("İstanbul", norm)
+        self.assertTrue(mod.is_acceptable_text(norm, min_chars=80))
+        self.assertFalse(mod.is_acceptable_text("short text", min_chars=80))
+        self.assertFalse(mod.is_acceptable_text("abc\x00def" * 20, min_chars=10))
+        self.assertFalse(mod.is_acceptable_text("\x07\x08\x0b" * 40, min_chars=10))
+
+    def test_quota_excludes_duplicates_and_resumes_progress(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("build_knowledge", BUILD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "resume.db")
+            conn = mod.open_db(db)
+            try:
+                doc1 = "First unique educational document about spiking neural networks and plasticity. " * 2
+                doc2 = "Second unique educational document about neuromodulators and homeostasis. " * 2
+                doc3 = "Third unique educational document about basal ganglia competition and replay. " * 2
+                stream = [
+                    {"text": doc1},
+                    {"text": doc1},  # duplicate: must NOT count toward quota
+                    {"text": "tiny"},  # too short: must NOT count toward quota
+                    {"text": doc2},
+                    {"text": doc3},
+                ]
+                counter, mode = mod.make_token_counter("estimate")
+                self.assertEqual(mode, "char_estimate_fallback")
+                # First run stops after accepting doc1 + doc2 (target = tokens(doc1) + 1)
+                t1 = counter(mod.normalize_text(doc1))
+                ins1, skp1 = mod.ingest_stream_source(
+                    conn, stream, source_key="hf:test", lang="en", label="test",
+                    license_str="ODC-By-1.0", target_tokens=t1 + 1,
+                    token_counter=counter, min_chars=80, resume=True,
+                )
+                self.assertEqual(ins1, 2)
+                self.assertEqual(skp1, 2)
+                row = conn.execute(
+                    "SELECT rows_seen, tokens_accepted, docs_inserted FROM ingest_progress WHERE source='hf:test'"
+                ).fetchone()
+                self.assertEqual(row[0], 4)  # saw doc1, dup, tiny, doc2
+                self.assertEqual(row[2], 2)
+                # Second run with higher quota resumes at row 4 and ingests doc3 without double-counting
+                ins2, skp2 = mod.ingest_stream_source(
+                    conn, stream, source_key="hf:test", lang="en", label="test",
+                    license_str="ODC-By-1.0", target_tokens=row[1] + 500,
+                    token_counter=counter, min_chars=80, resume=True,
+                )
+                self.assertEqual(ins2, 1)
+                self.assertEqual(skp2, 0)
+                row2 = conn.execute(
+                    "SELECT rows_seen, docs_inserted FROM ingest_progress WHERE source='hf:test'"
+                ).fetchone()
+                self.assertEqual(row2, (5, 3))
+            finally:
+                conn.close()
 
     def test_urchin_trainer_uses_next_token_target(self):
         src_path = os.path.join(os.path.dirname(HERE), "urchin", "train_urchin.py")

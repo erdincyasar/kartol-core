@@ -460,3 +460,52 @@ The dry-run path is covered by `test_cloud_pilot_runner_offline_dry_run`
 match the files on disk, and the printed laptop commands are present.
 
 **Phase 9 is COMPLETE.** No further steps are planned for this chain.
+
+
+---
+
+## Kaggle 2×T4 & Local Pre-Training Hardening
+
+### Verified Hugging Face Dataset Sources (40% TR / 40% EN / 20% EN)
+
+| Share | Lang | Label | Repo ID | Config (`name`) | Split | License |
+|---|---|---|---|---|---|---|
+| 40% | `tr` | `cosmos-turkish` | `ytu-ce-cosmos/Cosmos-Turkish-Corpus-v1.0` | `None` | `train` | `CC-BY-4.0` |
+| 40% | `en` | `cosmopedia-v2` | `HuggingFaceTB/smollm-corpus` | `cosmopedia-v2` | `train` | `ODC-By-1.0` |
+| 20% | `en` | `fineweb-edu` | `HuggingFaceFW/fineweb-edu` | `sample-10BT` | `train` | `ODC-By-1.0` |
+
+- `build_knowledge.py` streams with `ds.shuffle(seed=seed, buffer_size=10_000)`, applies Unicode NFC normalization (`unicodedata.normalize("NFC", text)`), rejects short/control-corrupted texts (`--min-chars`: default `80` for `--hf-pilot`, `1` for `--local-dir`), and counts token quotas **only on accepted (`inserted`) documents**.
+- Token counting reports `token_count_mode` explicitly (`tokenizer:tiktoken:cl100k_base` when `tiktoken` is installed, or `char_estimate_fallback` offline).
+
+### Kaggle 2×T4 Usage & Parallel Tip
+
+Kaggle's 2 × NVIDIA T4 cards have **15 GB VRAM each** (NOT a pooled 30 GB device). Both `build_knowledge.py` and `train_urchin.py` default to `cuda:0` when CUDA is available and accept explicit `--device cpu|cuda:0|cuda:1`:
+
+```bash
+# Full resumable Kaggle pilot on GPU 0 (with FP16 AMP for URCHIN):
+python3 tools/knowledge/cloud_pilot_runner.py \
+    --mode hf-pilot --max-tokens 1000000 \
+    --work-dir /kaggle/working/kartol_pilot_out \
+    --device cuda:0 --with-embeddings --embed-batch-size 128 \
+    --train-urchin --urchin-epochs 5 --urchin-batch-size 32 --urchin-seq-len 64 --amp
+
+# Optional parallel run on GPU 1 (e.g., independent seed or ablation):
+python3 tools/urchin/train_urchin.py \
+    --db /kaggle/working/kartol_pilot_out/knowledge.db \
+    --out /kaggle/working/urchin_gpu1.bin \
+    --device cuda:1 --seed 2025 --epochs 5 --amp \
+    --checkpoint-dir /kaggle/working/urchin_ckpt_gpu1
+```
+
+### Session-Safe `--resume` Recovery (12-Hour Kaggle Sessions)
+
+- `build_knowledge.py` persists streaming progress in `ingest_progress(source, rows_seen, tokens_accepted, docs_inserted)` every 500 accepted docs and commits embeddings every 2000 chunks (automatically skipping already-embedded chunks).
+- `train_urchin.py` atomically saves `urchin_latest.pt` after each epoch when `--checkpoint-dir` is set.
+- To resume an interrupted Kaggle run cleanly from `/kaggle/working/kartol_pilot_out`, simply re-run the same command with `--resume`:
+
+```bash
+python3 tools/knowledge/cloud_pilot_runner.py \
+    --mode hf-pilot --max-tokens 1000000 \
+    --work-dir /kaggle/working/kartol_pilot_out \
+    --device cuda:0 --with-embeddings --train-urchin --amp --resume
+```

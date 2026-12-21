@@ -78,8 +78,26 @@ def main(argv=None):
                     help="deterministic seed (default 42)")
     ap.add_argument("--with-embeddings", action="store_true",
                     help="compute 384D MiniLM embeddings on GPU/CPU")
+    ap.add_argument("--embed-batch-size", type=int, default=128,
+                    help="embedding batch size (default 128)")
+    ap.add_argument("--device", choices=["auto", "cpu", "cuda:0", "cuda:1"],
+                    default="auto",
+                    help="device for embeddings/URCHIN (default auto; Kaggle 2xT4 cards are separate 15 GB devices)")
+    ap.add_argument("--resume", action="store_true",
+                    help="resume interrupted HF streaming, embeddings, and URCHIN checkpoints")
+    ap.add_argument("--tokenizer", choices=["auto", "tiktoken", "estimate"],
+                    default="auto",
+                    help="token counting mode for build_knowledge.py (default auto)")
     ap.add_argument("--train-urchin", action="store_true",
                     help="also train URCHIN weights (requires PyTorch)")
+    ap.add_argument("--urchin-epochs", type=int, default=3,
+                    help="URCHIN training epochs (default 3)")
+    ap.add_argument("--urchin-batch-size", type=int, default=16,
+                    help="URCHIN batch size (default 16)")
+    ap.add_argument("--urchin-seq-len", type=int, default=32,
+                    help="URCHIN BPTT sequence length (default 32)")
+    ap.add_argument("--amp", action="store_true",
+                    help="enable FP16 AMP for URCHIN training on CUDA")
     args = ap.parse_args(argv)
 
     if args.mode == "offline-dry-run" and not args.local_dir:
@@ -97,21 +115,43 @@ def main(argv=None):
     # ---- 1+2. knowledge.db + train_events.jsonl ---------------------------
     build_cmd = [PY, BUILD, "--db", db_path,
                  "--seed", str(args.seed),
+                 "--tokenizer", args.tokenizer,
                  "--export-events", events_path]
     if args.mode == "offline-dry-run":
         build_cmd += ["--local-dir", os.path.abspath(args.local_dir)]
     else:
         build_cmd += ["--hf-pilot", "--max-tokens", str(args.max_tokens)]
+    if args.resume:
+        build_cmd += ["--resume"]
     if args.with_embeddings:
-        build_cmd += ["--embed-model", EMBED_MODEL]
+        build_cmd += [
+            "--embed-model", EMBED_MODEL,
+            "--device", args.device,
+            "--embed-batch-size", str(args.embed_batch_size),
+        ]
     run(build_cmd, "knowledge build")
 
     # ---- 3. optional URCHIN training ---------------------------------------
     ran_urchin = False
     if args.train_urchin:
-        run([PY, URCHIN_TRAINER, "--db", db_path,
-             "--out", urchin_path, "--seed", str(args.seed)],
-            "URCHIN training")
+        ckpt_dir = os.path.join(work, "urchin_ckpt")
+        urchin_cmd = [
+            PY, URCHIN_TRAINER,
+            "--db", db_path,
+            "--out", urchin_path,
+            "--seed", str(args.seed),
+            "--device", args.device,
+            "--epochs", str(args.urchin_epochs),
+            "--batch-size", str(args.urchin_batch_size),
+            "--seq-len", str(args.urchin_seq_len),
+            "--checkpoint-dir", ckpt_dir,
+        ]
+        latest_ckpt = os.path.join(ckpt_dir, "urchin_latest.pt")
+        if args.resume and os.path.exists(latest_ckpt):
+            urchin_cmd += ["--resume", latest_ckpt]
+        if args.amp:
+            urchin_cmd += ["--amp"]
+        run(urchin_cmd, "URCHIN training")
         ran_urchin = True
 
     # ---- 4. manifest --------------------------------------------------------
@@ -126,10 +166,29 @@ def main(argv=None):
                 "size_bytes": os.path.getsize(path),
                 "sha256": sha256_of_file(path),
             }
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import build_knowledge as bk
+    _, token_count_mode = bk.make_token_counter(args.tokenizer)
+    sources_meta = [
+        {
+            "share": share,
+            "lang": lang,
+            "label": label,
+            "repo_id": repo_id,
+            "config": config_name,
+            "split": "train",
+            "license": license_str,
+        }
+        for share, lang, label, repo_id, config_name, license_str in bk.HF_PILOT_SOURCES
+    ]
     manifest = {
         "mode": args.mode,
         "seed": args.seed,
         "max_tokens": args.max_tokens,
+        "device": args.device,
+        "token_count_mode": token_count_mode,
+        "sources": sources_meta,
         "with_embeddings": bool(args.with_embeddings),
         "train_urchin": ran_urchin,
         "elapsed_seconds": round(elapsed, 2),
