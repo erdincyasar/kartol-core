@@ -42,6 +42,7 @@ use kartol_core::dmn::episodic_replay::{
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
+use kartol_core::pacemaker::endogenous::SEED_COUNT;
 use kartol_core::persistence::{
     load_checkpoint_v2, save_checkpoint_v2_atomic, CognitiveStateMut, CognitiveStateRef,
 };
@@ -71,6 +72,11 @@ const TOTAL_NEURONS: u32 = 384;
 const QUIET_WINDOW_US: u64 = 200_000;
 /// Per-item neuromodulator / astrocyte / BTSP decay step (ms).
 const ITEM_DECAY_MS: f32 = 20.0;
+/// Sensory projection clamp bound: every projected sensory neuron id is
+/// mapped into `0..62` so pretraining NEVER injects spikes onto neuron `62`
+/// (desktop idle) or neuron `63` (`SOCIAL_CHANNEL`, reserved strictly for
+/// human/room social contingency).
+const SENSORY_PROJECTION_BOUND: u32 = 62;
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -84,12 +90,27 @@ struct TrainArgs {
     epochs: usize,
     seed: u64,
     quiet_every: usize,
+    sensory_mode: SensoryMode,
+}
+
+/// How JSONL text/embedding items are projected onto the sensory region.
+/// `Hybrid` (default) co-activates BOTH the live zero-heap lexical eye
+/// (`PopulationEncoder`) and the 384D cross-lingual conceptual eye
+/// (`SemanticProjector`), so STDP + `FeatureChunker` bind the semantic
+/// channels onto the exact lexical neurons `kartol-daemon` fires live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SensoryMode {
+    #[default]
+    Hybrid,
+    Lexical,
+    Semantic,
 }
 
 fn print_usage() {
     eprintln!(
         "usage: kartol-train (--events <jsonl> | --synthetic-curriculum) --out <ckpt.chk> \
-[--in <ckpt.chk>] [--epochs <n>] [--seed <u64>] [--quiet-every <n>]"
+[--in <ckpt.chk>] [--epochs <n>] [--seed <u64>] [--quiet-every <n>] \
+              [--sensory-mode <hybrid|lexical|semantic>]"
     );
 }
 
@@ -101,6 +122,7 @@ fn parse_args(argv: &[String]) -> Result<TrainArgs, String> {
     let mut seed = 42u64;
     let mut quiet_every = 32usize;
     let mut synthetic = false;
+    let mut sensory_mode = SensoryMode::Hybrid;
 
     let mut i = 0;
     while i < argv.len() {
@@ -148,6 +170,15 @@ fn parse_args(argv: &[String]) -> Result<TrainArgs, String> {
                     return Err("--quiet-every must be >= 1".into());
                 }
             }
+            "--sensory-mode" => {
+                i += 1;
+                sensory_mode = match argv.get(i).map(|s| s.as_str()) {
+                    Some("hybrid") => SensoryMode::Hybrid,
+                    Some("lexical") => SensoryMode::Lexical,
+                    Some("semantic") => SensoryMode::Semantic,
+                    _ => return Err("--sensory-mode must be hybrid|lexical|semantic".into()),
+                };
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -173,6 +204,7 @@ fn parse_args(argv: &[String]) -> Result<TrainArgs, String> {
         epochs,
         seed,
         quiet_every,
+        sensory_mode,
     })
 }
 
@@ -248,11 +280,26 @@ fn parse_text(line: &str) -> Option<String> {
 }
 
 /// Load all training items from a JSONL export (cold path — heap allowed).
-/// Lines with a 384D `"embedding"` go through the Step 2A
-/// [`SemanticProjector`]; everything else is encoded from `"text"` with the
-/// `PopulationEncoder` n-gram FlyHash. Both end as `TOP_K_SPIKES` sensory
-/// neuron ids (0..64) via `project_to_snn_top_k`.
-fn load_jsonl_items(path: &Path) -> Result<Vec<[u32; TOP_K_SPIKES]>, String> {
+/// Every projected neuron id is clamped to `0..62` (`% 62`) so pretraining
+/// never fires neuron `62` (desktop idle) or `63` (`SOCIAL_CHANNEL`).
+///
+/// Per-line projection follows [`SensoryMode`]:
+/// - `Hybrid` (default): when both `"text"` and a 384D `"embedding"` are
+///   present, the 8-spike array is `[lex_top[0..4], sem_top[0..4]]` — the
+///   first 4 lexical `PopulationEncoder` neurons followed by the first 4
+///   semantic `SemanticProjector` neurons (each `% 62`). This makes STDP and
+///   `FeatureChunker` bind the cross-lingual 384D meaning directly onto the
+///   exact `PopulationEncoder` neurons `kartol-daemon` fires live at zero
+///   heap cost. Text-only lines use all 8 lexical ids; embedding-only lines
+///   use all 8 semantic ids.
+/// - `Lexical`: `PopulationEncoder` on `"text"`, falling back to the
+///   embedding only when text is missing.
+/// - `Semantic`: `SemanticProjector` on the embedding, falling back to text
+///   only when the embedding is missing.
+fn load_jsonl_items(
+    path: &Path,
+    sensory_mode: SensoryMode,
+) -> Result<Vec<[u32; TOP_K_SPIKES]>, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let projector = SemanticProjector::default_projector();
@@ -262,13 +309,35 @@ fn load_jsonl_items(path: &Path) -> Result<Vec<[u32; TOP_K_SPIKES]>, String> {
         if line.trim().is_empty() {
             continue;
         }
-        let spikes = if let Some(emb) = parse_embedding(line) {
-            projector.project_to_snn_top_k(&emb)
-        } else if let Some(text) = parse_text(line) {
-            let sdr = encoder.encode_ngram_flyhash(&text);
-            PopulationEncoder::project_to_snn_top_k(&sdr)
-        } else {
-            continue; // Line without text/embedding: skip.
+        let text_opt = parse_text(line);
+        let emb_opt = parse_embedding(line);
+        let lex_top = text_opt
+            .as_deref()
+            .map(|t| PopulationEncoder::project_to_snn_top_k(&encoder.encode_ngram_flyhash(t)));
+        let sem_top = emb_opt.as_ref().map(|e| projector.project_to_snn_top_k(e));
+        let spikes: [u32; TOP_K_SPIKES] = match sensory_mode {
+            SensoryMode::Hybrid => match (lex_top, sem_top) {
+                (Some(lex), Some(sem)) => {
+                    // Interleave the two eyes: lexical first 4 + semantic first 4.
+                    let mut out = [0u32; TOP_K_SPIKES];
+                    for k in 0..4 {
+                        out[k] = lex[k] % SENSORY_PROJECTION_BOUND;
+                        out[4 + k] = sem[k] % SENSORY_PROJECTION_BOUND;
+                    }
+                    out
+                }
+                (Some(lex), None) => std::array::from_fn(|k| lex[k] % SENSORY_PROJECTION_BOUND),
+                (None, Some(sem)) => std::array::from_fn(|k| sem[k] % SENSORY_PROJECTION_BOUND),
+                (None, None) => continue, // Line without text/embedding: skip.
+            },
+            SensoryMode::Lexical => match lex_top.or(sem_top) {
+                Some(top) => std::array::from_fn(|k| top[k] % SENSORY_PROJECTION_BOUND),
+                None => continue,
+            },
+            SensoryMode::Semantic => match sem_top.or(lex_top) {
+                Some(top) => std::array::from_fn(|k| top[k] % SENSORY_PROJECTION_BOUND),
+                None => continue,
+            },
         };
         items.push(spikes);
     }
@@ -302,7 +371,7 @@ fn synthetic_curriculum(seed: u64, epochs: usize) -> Vec<[u32; TOP_K_SPIKES]> {
                 let mut spikes = [0u32; TOP_K_SPIKES];
                 for k in 0..TOP_K_SPIKES {
                     let h = splitmix64(base ^ (k as u64).wrapping_mul(0xA076_1D64_78BD_642F));
-                    spikes[k] = (h % 64) as u32; // Sensory region only.
+                    spikes[k] = (h % SENSORY_PROJECTION_BOUND as u64) as u32; // Sensory region only, never 62/63.
                 }
                 items.push(spikes);
                 } // concept
@@ -383,13 +452,13 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
         }
     }
     if !resumed {
-        // 0..64 Sensory, 64..320 Associative, 320..352 Homeostatic,
-        // 352..384 Action (daemon-equivalent layout, no pacemaker seeds).
+        // 0..64 Sensory, 64..320 Associative/DMN (first SEED_COUNT pacemaker
+        // seeds — daemon-identical), 320..352 Homeostatic, 352..384 Action.
         for _ in 0..64 {
             arena.spawn_neuron(REGION_SENSORY, true, false);
         }
-        for _ in 0..256 {
-            arena.spawn_neuron(REGION_ASSOCIATIVE, true, false);
+        for i in 0..256 {
+            arena.spawn_neuron(REGION_ASSOCIATIVE, true, i < SEED_COUNT);
         }
         for _ in 0..32 {
             arena.spawn_neuron(REGION_HOMEOSTATIC, true, false);
@@ -413,11 +482,20 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
             let dst = 64 + (s * 7) % 256;
             let _ = slabs.add_synapse(s, dst, 1.0, 1_000);
         }
+        // Deterministic pacemaker fan-out — exact same topology the daemon
+        // spawns on a fresh start, so `kartol-daemon --resume` inherits a
+        // living heart (Boundary 3: discrete EndogenousPacemaker seeds).
+        for p in 64..(64 + SEED_COUNT as u32) {
+            for k in 0..4u32 {
+                let dst = 80 + ((p - 64) * 14 + k * 3) % 240;
+                let _ = slabs.add_synapse(p, dst, 4.5, 2_500);
+            }
+        }
     }
 
     // Training items (cold path: file IO + parsing happen before the loop).
     let items: Vec<[u32; TOP_K_SPIKES]> = match &args.events {
-        Some(p) => load_jsonl_items(p)?,
+        Some(p) => load_jsonl_items(p, args.sensory_mode)?,
         None => synthetic_curriculum(args.seed, args.epochs),
     };
     let epochs = if args.events.is_some() { args.epochs } else { 1 };
@@ -707,8 +785,9 @@ mod tests {
         let b = synthetic_curriculum(42, 1);
         assert_eq!(a, b);
         assert!(!a.is_empty());
-        // All targets stay inside the sensory region.
-        assert!(a.iter().flatten().all(|&n| n < 64));
+        // All targets stay inside the sensory region, clamped below the
+        // 62/63 desktop-idle + SOCIAL_CHANNEL guard.
+        assert!(a.iter().flatten().all(|&n| n < SENSORY_PROJECTION_BOUND));
         // Different seeds diverge.
         assert_ne!(synthetic_curriculum(43, 1), a);
     }
@@ -741,6 +820,7 @@ mod tests {
             epochs: 1,
             seed: 42,
             quiet_every: 32,
+            sensory_mode: SensoryMode::Hybrid,
         })
         .expect("run 1 failed");
         let m2 = run(&TrainArgs {
@@ -750,6 +830,7 @@ mod tests {
             epochs: 1,
             seed: 42,
             quiet_every: 32,
+            sensory_mode: SensoryMode::Hybrid,
         })
         .expect("run 2 failed");
         assert!(out1.exists() && out2.exists());
@@ -760,5 +841,125 @@ mod tests {
         assert!(m1.p99_step_us < 1_000, "p99 step too slow: {}", m1.p99_step_us);
         let _ = std::fs::remove_file(&out1);
         let _ = std::fs::remove_file(&out2);
+    }
+
+    /// Phase 10 Step 1A: a pretrained checkpoint must carry the daemon-identical
+    /// pacemaker seed band (neurons `64..64+SEED_COUNT`) through the save/load
+    /// roundtrip, so `kartol-daemon --resume` wakes up with a full living heart
+    /// instead of a birth-blind, flatlined arena.
+    #[test]
+    fn pretrained_checkpoint_preserves_pacemaker_seeds() {
+        let out = temp_out("pacemaker");
+        let m = run(&TrainArgs {
+            events: None,
+            out: out.clone(),
+            resume: None,
+            epochs: 1,
+            seed: 42,
+            quiet_every: 32,
+            sensory_mode: SensoryMode::Hybrid,
+        })
+        .expect("pretraining run failed");
+        assert!(m.events_processed > 0);
+
+        // Reload into a fresh substrate exactly like `kartol-daemon --resume`.
+        let mut arena = NeuronArena::new(512);
+        let mut slabs = SynapseSlabAllocator::new(2048);
+        let mut bus = NeuromodulatorBus::default();
+        let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let mut contingency = ContingencyTracker::new();
+        let mut lexicon = SensoryLexicon::new();
+        let mut chunker = FeatureChunker::new();
+        let mut rules = RuleTable::new();
+        let mut tags = SynapticTagRing::new();
+        let mut action_sel = ActionSelection::default();
+        let t_us = load_checkpoint_v2(
+            &out,
+            &mut arena,
+            &mut slabs,
+            &mut bus,
+            &mut dmn,
+            CognitiveStateMut {
+                contingency: &mut contingency,
+                lexicon: &mut lexicon,
+                chunker: &mut chunker,
+                rules: &mut rules,
+                tags: &mut tags,
+                action_selection: &mut action_sel,
+            },
+        )
+        .expect("checkpoint reload failed");
+        assert!(t_us > 0, "saved simulation time must survive the roundtrip");
+
+        // The daemon-identical pacemaker band survives: neurons 64..64+SEED_COUNT.
+        for id in 64..(64 + SEED_COUNT as u32) {
+            assert!(arena.is_pacemaker(id), "pacemaker seed {id} lost in roundtrip");
+        }
+        // Nothing else is a pacemaker: sensory region and post-seed band.
+        for id in 0..64 {
+            assert!(!arena.is_pacemaker(id), "sensory neuron {id} must not be a pacemaker");
+        }
+        for id in (64 + SEED_COUNT as u32)..384 {
+            assert!(!arena.is_pacemaker(id), "neuron {id} must not be a pacemaker");
+        }
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Phase 10 Step 1A: hybrid JSONL projection co-activates the lexical and
+    /// semantic eyes onto the SAME sensory window the daemon fires live, with
+    /// every id clamped below 62 (never desktop-idle 62 / SOCIAL_CHANNEL 63).
+    #[test]
+    fn hybrid_jsonl_binds_lexical_and_semantic_channels_below_62() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kartol_train_bin_hybrid_{}_{}.jsonl",
+            std::process::id(),
+            nanos
+        ));
+
+        // Deterministic 384D embedding (Display roundtrips f32 exactly).
+        let emb: [f32; 384] = std::array::from_fn(|i| (i as f32 * 0.01).sin());
+        let mut emb_json = String::from("[");
+        for (i, v) in emb.iter().enumerate() {
+            if i > 0 {
+                emb_json.push(',');
+            }
+            emb_json.push_str(&format!("{v}"));
+        }
+        emb_json.push(']');
+        std::fs::write(
+            &path,
+            format!("{{\"text\":\"nöroplastisite\",\"embedding\":{}}}\n", emb_json),
+        )
+        .expect("write temp jsonl");
+
+        let items = load_jsonl_items(&path, SensoryMode::Hybrid).expect("hybrid load failed");
+        assert_eq!(items.len(), 1);
+        let spikes = items[0];
+
+        // Hard guarantee: no projected id may ever reach neuron 62 or 63.
+        assert!(
+            spikes.iter().all(|&n| n < SENSORY_PROJECTION_BOUND),
+            "hybrid projection leaked past the 0..62 clamp: {spikes:?}"
+        );
+
+        // First 4 = live lexical eye (PopulationEncoder), clamped.
+        let encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
+        let lex = PopulationEncoder::project_to_snn_top_k(
+            &encoder.encode_ngram_flyhash("nöroplastisite"),
+        );
+        for k in 0..4 {
+            assert_eq!(spikes[k], lex[k] % SENSORY_PROJECTION_BOUND);
+        }
+        // Last 4 = semantic eye (SemanticProjector on the 384D embedding).
+        let projector = SemanticProjector::default_projector();
+        let sem = projector.project_to_snn_top_k(&emb);
+        for k in 0..4 {
+            assert_eq!(spikes[4 + k], sem[k] % SENSORY_PROJECTION_BOUND);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

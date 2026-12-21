@@ -223,11 +223,30 @@ format `kartol-daemon --resume` and `load_checkpoint_v2` consume.
 kartol-train [--events <corpus.jsonl> | --synthetic-curriculum]
              --out <checkpoint.chk> [--in <prev.chk>]
              [--epochs N] [--seed S] [--quiet-every K]
+             [--sensory-mode <hybrid|lexical|semantic>]
 ```
 
 - `--events` reads JSONL lines with a `"text"` field and a 384-dimensional
   `"embedding"` array (short embeddings are rejected). Each item is projected
-  through `SemanticProjector::project_to_snn_top_k` into sensory spike trains.
+  into sensory spike trains per `--sensory-mode` (below).
+- `--sensory-mode` (default `hybrid`, Phase 10 Step 1A) selects the sensory
+  eye used for JSONL projection:
+  - `hybrid` co-activates BOTH the live zero-heap lexical eye
+    (`PopulationEncoder` n-gram FlyHash) AND the 384D cross-lingual
+    conceptual eye (`SemanticProjector`): when a line carries both `"text"`
+    and a 384D `"embedding"`, the 8-spike array is
+    `[lex_top[0..4] % 62, sem_top[0..4] % 62]`, so STDP and `FeatureChunker`
+    bind the cross-lingual 384D meaning onto the exact lexical neurons
+    `kartol-daemon` fires live. Text-only lines use all 8 lexical ids;
+    embedding-only lines use all 8 semantic ids.
+  - `lexical` uses `PopulationEncoder` on `"text"` (embedding fallback only
+    when text is missing); `semantic` uses `SemanticProjector` on the
+    embedding (text fallback only when the embedding is missing).
+  - **Social-channel protection:** every projected sensory neuron id is
+    clamped to `0..62` (`id % 62`, also in `synthetic_curriculum`), so
+    pretraining never injects spurious spikes onto neuron `62` (desktop
+    idle) or neuron `63` (`SOCIAL_CHANNEL`, reserved strictly for
+    human/room social contingency).
 - `--synthetic-curriculum` (default when neither input flag is given) builds a
   deterministic 4-stage × 8-cycle × 16-concept curriculum; each concept maps
   to fixed sensory neurons (splitmix64 of the seed). The 8-cycle sweep makes
@@ -239,6 +258,19 @@ kartol-train [--events <corpus.jsonl> | --synthetic-curriculum]
   `run_dmn_replay_step` + `consolidate_replay_into_rules`, mirroring the
   daemon's sleep-phase consolidation (Phase 8 locks intact — serotonin is
   never touched).
+
+### Daemon-identical newborn topology (Phase 10 Step 1A)
+
+The cold setup spawns the exact `kartol-daemon` fresh-start topology
+(`0..64` Sensory, `64..320` Associative/DMN with the first `SEED_COUNT = 16`
+neurons flagged `is_pacemaker = true`, `320..352` Homeostatic, `352..384`
+Action) and wires the same deterministic pacemaker fan-out the daemon expects
+on `--resume`: for each seed neuron `p` in `64..64+SEED_COUNT`, four synapses
+to `dst = 80 + ((p - 64) * 14 + k * 3) % 240` with `weight = 4.5`,
+`delay_us = 2_500`. The seeded sparse synapses and sensory→associative
+fan-out are unchanged. A pretrained checkpoint therefore hands `kartol-daemon
+--resume` a full living pacemaker heart instead of a flatlined arena (unit
+test `pretrained_checkpoint_preserves_pacemaker_seeds` locks the roundtrip).
 
 ### Hot-loop discipline
 
@@ -256,8 +288,11 @@ budget in debug builds.
 
 ### Tests
 
-- Unit (`cargo test --bin kartol-train`): curriculum determinism, JSONL
-  parsing (text + 384-D embedding), and a full deterministic run that learns
+- Unit (`cargo test --bin kartol-train`): curriculum determinism (all ids
+  clamped `< 62`), JSONL parsing (text + 384-D embedding), hybrid lexical +
+  semantic channel alignment below the `0..62` clamp,
+  `pretrained_checkpoint_preserves_pacemaker_seeds` (pacemaker seed band
+  survives the save/load roundtrip), and a full deterministic run that learns
   rules with p99 < 1 ms.
 - Integration (`tests/phase9_pretrain.rs`): runs the binary end-to-end and
   asserts (a) the checkpoint loads into fresh cognitive state with
