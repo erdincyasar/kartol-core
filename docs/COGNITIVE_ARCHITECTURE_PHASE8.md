@@ -421,6 +421,45 @@ proves the whole chain: saturated `360..368` votes flip `select_contextual`
 from `N_OBSERVE` to `N_EXPLORE`, and a hyper-excited `320..352` band flips
 it to `N_CONSOLIDATE` — purely through the evidence vector.
 
+## 6F. Active Inference multi-step Expected Free Energy rollout (Phase 14 Step 1A — complete)
+
+`src/cognition/active_inference.rs` gives the organism genuine prospective
+agency in Karl Friston's Active Inference sense: before every periodic
+cognitive cycle the daemon runs a zero-heap 2-step internal "what-if"
+rollout over its learned world model and turns the result into a bounded,
+continuous policy prior — never a decision.
+
+- **2-step generative rollout.** `evaluate_expected_free_energy(current_feat,
+  rules, capability, over_tension, under_tension)` scans the `RuleTable`
+  (bounded two-pass $O(\text{rules.len})$, `MAX_RULES = 128`) for up to
+  `MAX_BRANCHES = 4` outgoing transitions $f_0 \to f_1$ of the current
+  promoted feature, then one step deeper $f_1 \to f_2$. A continuation is
+  "verified" only when `obs_count >= 6`, status is `Verified`, and
+  `effective_confidence() >= 0.70`.
+- **Epistemic ambiguity $H_{2\text{step}} \in [0, 1]$.** High when $f_0$ has
+  unverified/low-observation continuations or competing branching hypotheses;
+  low ($\approx 0.1$) when the $f_0 \to f_1 \to f_2$ chain is already
+  well-verified. No current feature or no matching rule leaves an open
+  frontier: $H_{2\text{step}} = 0.65$.
+- **Pragmatic value per policy.** Homeostatic alignment mixes epistemic
+  foraging (N_EXPLORE favored by $H_{2\text{step}}$ and under-tension),
+  consolidation (N_CONSOLIDATE favored by over-tension), calm observation
+  (N_OBSERVE favored when $H_{2\text{step}}$ is low), and a late LLM summons
+  prior (N_SUMMON_LLM only when $H_{2\text{step}} > 0.55$); each slot also
+  gets the centered capability term $(\text{cap}_i - 0.5) \cdot 0.20$. Every
+  entry of `EfeEvaluation::policy_prior` is clamped to $[-0.20, +0.30]$.
+- **Boundary 7 preserved.** The daemon adds `efe.policy_prior[i].max(0.0)`
+  to `evidence[i]` purely as continuous terms; slot 3 receives its prior
+  only when `!has_human_msg && summon_gate_open`, so LLM backoff, curiosity
+  cooldown, and offline Regime-A autonomy are untouched. `select_contextual`
+  remains the sole action selector.
+
+Unit tests `efe_rollout_prefers_explore_under_epistemic_ambiguity`,
+`efe_rollout_prefers_consolidate_under_homeostatic_overload`,
+`efe_rollout_open_frontier_without_features_or_matching_rules`, and
+`efe_rollout_is_zero_heap_and_under_50us_p99` (1,000 calls on a 64-rule
+table, p99 < 50 µs) lock the semantics.
+
 ## 7. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):

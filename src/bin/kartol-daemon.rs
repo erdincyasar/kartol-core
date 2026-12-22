@@ -23,8 +23,8 @@ use kartol_core::bridge::{
 };
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, ContingencyTracker, EpistemicPredictionEngine,
-    FeatureChunker, InternalStateSummary, MetacognitiveMonitor, RuleStatus, RuleTable,
-    SensoryLexicon,
+    evaluate_expected_free_energy, FeatureChunker, InternalStateSummary, MetacognitiveMonitor,
+    RuleStatus, RuleTable, SensoryLexicon,
     SequencePredictionOrgan, SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder,
     WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
 };
@@ -1739,6 +1739,17 @@ fn main() -> io::Result<()> {
             // (320..352): hyper-tension nudges N_CONSOLIDATE, hypo-tension
             // nudges N_EXPLORE — purely as continuous evidence terms.
             let (over_tension, under_tension) = compute_homeostatic_tension(&arena);
+            // Phase 14 Step 1A: 2-step Active Inference Expected Free Energy
+            // rollout over the learned world model. The bounded prior enters
+            // the Basal Ganglia evidence strictly as continuous terms —
+            // `select_contextual` remains the sole action selector (Boundary 7).
+            let efe = evaluate_expected_free_energy(
+                last_promoted_feat,
+                &rules,
+                &metacog.capability,
+                over_tension,
+                under_tension,
+            );
             let summon_evidence = if has_human_msg && !llm_busy && llm_worker.is_some() {
                 2.8
             } else {
@@ -1750,12 +1761,22 @@ fn main() -> io::Result<()> {
                     }
             };
             let evidence = [
-                0.55 + action_pop_ema[0] * 0.5,
-                (explore_evidence + action_pop_ema[1] + 0.18 * under_tension).min(2.2),
+                0.55 + action_pop_ema[0] * 0.5 + efe.policy_prior[0].max(0.0),
+                (explore_evidence
+                    + action_pop_ema[1]
+                    + 0.18 * under_tension
+                    + efe.policy_prior[1].max(0.0))
+                    .min(2.2),
                 (if bus.dopamine < 0.2 { 0.4 } else { 0.1 })
                     + action_pop_ema[2]
-                    + 0.25 * over_tension,
-                summon_evidence,
+                    + 0.25 * over_tension
+                    + efe.policy_prior[2].max(0.0),
+                summon_evidence
+                    + if !has_human_msg && summon_gate_open {
+                        efe.policy_prior[3].max(0.0)
+                    } else {
+                        0.0
+                    },
             ];
             burst_evidence *= 0.88;
             last_action = action_sel.select_contextual(last_ctx_features, evidence, bus.dopamine);

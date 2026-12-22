@@ -53,7 +53,7 @@ pub use persistence::{
 pub use regime::{RegimeError, RegimeManager, RegimeState};
 pub use cognition::{
     format_epistemic_packet_json, ActionKind, AgentCapabilityModel, ContingencyProfile, ContingencyTracker, EpistemicPredictionEngine,
-    EpistemicSignal, FeatureChunk,
+    EpistemicSignal, EfeEvaluation, evaluate_expected_free_energy, FeatureChunk,
     FeatureChunker, InternalStateSummary, PopulationEncoder, Sdr2048, SpikingGlobalWorkspace,
     DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
     RuleProvenance, RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,

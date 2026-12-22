@@ -1,3 +1,4 @@
+pub mod active_inference;
 pub mod contingency;
 pub mod epistemic_bridge;
 pub mod epistemic_prediction;
@@ -7,6 +8,7 @@ pub mod population_encoder;
 pub mod sequence_organ;
 pub mod semantic_projector;
 
+pub use active_inference::{evaluate_expected_free_energy, EfeEvaluation};
 pub use contingency::{
     ActionKind, ChannelStats, ContingencyProfile, ContingencyTracker, SensoryLexicon,
     SensorySymbol, CONTINGENCY_WINDOW_US, LEXICON_SLOTS, MAX_CHANNELS, N_ACTION_KINDS,

@@ -203,3 +203,35 @@ For $i \in \{\text{N\_OBSERVE}, \text{N\_EXPLORE}, \text{N\_CONSOLIDATE}, \text{
 $$\text{score}_i = \text{evidence}_i + d_{1,i} \cdot \text{dopamine} - d_{2,i} \cdot (1 - \text{dopamine})$$
 
 $$\text{choice} = \arg\max_i \text{score}_i$$
+
+## 7. Two-Step Active Inference Expected Free Energy Rollout (`src/cognition/active_inference.rs`)
+
+A zero-heap prospective prior over the four Basal Ganglia policies, computed
+from a bounded 2-step generative rollout $f_0 \to f_1 \to f_2$ over the
+CLARION `RuleTable` (two-pass scan, $\le 4$ branches, `MAX_RULES = 128`).
+
+**Epistemic ambiguity.** With $n$ plausible outgoing continuations of $f_0$,
+$u$ unverified branches, and $v$ unverified second steps:
+
+$$H_{2\text{step}} = \mathrm{clamp}\left(0.10 + 0.30\,u + 0.25\,(n - 1) + 0.10\,v,\ 0,\ 1\right)$$
+
+A branch is *verified* only when `obs_count >= 6`, status is `Verified`, and
+`effective_confidence() >= 0.70`; with no current feature or no matching
+rule the frontier is open: $H_{2\text{step}} = 0.65$.
+
+**Policy prior.** With capability term $c_i = (\text{cap}_i - 0.5) \cdot 0.20$
+and homeostatic tensions $\tau_{over}, \tau_{under} \in [0, 1]$:
+
+$$
+\begin{aligned}
+p_0 &= 0.15\,(1 - H_{2\text{step}})(1 - \tau_{over}) + c_0 \\
+p_1 &= 0.28\,H_{2\text{step}} + 0.12\,\tau_{under} - 0.15\,\tau_{over} + c_1 \\
+p_2 &= 0.28\,\tau_{over} - 0.10\,\tau_{under} + c_2 \\
+p_3 &= 0.22\,\max(H_{2\text{step}} - 0.55,\ 0) + c_3
+\end{aligned}
+$$
+
+each finally clamped to $[-0.20, +0.30]$. The daemon adds
+$\max(p_i, 0)$ to BG evidence slot $i$ as a purely continuous term —
+$\arg\max_i \text{score}_i$ in §6 remains the sole selector (Boundary 7),
+and $p_3$ is only injected while the LLM summon gate is open.
