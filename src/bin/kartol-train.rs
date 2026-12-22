@@ -89,6 +89,7 @@ struct TrainArgs {
     seed: u64,
     quiet_every: usize,
     sensory_mode: SensoryMode,
+    threads: usize,
 }
 
 /// How JSONL text/embedding items are projected onto the sensory region.
@@ -108,7 +109,7 @@ fn print_usage() {
     eprintln!(
         "usage: kartol-train (--events <jsonl> | --synthetic-curriculum) --out <ckpt.chk> \
 [--in <ckpt.chk>] [--epochs <n>] [--seed <u64>] [--quiet-every <n>] \
-              [--sensory-mode <hybrid|lexical|semantic>]"
+              [--sensory-mode <hybrid|lexical|semantic>] [--threads <n>]"
     );
 }
 
@@ -121,6 +122,7 @@ fn parse_args(argv: &[String]) -> Result<TrainArgs, String> {
     let mut quiet_every = 32usize;
     let mut synthetic = false;
     let mut sensory_mode = SensoryMode::Hybrid;
+    let mut threads = 0usize;
 
     let mut i = 0;
     while i < argv.len() {
@@ -177,6 +179,14 @@ fn parse_args(argv: &[String]) -> Result<TrainArgs, String> {
                     _ => return Err("--sensory-mode must be hybrid|lexical|semantic".into()),
                 };
             }
+            "--threads" => {
+                i += 1;
+                threads = argv
+                    .get(i)
+                    .ok_or("--threads needs a number")?
+                    .parse()
+                    .map_err(|_| "--threads must be a non-negative integer")?;
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -195,6 +205,13 @@ fn parse_args(argv: &[String]) -> Result<TrainArgs, String> {
     if events.is_some() && synthetic {
         return Err("--events and --synthetic-curriculum are mutually exclusive".into());
     }
+    let resolved_threads = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        threads
+    };
     Ok(TrainArgs {
         events,
         out,
@@ -203,6 +220,7 @@ fn parse_args(argv: &[String]) -> Result<TrainArgs, String> {
         seed,
         quiet_every,
         sensory_mode,
+        threads: resolved_threads,
     })
 }
 
@@ -294,50 +312,87 @@ fn parse_text(line: &str) -> Option<String> {
 ///   embedding only when text is missing.
 /// - `Semantic`: `SemanticProjector` on the embedding, falling back to text
 ///   only when the embedding is missing.
+fn project_jsonl_line(
+    line: &str,
+    sensory_mode: SensoryMode,
+    encoder: &PopulationEncoder,
+    projector: &SemanticProjector,
+) -> Option<[u32; TOP_K_SPIKES]> {
+    let text_opt = parse_text(line);
+    let emb_opt = parse_embedding(line);
+    let lex_top = text_opt
+        .as_deref()
+        .map(|t| PopulationEncoder::project_to_snn_top_k(&encoder.encode_ngram_flyhash(t)));
+    let sem_top = emb_opt.as_ref().map(|e| projector.project_to_snn_top_k(e));
+    match sensory_mode {
+        SensoryMode::Hybrid => match (lex_top, sem_top) {
+            (Some(lex), Some(sem)) => {
+                // Interleave the two eyes: lexical first 4 + semantic first 4.
+                let mut out = [0u32; TOP_K_SPIKES];
+                for k in 0..4 {
+                    out[k] = lex[k] % SENSORY_PROJECTION_BOUND;
+                    out[4 + k] = sem[k] % SENSORY_PROJECTION_BOUND;
+                }
+                Some(out)
+            }
+            (Some(lex), None) => Some(std::array::from_fn(|k| lex[k] % SENSORY_PROJECTION_BOUND)),
+            (None, Some(sem)) => Some(std::array::from_fn(|k| sem[k] % SENSORY_PROJECTION_BOUND)),
+            (None, None) => None, // Line without text/embedding: skip.
+        },
+        SensoryMode::Lexical => lex_top
+            .or(sem_top)
+            .map(|top| std::array::from_fn(|k| top[k] % SENSORY_PROJECTION_BOUND)),
+        SensoryMode::Semantic => sem_top
+            .or(lex_top)
+            .map(|top| std::array::from_fn(|k| top[k] % SENSORY_PROJECTION_BOUND)),
+    }
+}
+
 fn load_jsonl_items(
     path: &Path,
     sensory_mode: SensoryMode,
+    threads: usize,
 ) -> Result<Vec<[u32; TOP_K_SPIKES]>, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let projector = SemanticProjector::default_projector();
-    let encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
-    let mut items = Vec::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let n_workers = threads.max(1).min(lines.len().max(1));
+
+    let mut items = Vec::with_capacity(lines.len());
+    if n_workers <= 1 || lines.len() < 64 {
+        let projector = SemanticProjector::default_projector();
+        let encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
+        for line in lines {
+            if let Some(spikes) = project_jsonl_line(line, sensory_mode, &encoder, &projector) {
+                items.push(spikes);
+            }
         }
-        let text_opt = parse_text(line);
-        let emb_opt = parse_embedding(line);
-        let lex_top = text_opt
-            .as_deref()
-            .map(|t| PopulationEncoder::project_to_snn_top_k(&encoder.encode_ngram_flyhash(t)));
-        let sem_top = emb_opt.as_ref().map(|e| projector.project_to_snn_top_k(e));
-        let spikes: [u32; TOP_K_SPIKES] = match sensory_mode {
-            SensoryMode::Hybrid => match (lex_top, sem_top) {
-                (Some(lex), Some(sem)) => {
-                    // Interleave the two eyes: lexical first 4 + semantic first 4.
-                    let mut out = [0u32; TOP_K_SPIKES];
-                    for k in 0..4 {
-                        out[k] = lex[k] % SENSORY_PROJECTION_BOUND;
-                        out[4 + k] = sem[k] % SENSORY_PROJECTION_BOUND;
-                    }
-                    out
-                }
-                (Some(lex), None) => std::array::from_fn(|k| lex[k] % SENSORY_PROJECTION_BOUND),
-                (None, Some(sem)) => std::array::from_fn(|k| sem[k] % SENSORY_PROJECTION_BOUND),
-                (None, None) => continue, // Line without text/embedding: skip.
-            },
-            SensoryMode::Lexical => match lex_top.or(sem_top) {
-                Some(top) => std::array::from_fn(|k| top[k] % SENSORY_PROJECTION_BOUND),
-                None => continue,
-            },
-            SensoryMode::Semantic => match sem_top.or(lex_top) {
-                Some(top) => std::array::from_fn(|k| top[k] % SENSORY_PROJECTION_BOUND),
-                None => continue,
-            },
-        };
-        items.push(spikes);
+    } else {
+        let chunk_size = lines.len().div_ceil(n_workers);
+        let chunk_results: Vec<Vec<[u32; TOP_K_SPIKES]>> = std::thread::scope(|s| {
+            let handles: Vec<_> = lines
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let projector = SemanticProjector::default_projector();
+                        let encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &line in chunk {
+                            if let Some(spikes) =
+                                project_jsonl_line(line, sensory_mode, &encoder, &projector)
+                            {
+                                local.push(spikes);
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for chunk in chunk_results {
+            items.extend(chunk);
+        }
     }
     if items.is_empty() {
         return Err(format!("no usable training items in {}", path.display()));
@@ -493,7 +548,7 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
 
     // Training items (cold path: file IO + parsing happen before the loop).
     let items: Vec<[u32; TOP_K_SPIKES]> = match &args.events {
-        Some(p) => load_jsonl_items(p, args.sensory_mode)?,
+        Some(p) => load_jsonl_items(p, args.sensory_mode, args.threads)?,
         None => synthetic_curriculum(args.seed, args.epochs),
     };
     let epochs = if args.events.is_some() { args.epochs } else { 1 };
@@ -836,6 +891,7 @@ mod tests {
             seed: 42,
             quiet_every: 32,
             sensory_mode: SensoryMode::Hybrid,
+            threads: 1,
         })
         .expect("run 1 failed");
         let m2 = run(&TrainArgs {
@@ -846,6 +902,7 @@ mod tests {
             seed: 42,
             quiet_every: 32,
             sensory_mode: SensoryMode::Hybrid,
+            threads: 1,
         })
         .expect("run 2 failed");
         assert!(out1.exists() && out2.exists());
@@ -873,6 +930,7 @@ mod tests {
             seed: 42,
             quiet_every: 32,
             sensory_mode: SensoryMode::Hybrid,
+            threads: 1,
         })
         .expect("pretraining run failed");
         assert!(m.events_processed > 0);
@@ -951,7 +1009,7 @@ mod tests {
         )
         .expect("write temp jsonl");
 
-        let items = load_jsonl_items(&path, SensoryMode::Hybrid).expect("hybrid load failed");
+        let items = load_jsonl_items(&path, SensoryMode::Hybrid, 1).expect("hybrid load failed");
         assert_eq!(items.len(), 1);
         let spikes = items[0];
 
@@ -1016,5 +1074,34 @@ mod tests {
             "legacy unconditional rule should saturate (control): {}",
             legacy_dopamine
         );
+    }
+
+    #[test]
+    fn parallel_jsonl_loader_matches_single_thread_exactly() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "kartol_train_parallel_test_{}.jsonl",
+            std::process::id()
+        ));
+        let mut content = String::new();
+        for i in 0..200 {
+            let mut emb = Vec::with_capacity(384);
+            for d in 0..384 {
+                emb.push(format!("{:.4}", ((i + d) as f32 * 0.01).sin()));
+            }
+            content.push_str(&format!(
+                "{{\"text\":\"sample item {i} neuroplasticity\",\"embedding\":[{}]}}\n",
+                emb.join(",")
+            ));
+        }
+        std::fs::write(&path, content).expect("write temp jsonl");
+
+        let single =
+            load_jsonl_items(&path, SensoryMode::Hybrid, 1).expect("single-thread load failed");
+        let multi =
+            load_jsonl_items(&path, SensoryMode::Hybrid, 8).expect("multi-thread load failed");
+        assert_eq!(single.len(), 200);
+        assert_eq!(single, multi);
+        let _ = std::fs::remove_file(&path);
     }
 }

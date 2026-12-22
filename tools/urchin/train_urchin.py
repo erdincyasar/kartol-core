@@ -166,15 +166,24 @@ def train(args):
     val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long)
     print(f"[urchin] train tokens: {len(train_ids)}  val tokens: {len(val_ids)}")
 
+    use_data_parallel = False
     if args.device == "auto":
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    elif args.device == "cuda:all":
+        if not torch.cuda.is_available():
+            raise SystemExit("error: --device cuda:all requested but CUDA is not available")
+        device = torch.device("cuda:0")
+        n_gpu = torch.cuda.device_count()
+        if n_gpu > 1 and args.batch_size >= 32:
+            use_data_parallel = True
+            print(f"[urchin] multi-GPU DataParallel active across {n_gpu} GPUs (15 GB per T4, separate cards)")
     else:
         device = torch.device(args.device)
         if device.type == "cuda" and not torch.cuda.is_available():
             raise SystemExit(f"error: --device {args.device} requested but CUDA is not available")
     print(f"[urchin] device: {device}"
           + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
-    if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+    if torch.cuda.is_available() and torch.cuda.device_count() > 1 and not use_data_parallel:
         print(f"[urchin] NOTE: {torch.cuda.device_count()} GPUs visible; single-GPU "
               f"training uses {device} only (15 GB per T4 on Kaggle), VRAM is NOT pooled.")
 
@@ -288,15 +297,21 @@ def train(args):
             val_ids = torch.tensor(tok.encode(val_text), dtype=torch.long)
         print(f"[urchin] resumed from {args.resume} (next epoch={start_epoch}, global_step={global_step})")
 
+    if device.type == "cuda" and (train_ids.numel() + val_ids.numel()) * 8 <= 512 * 1024 * 1024:
+        train_ids = train_ids.to(device)
+        val_ids = val_ids.to(device)
+
+    run_model = torch.nn.DataParallel(model) if use_data_parallel else model
+
     if args.checkpoint_dir:
         os.makedirs(args.checkpoint_dir, exist_ok=True)
 
     def run_epoch(ids, train_mode):
         nonlocal global_step
         if train_mode:
-            model.train()
+            run_model.train()
         else:
-            model.eval()
+            run_model.eval()
         n_batches = max(1, len(ids) // (args.batch_size * args.seq_len))
         total_loss, total_tokens, t0 = 0.0, 0, time.perf_counter()
         opt.zero_grad(set_to_none=True)
@@ -305,19 +320,24 @@ def train(args):
                         (bi + 1) * args.batch_size * args.seq_len]
             if len(chunk) < args.batch_size * args.seq_len:
                 break
-            batch = chunk.view(args.batch_size, args.seq_len).to(
-                device, non_blocking=True)
+            batch = chunk.view(args.batch_size, args.seq_len)
+            if batch.device != device:
+                batch = batch.to(device, non_blocking=True)
             if train_mode:
                 if use_amp:
                     with _autocast_ctx(use_amp):
-                        loss = model(batch)
+                        loss = run_model(batch)
+                        if loss.ndim > 0:
+                            loss = loss.mean()
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     scaler.step(opt)
                     scaler.update()
                 else:
-                    loss = model(batch)
+                    loss = run_model(batch)
+                    if loss.ndim > 0:
+                        loss = loss.mean()
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     opt.step()
@@ -327,9 +347,13 @@ def train(args):
                 with torch.no_grad():
                     if use_amp:
                         with _autocast_ctx(use_amp):
-                            loss = model(batch)
+                            loss = run_model(batch)
+                            if loss.ndim > 0:
+                                loss = loss.mean()
                     else:
-                        loss = model(batch)
+                        loss = run_model(batch)
+                        if loss.ndim > 0:
+                            loss = loss.mean()
             total_loss += loss.item()
             total_tokens += batch.numel()
             if (bi + 1) % 10 == 0 or bi + 1 == n_batches:
@@ -413,9 +437,9 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-3, help="peak AdamW LR")
     ap.add_argument(
         "--device",
-        choices=["auto", "cpu", "cuda:0", "cuda:1"],
+        choices=["auto", "cpu", "cuda:0", "cuda:1", "cuda:all"],
         default="auto",
-        help="training device (default auto: cuda:0 if available else cpu; Kaggle 2xT4 VRAM is not pooled)",
+        help="training device (default auto: cuda:0 if available else cpu; cuda:all uses DataParallel across visible GPUs)",
     )
     ap.add_argument(
         "--checkpoint-dir",

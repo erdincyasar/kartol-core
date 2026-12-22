@@ -223,6 +223,10 @@ def open_db(db_path: str) -> sqlite3.Connection:
     parent = os.path.dirname(os.path.abspath(db_path))
     os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA cache_size=-65536;")
     conn.executescript(SCHEMA)
     conn.execute(FTS_SCHEMA)
     return conn
@@ -263,8 +267,17 @@ def insert_document(
 hash_seed: int = 42  # set from CLI in main(); module-level for simplicity
 
 
+def _read_and_normalize_file(path: str) -> tuple[str, str, str]:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        text = normalize_text(fh.read())
+    return path, text, detect_lang(text)
+
+
 def ingest_local_dir(
-    conn: sqlite3.Connection, local_dir: str, min_chars: int = 1
+    conn: sqlite3.Connection,
+    local_dir: str,
+    min_chars: int = 1,
+    workers: int = 1,
 ) -> tuple[int, int]:
     """Ingest .txt/.md files recursively in deterministic sorted order."""
     paths: list[str] = []
@@ -275,16 +288,22 @@ def ingest_local_dir(
                 paths.append(os.path.join(root, name))
     paths.sort()
 
+    if workers > 1 and len(paths) >= 8:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            preprocessed = list(pool.map(_read_and_normalize_file, paths))
+    else:
+        preprocessed = [_read_and_normalize_file(p) for p in paths]
+
     inserted = 0
     skipped = 0
-    for path in paths:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            text = normalize_text(fh.read())
+    for path, text, lang in preprocessed:
         if not is_acceptable_text(text, min_chars=min_chars):
             skipped += 1
             continue
         doc_id = insert_document(
-            conn, source=path, lang=detect_lang(text), license_="unknown",
+            conn, source=path, lang=lang, license_="unknown",
             title=os.path.basename(path), text=text,
         )
         if doc_id is None:
@@ -394,6 +413,8 @@ def ingest_hf_pilot(
     token_counter=token_est,
     min_chars: int = 80,
     resume: bool = True,
+    shuffle_buffer: int = 0,
+    workers: int = 1,
 ) -> tuple[int, int]:
     """Stream the verified 40/40/20 HF pilot mix (lazy `datasets` import)."""
     try:
@@ -406,38 +427,173 @@ def ingest_hf_pilot(
         )
         sys.exit(2)
 
-    total_inserted = 0
-    total_skipped = 0
-    for share, lang, label, repo_id, config_name, license_str in HF_PILOT_SOURCES:
-        target_tokens = max(1, int(max_tokens * share))
-        source_key = f"hf:{label}"
+    eff_shuffle = (
+        min(HF_SHUFFLE_BUFFER, max(256, max_tokens // 25))
+        if shuffle_buffer <= 0
+        else shuffle_buffer
+    )
+
+    if workers <= 1:
+        total_inserted = 0
+        total_skipped = 0
+        for share, lang, label, repo_id, config_name, license_str in HF_PILOT_SOURCES:
+            target_tokens = max(1, int(max_tokens * share))
+            source_key = f"hf:{label}"
+            try:
+                kwargs = {"split": "train", "streaming": True}
+                if config_name is not None:
+                    kwargs["name"] = config_name
+                ds = load_dataset(repo_id, **kwargs)
+                if hasattr(ds, "shuffle"):
+                    ds = ds.shuffle(seed=seed, buffer_size=eff_shuffle)
+            except Exception as exc:  # network/IO issues must not kill the run
+                print(
+                    f"warning: could not load {repo_id} (config={config_name}): {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            ins, skp = ingest_stream_source(
+                conn,
+                ds,
+                source_key=source_key,
+                lang=lang,
+                label=label,
+                license_str=license_str,
+                target_tokens=target_tokens,
+                token_counter=token_counter,
+                min_chars=min_chars,
+                resume=resume,
+            )
+            total_inserted += ins
+            total_skipped += skp
+        return total_inserted, total_skipped
+
+    # Parallel HF streaming: 1 producer thread per source into bounded Queue(256)
+    import queue
+    import threading
+
+    queues: list[queue.Queue] = [queue.Queue(maxsize=256) for _ in HF_PILOT_SOURCES]
+    stops: list[threading.Event] = [threading.Event() for _ in HF_PILOT_SOURCES]
+
+    def _produce(idx: int, repo_id: str, config_name: str | None) -> None:
+        q = queues[idx]
+        stop = stops[idx]
         try:
             kwargs = {"split": "train", "streaming": True}
             if config_name is not None:
                 kwargs["name"] = config_name
             ds = load_dataset(repo_id, **kwargs)
             if hasattr(ds, "shuffle"):
-                ds = ds.shuffle(seed=seed, buffer_size=HF_SHUFFLE_BUFFER)
-        except Exception as exc:  # network/IO issues must not kill the run
+                ds = ds.shuffle(seed=seed, buffer_size=eff_shuffle)
+            for raw_idx, row in enumerate(ds):
+                if stop.is_set():
+                    break
+                raw_text = row.get("text") if isinstance(row, dict) else None
+                if not isinstance(raw_text, str):
+                    item = (raw_idx, None, 0)
+                else:
+                    clean = normalize_text(raw_text)
+                    if not is_acceptable_text(clean, min_chars=min_chars):
+                        item = (raw_idx, None, 0)
+                    else:
+                        item = (raw_idx, clean, token_counter(clean))
+                while not stop.is_set():
+                    try:
+                        q.put(item, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:
             print(
                 f"warning: could not load {repo_id} (config={config_name}): {exc}",
                 file=sys.stderr,
             )
-            continue
-        ins, skp = ingest_stream_source(
-            conn,
-            ds,
-            source_key=source_key,
-            lang=lang,
-            label=label,
-            license_str=license_str,
-            target_tokens=target_tokens,
-            token_counter=token_counter,
-            min_chars=min_chars,
-            resume=resume,
+        finally:
+            try:
+                q.put(None, timeout=0.5)
+            except queue.Full:
+                pass
+
+    threads = [
+        threading.Thread(
+            target=_produce,
+            args=(i, repo_id, config_name),
+            daemon=True,
         )
-        total_inserted += ins
-        total_skipped += skp
+        for i, (_, _, _, repo_id, config_name, _) in enumerate(HF_PILOT_SOURCES)
+    ]
+    for t in threads:
+        t.start()
+
+    total_inserted = 0
+    total_skipped = 0
+    try:
+        for idx, (share, lang, label, _, _, license_str) in enumerate(HF_PILOT_SOURCES):
+            target_tokens = max(1, int(max_tokens * share))
+            source_key = f"hf:{label}"
+            q = queues[idx]
+
+            def _iter_source():
+                while True:
+                    item = q.get()
+                    if item is None:
+                        break
+                    yield item
+
+            # Adapt _iter_source to ingest_stream_source by wrapping pre-normalized rows
+            rows_seen = 0
+            tokens_accepted = 0
+            docs_inserted = 0
+            if resume:
+                row_prog = conn.execute(
+                    "SELECT rows_seen, tokens_accepted, docs_inserted "
+                    "FROM ingest_progress WHERE source = ?",
+                    (source_key,),
+                ).fetchone()
+                if row_prog:
+                    rows_seen, tokens_accepted, docs_inserted = row_prog
+            if tokens_accepted >= target_tokens:
+                stops[idx].set()
+                continue
+
+            ins = 0
+            skp = 0
+            for raw_idx, clean, doc_tokens in _iter_source():
+                if raw_idx < rows_seen:
+                    continue
+                rows_seen = raw_idx + 1
+                if clean is None:
+                    skp += 1
+                    continue
+                doc_id = insert_document(
+                    conn,
+                    source=source_key,
+                    lang=lang,
+                    license_=license_str,
+                    title=f"{label}_{raw_idx}",
+                    text=clean,
+                )
+                if doc_id is None:
+                    skp += 1
+                else:
+                    ins += 1
+                    docs_inserted += 1
+                    tokens_accepted += doc_tokens
+                if (ins + skp) % 200 == 0:
+                    _save_progress(conn, source_key, rows_seen, tokens_accepted, docs_inserted)
+                    conn.commit()
+                if tokens_accepted >= target_tokens:
+                    break
+            stops[idx].set()
+            _save_progress(conn, source_key, rows_seen, tokens_accepted, docs_inserted)
+            conn.commit()
+            total_inserted += ins
+            total_skipped += skp
+    finally:
+        for s in stops:
+            s.set()
+        for t in threads:
+            t.join(timeout=2.0)
     return total_inserted, total_skipped
 
 
@@ -449,47 +605,88 @@ def maybe_embed(
 ) -> int:
     """Populate embeddings table with a sentence-transformer model (lazy import)."""
     try:
+        import torch
         from sentence_transformers import SentenceTransformer
     except ImportError:
         print(
-            "error: --embed-model requires `sentence-transformers` "
-            "(pip install sentence-transformers).",
+            "error: --embed-model requires `sentence-transformers` and `torch` "
+            "(pip install sentence-transformers torch).",
             file=sys.stderr,
         )
         sys.exit(2)
 
-    st_device = None if device == "auto" else device
-    model = SentenceTransformer(model_name, device=st_device)
     # Skip chunks that already have embeddings so an interrupted run resumes cleanly.
     rows = conn.execute(
         "SELECT c.id, c.text FROM chunks c "
         "LEFT JOIN embeddings e ON e.chunk_id = c.id "
         "WHERE e.chunk_id IS NULL ORDER BY c.id"
     ).fetchall()
-    n = 0
-    since_commit = 0
-    for start in range(0, len(rows), batch_size):
-        batch = rows[start : start + batch_size]
-        vecs = model.encode(
-            [r[1] for r in batch],
-            batch_size=batch_size,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-        for (chunk_id, _), vec in zip(batch, vecs):
-            blob = struct.pack(f"<{len(vec)}f", *vec.tolist())
-            conn.execute(
-                "INSERT OR REPLACE INTO embeddings(chunk_id, dim, vec) "
-                "VALUES (?, ?, ?)",
-                (chunk_id, len(vec), blob),
+    if not rows:
+        return 0
+
+    n_gpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    use_multi_gpu = (device == "cuda:all" or (device == "auto" and n_gpu >= 2)) and n_gpu >= 2
+
+    model = None
+    pool = None
+    if use_multi_gpu:
+        try:
+            model = SentenceTransformer(model_name, device="cpu")
+            if hasattr(model, "half"):
+                model.half()
+            target_devices = [f"cuda:{i}" for i in range(n_gpu)]
+            pool = model.start_multi_process_pool(target_devices=target_devices)
+        except Exception as exc:
+            print(
+                f"warning: multi-GPU pool failed ({exc}); falling back to cuda:0",
+                file=sys.stderr,
             )
-            n += 1
-            since_commit += 1
-        if since_commit >= EMBED_COMMIT_EVERY_CHUNKS:
+            pool = None
+            use_multi_gpu = False
+
+    if not use_multi_gpu:
+        if device == "cuda:all":
+            st_device = "cuda:0" if n_gpu >= 1 else "cpu"
+        elif device == "auto":
+            st_device = "cuda:0" if n_gpu >= 1 else "cpu"
+        else:
+            st_device = device
+        model = SentenceTransformer(model_name, device=st_device)
+        if st_device.startswith("cuda") and hasattr(model, "half"):
+            model.half()
+
+    n = 0
+    macro_window = 4096
+    try:
+        for w_start in range(0, len(rows), macro_window):
+            window = sorted(rows[w_start : w_start + macro_window], key=lambda r: len(r[1]))
+            texts = [r[1] for r in window]
+            if pool is not None:
+                vecs = model.encode_multi_process(
+                    texts,
+                    pool,
+                    batch_size=batch_size,
+                    normalize_embeddings=True,
+                )
+            else:
+                vecs = model.encode(
+                    texts,
+                    batch_size=batch_size,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+            for (chunk_id, _), vec in zip(window, vecs):
+                blob = struct.pack(f"<{len(vec)}f", *vec.tolist())
+                conn.execute(
+                    "INSERT OR REPLACE INTO embeddings(chunk_id, dim, vec) "
+                    "VALUES (?, ?, ?)",
+                    (chunk_id, len(vec), blob),
+                )
+                n += 1
             conn.commit()
-            since_commit = 0
-    if since_commit > 0:
-        conn.commit()
+    finally:
+        if pool is not None:
+            model.stop_multi_process_pool(pool)
     return n
 
 
@@ -573,9 +770,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--device",
-        choices=["auto", "cpu", "cuda:0", "cuda:1"],
+        choices=["auto", "cpu", "cuda:0", "cuda:1", "cuda:all"],
         default="auto",
-        help="embedding device (default auto; Kaggle 2xT4 cards are separate 15 GB devices)",
+        help="embedding device (default auto; cuda:all uses all visible GPUs)",
     )
     parser.add_argument(
         "--embed-batch-size",
@@ -583,8 +780,21 @@ def main(argv: list[str] | None = None) -> int:
         default=128,
         help="embedding batch size (default 128)",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="CPU worker threads for preprocessing (0 = auto: min(8, cpu_count))",
+    )
+    parser.add_argument(
+        "--shuffle-buffer",
+        type=int,
+        default=0,
+        help="HF streaming shuffle buffer size (0 = adaptive: min(10000, max(256, max_tokens // 25)))",
+    )
     args = parser.parse_args(argv)
     hash_seed = args.seed
+    eff_workers = args.workers if args.workers > 0 else min(8, os.cpu_count() or 2)
 
     t0 = time.time()
     token_counter, token_count_mode = make_token_counter(args.tokenizer)
@@ -593,7 +803,9 @@ def main(argv: list[str] | None = None) -> int:
     inserted = skipped = 0
     if args.local_dir:
         local_min = args.min_chars if args.min_chars is not None else 1
-        i, s = ingest_local_dir(conn, args.local_dir, min_chars=local_min)
+        i, s = ingest_local_dir(
+            conn, args.local_dir, min_chars=local_min, workers=eff_workers
+        )
         inserted += i
         skipped += s
     if args.hf_pilot:
@@ -605,6 +817,8 @@ def main(argv: list[str] | None = None) -> int:
             token_counter=token_counter,
             min_chars=hf_min,
             resume=True,
+            shuffle_buffer=args.shuffle_buffer,
+            workers=eff_workers,
         )
         inserted += i
         skipped += s

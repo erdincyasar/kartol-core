@@ -91,7 +91,10 @@ python3 tools/knowledge/build_knowledge.py --local-dir ./corpus \
 | `--max-tokens` | `1000000` | token budget for `--hf-pilot` |
 | `--seed` | `42` | deterministic split seed |
 | `--export-events` | — | export `train` chunks as JSONL for `kartol-train` |
-| `--embed-model` | — | sentence-transformer embeddings (lazy import) |
+| `--embed-model` | — | sentence-transformer embeddings (lazy import; FP16 + length-sorted macro-windows) |
+| `--device` | `auto` | `auto\|cpu\|cuda:0\|cuda:1\|cuda:all` (`cuda:all` uses multi-process pool across all GPUs) |
+| `--workers` | `0` | CPU worker threads for preprocessing (`0` = `min(8, cpu_count)`) |
+| `--shuffle-buffer` | `0` | HF streaming shuffle buffer (`0` = adaptive `min(10000, max(256, max_tokens // 25))`) |
 
 ### Query CLI flags
 

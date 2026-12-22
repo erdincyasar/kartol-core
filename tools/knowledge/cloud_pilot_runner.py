@@ -62,6 +62,84 @@ def run(cmd, what):
     print(f"[pilot] {what} done in {time.time() - t0:.1f}s", flush=True)
 
 
+def _probe_visible_gpus() -> int:
+    try:
+        import torch
+        return torch.cuda.device_count() if torch.cuda.is_available() else 0
+    except Exception:
+        return 0
+
+
+def resolve_hardware_profile(
+    profile: str = "auto",
+    cpu_count: int | None = None,
+    n_gpu: int | None = None,
+    device: str | None = None,
+    workers: int = 0,
+    embed_batch_size: int | None = None,
+    urchin_batch_size: int | None = None,
+    urchin_seq_len: int | None = None,
+    amp: bool = False,
+) -> dict:
+    """Resolve hardware-aware defaults while honoring explicit CLI overrides."""
+    cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 2)
+    gpus = n_gpu if n_gpu is not None else _probe_visible_gpus()
+
+    resolved_profile = profile
+    if resolved_profile == "auto":
+        if gpus >= 2:
+            resolved_profile = "kaggle-2xt4"
+        elif gpus == 1:
+            resolved_profile = "local-gpu"
+        else:
+            resolved_profile = "cpu"
+
+    if resolved_profile == "kaggle-2xt4":
+        defaults = {
+            "device": "cuda:all",
+            "workers": min(4, cpus),
+            "embed_batch_size": 256,
+            "urchin_batch_size": 256,
+            "urchin_seq_len": 64,
+            "amp": True,
+        }
+    elif resolved_profile == "local-gpu":
+        defaults = {
+            "device": "cuda:0",
+            "workers": min(12, cpus),
+            "embed_batch_size": 256,
+            "urchin_batch_size": 256,
+            "urchin_seq_len": 64,
+            "amp": True,
+        }
+    else:
+        defaults = {
+            "device": "cpu",
+            "workers": min(8, cpus),
+            "embed_batch_size": 64,
+            "urchin_batch_size": 16,
+            "urchin_seq_len": 32,
+            "amp": False,
+        }
+
+    return {
+        "profile": resolved_profile,
+        "visible_gpus": gpus,
+        "device": device if device is not None else defaults["device"],
+        "workers": workers if workers > 0 else defaults["workers"],
+        "embed_batch_size": (
+            embed_batch_size if embed_batch_size is not None else defaults["embed_batch_size"]
+        ),
+        "urchin_batch_size": (
+            urchin_batch_size if urchin_batch_size is not None else defaults["urchin_batch_size"]
+        ),
+        "urchin_seq_len": (
+            urchin_seq_len if urchin_seq_len is not None else defaults["urchin_seq_len"]
+        ),
+        "amp": amp or defaults["amp"],
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--work-dir", default="./kartol_pilot_out",
@@ -76,13 +154,20 @@ def main(argv=None):
                     help="token budget for --mode hf-pilot (default 1000000)")
     ap.add_argument("--seed", type=int, default=42,
                     help="deterministic seed (default 42)")
+    ap.add_argument("--profile",
+                    choices=["auto", "local-gpu", "kaggle-2xt4", "cpu"],
+                    default="auto",
+                    help="hardware throughput profile (default auto)")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="CPU worker threads (0 = profile default)")
     ap.add_argument("--with-embeddings", action="store_true",
                     help="compute 384D MiniLM embeddings on GPU/CPU")
-    ap.add_argument("--embed-batch-size", type=int, default=128,
-                    help="embedding batch size (default 128)")
-    ap.add_argument("--device", choices=["auto", "cpu", "cuda:0", "cuda:1"],
-                    default="auto",
-                    help="device for embeddings/URCHIN (default auto; Kaggle 2xT4 cards are separate 15 GB devices)")
+    ap.add_argument("--embed-batch-size", type=int, default=None,
+                    help="embedding batch size (default: profile-tuned)")
+    ap.add_argument("--device",
+                    choices=["auto", "cpu", "cuda:0", "cuda:1", "cuda:all"],
+                    default=None,
+                    help="device for embeddings/URCHIN (default: profile-tuned)")
     ap.add_argument("--resume", action="store_true",
                     help="resume interrupted HF streaming, embeddings, and URCHIN checkpoints")
     ap.add_argument("--tokenizer", choices=["auto", "tiktoken", "estimate"],
@@ -92,16 +177,26 @@ def main(argv=None):
                     help="also train URCHIN weights (requires PyTorch)")
     ap.add_argument("--urchin-epochs", type=int, default=3,
                     help="URCHIN training epochs (default 3)")
-    ap.add_argument("--urchin-batch-size", type=int, default=16,
-                    help="URCHIN batch size (default 16)")
-    ap.add_argument("--urchin-seq-len", type=int, default=32,
-                    help="URCHIN BPTT sequence length (default 32)")
+    ap.add_argument("--urchin-batch-size", type=int, default=None,
+                    help="URCHIN batch size (default: profile-tuned)")
+    ap.add_argument("--urchin-seq-len", type=int, default=None,
+                    help="URCHIN BPTT sequence length (default: profile-tuned)")
     ap.add_argument("--amp", action="store_true",
                     help="enable FP16 AMP for URCHIN training on CUDA")
     args = ap.parse_args(argv)
 
     if args.mode == "offline-dry-run" and not args.local_dir:
         ap.error("--mode offline-dry-run requires --local-dir <corpus>")
+
+    hw = resolve_hardware_profile(
+        profile=args.profile,
+        device=args.device,
+        workers=args.workers,
+        embed_batch_size=args.embed_batch_size,
+        urchin_batch_size=args.urchin_batch_size,
+        urchin_seq_len=args.urchin_seq_len,
+        amp=args.amp,
+    )
 
     work = os.path.abspath(args.work_dir)
     os.makedirs(work, exist_ok=True)
@@ -116,6 +211,7 @@ def main(argv=None):
     build_cmd = [PY, BUILD, "--db", db_path,
                  "--seed", str(args.seed),
                  "--tokenizer", args.tokenizer,
+                 "--workers", str(hw["workers"]),
                  "--export-events", events_path]
     if args.mode == "offline-dry-run":
         build_cmd += ["--local-dir", os.path.abspath(args.local_dir)]
@@ -126,8 +222,8 @@ def main(argv=None):
     if args.with_embeddings:
         build_cmd += [
             "--embed-model", EMBED_MODEL,
-            "--device", args.device,
-            "--embed-batch-size", str(args.embed_batch_size),
+            "--device", hw["device"],
+            "--embed-batch-size", str(hw["embed_batch_size"]),
         ]
     run(build_cmd, "knowledge build")
 
@@ -140,16 +236,16 @@ def main(argv=None):
             "--db", db_path,
             "--out", urchin_path,
             "--seed", str(args.seed),
-            "--device", args.device,
+            "--device", hw["device"],
             "--epochs", str(args.urchin_epochs),
-            "--batch-size", str(args.urchin_batch_size),
-            "--seq-len", str(args.urchin_seq_len),
+            "--batch-size", str(hw["urchin_batch_size"]),
+            "--seq-len", str(hw["urchin_seq_len"]),
             "--checkpoint-dir", ckpt_dir,
         ]
         latest_ckpt = os.path.join(ckpt_dir, "urchin_latest.pt")
         if args.resume and os.path.exists(latest_ckpt):
             urchin_cmd += ["--resume", latest_ckpt]
-        if args.amp:
+        if hw["amp"]:
             urchin_cmd += ["--amp"]
         run(urchin_cmd, "URCHIN training")
         ran_urchin = True
@@ -183,6 +279,10 @@ def main(argv=None):
         for share, lang, label, repo_id, config_name, license_str in bk.HF_PILOT_SOURCES
     ]
     manifest = {
+        "profile": hw["profile"],
+        "resolved_device": hw["device"],
+        "workers": hw["workers"],
+        "visible_gpus": hw["visible_gpus"],
         "mode": args.mode,
         "seed": args.seed,
         "max_tokens": args.max_tokens,

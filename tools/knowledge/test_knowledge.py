@@ -444,6 +444,84 @@ class Phase9BugfixRegressionTest(unittest.TestCase):
         self.assertGreater(len(tok.encode("İ")), 1)
         self.assertGreater(len(tok.encode("ğ")), 1)
 
+    def test_parallel_local_ingest_is_bit_identical_to_single_worker(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            corpus_20 = os.path.join(tmp_dir, "corpus_20")
+            os.makedirs(corpus_20, exist_ok=True)
+            for i in range(20):
+                with open(os.path.join(corpus_20, f"doc_{i:02d}.txt"), "w", encoding="utf-8") as fh:
+                    fh.write(f"Document {i} about spiking neural networks and plasticity.\n" * 5)
+
+            db1 = os.path.join(tmp_dir, "w1.db")
+            ev1 = os.path.join(tmp_dir, "w1.jsonl")
+            db4 = os.path.join(tmp_dir, "w4.db")
+            ev4 = os.path.join(tmp_dir, "w4.jsonl")
+
+            r1 = subprocess.run(
+                [PY, BUILD, "--local-dir", corpus_20, "--db", db1,
+                 "--workers", "1", "--export-events", ev1],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+
+            r4 = subprocess.run(
+                [PY, BUILD, "--local-dir", corpus_20, "--db", db4,
+                 "--workers", "4", "--export-events", ev4],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+
+            with open(ev1, "rb") as f1, open(ev4, "rb") as f4:
+                self.assertEqual(
+                    hashlib.sha256(f1.read()).hexdigest(),
+                    hashlib.sha256(f4.read()).hexdigest(),
+                )
+
+            c1 = sqlite3.connect(db1)
+            c4 = sqlite3.connect(db4)
+            try:
+                self.assertEqual(
+                    c1.execute("SELECT id, sha256 FROM documents ORDER BY id").fetchall(),
+                    c4.execute("SELECT id, sha256 FROM documents ORDER BY id").fetchall(),
+                )
+                self.assertEqual(
+                    c1.execute("SELECT id, split FROM chunks ORDER BY id").fetchall(),
+                    c4.execute("SELECT id, split FROM chunks ORDER BY id").fetchall(),
+                )
+            finally:
+                c1.close()
+                c4.close()
+
+    def test_cloud_pilot_profile_resolution(self):
+        runner_path = os.path.join(HERE, "cloud_pilot_runner.py")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("cloud_pilot_runner", runner_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        cpu_hw = mod.resolve_hardware_profile("auto", cpu_count=8, n_gpu=0)
+        self.assertEqual(cpu_hw["profile"], "cpu")
+        self.assertEqual(cpu_hw["device"], "cpu")
+        self.assertEqual(cpu_hw["urchin_batch_size"], 16)
+
+        local_hw = mod.resolve_hardware_profile("auto", cpu_count=16, n_gpu=1)
+        self.assertEqual(local_hw["profile"], "local-gpu")
+        self.assertEqual(local_hw["device"], "cuda:0")
+        self.assertEqual(local_hw["workers"], 12)
+        self.assertEqual(local_hw["urchin_batch_size"], 256)
+
+        kaggle_hw = mod.resolve_hardware_profile("auto", cpu_count=4, n_gpu=2)
+        self.assertEqual(kaggle_hw["profile"], "kaggle-2xt4")
+        self.assertEqual(kaggle_hw["device"], "cuda:all")
+        self.assertEqual(kaggle_hw["workers"], 4)
+        self.assertEqual(kaggle_hw["urchin_batch_size"], 256)
+
+        override_hw = mod.resolve_hardware_profile(
+            "kaggle-2xt4", cpu_count=4, n_gpu=2, device="cuda:1", urchin_batch_size=64
+        )
+        self.assertEqual(override_hw["device"], "cuda:1")
+        self.assertEqual(override_hw["urchin_batch_size"], 64)
+
 
 if __name__ == "__main__":
     unittest.main()
