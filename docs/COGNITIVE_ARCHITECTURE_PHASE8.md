@@ -384,6 +384,43 @@ monitor loop itself allocates zero heap and holds per-step p99 < 1000 µs,
 separates calibrated from overconfident predictions, and enforces the
 zero `SELF_*` label contract.
 
+## 6E. Spinal-cord integration of motor ensembles & interoceptive tension (Phase 13 Step 1A — complete)
+
+The Basal Ganglia D1/D2 competition now reads the SNN's own spinal cord:
+
+- **Motor population votes.** `REGION_ACTION (352..384)` is partitioned into
+  four 8-neuron spiking ensembles — `352..360` = `N_OBSERVE`, `360..368` =
+  `N_EXPLORE`, `368..376` = `N_CONSOLIDATE`, `376..384` = `N_SUMMON_LLM`.
+  Each spike maps to `idx = ((neuron - 352) / 8)` and charges a stack-only
+  bounded EMA (`+0.12`, cap `0.55`), decayed `×0.88` once per ~160 ms
+  cognitive cycle. The four votes enter the `evidence` array as continuous
+  bounded terms only (`v_0 * 0.5`, `v_1`, `v_2`, `v_3 * 0.5`) — Boundary 7:
+  no `if/else` action tree anywhere in the path.
+- **Summon gating invariant.** The `N_SUMMON_LLM` vote is added only when
+  `summon_gate_open = can_summon && endogenous_summon_allowed(...)` holds,
+  so motor spikes never bypass LLM backoff, `--curiosity-cooldown-secs`, or
+  `GovernorBraked` safety. The human-message `summon_evidence = 2.8` path is
+  untouched and stays dominant (`organ_room_phase4`,
+  `policy_discovery_phase5` pass 100%).
+- **Interoceptive tension.** `compute_homeostatic_tension(&arena)` averages
+  `sigma_est` over active `REGION_HOMEOSTATIC (320..352)` neurons and maps it
+  against the $[0.03, 0.35]$ band: hyper-tension (`over_tension`) lifts
+  `evidence[2]` (`N_CONSOLIDATE`: self-calming scaling/pruning) by
+  `0.25 * over_tension`; hypo-tension (`under_tension`) lifts `evidence[1]`
+  (`N_EXPLORE`: epistemic foraging) by `0.18 * under_tension`, with the
+  explore channel still capped at `2.2`.
+- **Topology.** Fresh-start setup in both `kartol-daemon` and `kartol-train`
+  adds deterministic associative → action/homeostatic bridges
+  (`src = 80 + (a * 7) % 240` → `352 + a` at $w = 1.8$, `320 + a` at
+  $w = 1.5$), so causal STDP sculpts real motor preferences instead of
+  reading a static map.
+
+The unit test
+`action_population_and_homeostatic_tension_steer_d1_d2_without_if_else`
+proves the whole chain: saturated `360..368` votes flip `select_contextual`
+from `N_OBSERVE` to `N_EXPLORE`, and a hyper-excited `320..352` band flips
+it to `N_CONSOLIDATE` — purely through the evidence vector.
+
 ## 7. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):

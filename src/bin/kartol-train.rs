@@ -548,6 +548,14 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                 let _ = slabs.add_synapse(p, dst, 4.5, 2_500);
             }
         }
+        // Phase 13 Step 1A: deterministic associative -> action/homeostatic
+        // "spinal cord" bridges (daemon-identical), so causal STDP can sculpt
+        // the SNN's own motor preferences over the training lifetime.
+        for a in 0..32u32 {
+            let src = 80 + (a * 7) % 240;
+            let _ = slabs.add_synapse(src, 352 + a, 1.8, 2_000);
+            let _ = slabs.add_synapse(src, 320 + a, 1.5, 2_000);
+        }
     }
 
     // Training items (cold path: file IO + parsing happen before the loop).

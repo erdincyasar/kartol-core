@@ -290,6 +290,28 @@ fn endogenous_summon_allowed(cooldown_ready: bool, peer_just_entered: bool) -> b
     cooldown_ready || peer_just_entered
 }
 
+/// Phase 13 Step 1A: pure zero-heap interoceptive tension read-out over the
+/// `REGION_HOMEOSTATIC (320..352)` band. Averages `sigma_est` across active
+/// homeostatic neurons and maps it against the `[0.03, 0.35]` physiological
+/// band: above `0.35` is hyper-tension (needs consolidation/rest), below
+/// `0.03` is hypo-tension (stagnant, needs exploration). Both outputs are
+/// bounded in `[0.0, 1.0]` and enter Basal Ganglia evidence only as
+/// continuous terms — never as an `if/else` action override (Boundary 7).
+fn compute_homeostatic_tension(arena: &NeuronArena) -> (f32, f32) {
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    for id in 320..352u32 {
+        if arena.is_active(id) {
+            sum += arena.sigma_est[id as usize];
+            count += 1;
+        }
+    }
+    let mean_sigma = if count > 0 { sum / count as f32 } else { 0.0 };
+    let over_tension = ((mean_sigma - 0.35) / 0.35).clamp(0.0, 1.0);
+    let under_tension = ((0.03 - mean_sigma) / 0.03).clamp(0.0, 1.0);
+    (over_tension, under_tension)
+}
+
 /// Social-curiosity bump applied on a room `PeerEntered` event.
 ///
 /// Calibration: at `1.35` the endogenous summon evidence becomes
@@ -730,6 +752,16 @@ fn main() -> io::Result<()> {
                 let _ = slabs.rewire_synapses(p, dst, 4.5, 2_500);
             }
         }
+        // Phase 13 Step 1A: deterministic sparse "spinal cord" bridges from
+        // Associative (80..320) into Homeostatic (320..352) and Action
+        // (352..384), so `ActiveSynapseRing` + `SynapticTagRing` + causal
+        // STDP can genuinely sculpt the SNN's own motor preferences over its
+        // lifetime (setup-time allocation only).
+        for a in 0..32u32 {
+            let src = 80 + (a * 7) % 240;
+            let _ = slabs.rewire_synapses(src, 352 + a, 1.8, 2_000);
+            let _ = slabs.rewire_synapses(src, 320 + a, 1.5, 2_000);
+        }
     }
 
     // Pre-allocated DMN replay scratch buffers (zero heap in loop).
@@ -744,6 +776,12 @@ fn main() -> io::Result<()> {
     let mut active_syns = ActiveSynapseRing::new();
     // Phase 10 Step 3A: deterministic rotation cursor for embodied N_EXPLORE targets.
     let mut explore_cursor: u32 = 0;
+    // Phase 13 Step 1A: bounded population votes from the four 8-neuron
+    // `REGION_ACTION (352..384)` motor ensembles (352..360 = N_OBSERVE,
+    // 360..368 = N_EXPLORE, 368..376 = N_CONSOLIDATE, 376..384 =
+    // N_SUMMON_LLM). Stack-only `[0.0, 0.55]` EMA fed by live spikes and
+    // decayed once per cognitive cycle — zero heap, no `if/else` action tree.
+    let mut action_pop_ema = [0.0f32; 4];
 
     let policy_config = match &cfg.policy_path {
         Some(p) => PolicyConfig::load_from_file(p).unwrap_or_else(|e| {
@@ -1319,6 +1357,14 @@ fn main() -> io::Result<()> {
                 // the (slow, 30 s) astrocyte state of the firing neuron.
                 astro.on_spike(ev.neuron);
                 window_spikes += 1;
+                // Phase 13 Step 1A: live motor-population vote. Every spike of
+                // the ACTION band (352..384) charges its 8-neuron ensemble's
+                // bounded EMA channel; the vote enters Basal Ganglia evidence
+                // as a continuous term only (Boundary 7: no action if/else).
+                if (352..384).contains(&ev.neuron) {
+                    let idx = ((ev.neuron - 352) / 8) as usize;
+                    action_pop_ema[idx] = (action_pop_ema[idx] + 0.12).min(0.55);
+                }
                 bus.hawkes_event(ev.t_us);
                 let z = bus.surprise_zscore(drive);
                 last_surprise_z = z;
@@ -1481,6 +1527,11 @@ fn main() -> io::Result<()> {
 
         // Periodic cognitive cycle: STDP, DMN replay, contextual D1/D2 competition.
         if tick_count % 8 == 0 {
+            // Phase 13 Step 1A: bounded motor-population votes decay once per
+            // ~160 ms cognitive cycle (multiplicative leak, zero heap).
+            for v in action_pop_ema.iter_mut() {
+                *v *= 0.88;
+            }
             // Phase 8 Step 1B: decoupled per-channel decay (DA 1.5 s, NE 3.0 s,
             // ACh 5.0 s, 5-HT 20.0 s) instead of a single shared tau.
             bus.tick_decoupled(20.0);
@@ -1672,24 +1723,38 @@ fn main() -> io::Result<()> {
             // (high 5-HT) lowers impulsive exploration within [0.05, 0.40].
             let explore_noise = serotonin_exploration_noise(bus.serotonin);
             let explore_evidence = burst_evidence.max(curiosity_evidence.min(0.85)).max(explore_noise);
-            let intrinsic_summon =
-                if can_summon && endogenous_summon_allowed(
-                    endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us),
-                    peer_just_entered,
-                ) {
-                    intrinsic_curiosity_drive(curiosity_evidence)
-                } else {
-                    0.0
-                };
+            // Phase 13 Step 1A: the exact social/backoff gate boolean, hoisted
+            // so the N_SUMMON_LLM motor-population vote can be gated by it —
+            // motor spikes never bypass LLM backoff, cooldown, or GovernorBraked.
+            let summon_gate_open = can_summon && endogenous_summon_allowed(
+                endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us),
+                peer_just_entered,
+            );
+            let intrinsic_summon = if summon_gate_open {
+                intrinsic_curiosity_drive(curiosity_evidence)
+            } else {
+                0.0
+            };
+            // Phase 13 Step 1A: interoceptive tension from the homeostatic band
+            // (320..352): hyper-tension nudges N_CONSOLIDATE, hypo-tension
+            // nudges N_EXPLORE — purely as continuous evidence terms.
+            let (over_tension, under_tension) = compute_homeostatic_tension(&arena);
             let summon_evidence = if has_human_msg && !llm_busy && llm_worker.is_some() {
                 2.8
             } else {
                 0.05 + intrinsic_summon
+                    + if summon_gate_open {
+                        action_pop_ema[3] * 0.5
+                    } else {
+                        0.0
+                    }
             };
             let evidence = [
-                0.55,
-                explore_evidence,
-                if bus.dopamine < 0.2 { 0.4 } else { 0.1 },
+                0.55 + action_pop_ema[0] * 0.5,
+                (explore_evidence + action_pop_ema[1] + 0.18 * under_tension).min(2.2),
+                (if bus.dopamine < 0.2 { 0.4 } else { 0.1 })
+                    + action_pop_ema[2]
+                    + 0.25 * over_tension,
                 summon_evidence,
             ];
             burst_evidence *= 0.88;
@@ -1973,12 +2038,116 @@ mod tests {
         preserve_curiosity_while_busy,
         reclaim_neuron_synapses, serotonin_exploration_noise, should_arm_social_credit_timer,
         social_timeout_expired, update_cognitive_modulators, ActiveSynapseRing, AstrocyteGate,
-        mean_alive_metaplasticity, FeatureChunker, RuleTable, CURIOSITY_DECAY_IDLE,
-        DEFAULT_SYNAPSE_CAPACITY,
-        DMN_REPLAY_CURIOSITY_GAIN,
+        mean_alive_metaplasticity, ActionCore, ActionSelection, FeatureChunker, RuleTable,
+        CURIOSITY_DECAY_IDLE, DEFAULT_SYNAPSE_CAPACITY, DMN_REPLAY_CURIOSITY_GAIN,
         EPISTEMIC_TRANSITION_GAIN, NeuronArena, SequencePredictionOrgan, SynapseSlabAllocator,
-        ThreeFactorStdp,
+        ThreeFactorStdp, compute_homeostatic_tension,
     };
+    use kartol_core::arena::neuron_arena::NEURON_CAPACITY;
+
+    #[test]
+    fn action_population_and_homeostatic_tension_steer_d1_d2_without_if_else() {
+        // Phase 13 Step 1A: motor-ensemble spikes and homeostatic tension must
+        // steer the D1/D2 competition purely through continuous bounded terms
+        // in the 4-element evidence array — no `if/else` action override.
+        // (1) Spiking 360..368 (N_EXPLORE ensemble) maps to core index 1 and
+        // accumulates up to the bounded [0.0, 0.55] cap.
+        let mut action_pop_ema = [0.0f32; 4];
+        for neuron in [361u32, 367, 363, 364, 360] {
+            let idx = ((neuron - 352) / 8) as usize;
+            assert_eq!(idx, 1, "neuron {neuron} must map to the N_EXPLORE ensemble");
+            action_pop_ema[idx] = (action_pop_ema[idx] + 0.12).min(0.55);
+        }
+        assert!(
+            (action_pop_ema[1] - 0.55).abs() < 1e-6,
+            "votes must saturate at the 0.55 cap (got {})",
+            action_pop_ema[1]
+        );
+
+        // Naive planner: zero D1/D2 weights so the competition is a pure
+        // argmax over the evidence channel under test (no learned bias).
+        let mut sel = ActionSelection {
+            d1_weights: [0.0; 4],
+            d2_weights: [0.0; 4],
+            ..ActionSelection::default()
+        };
+        let ctx = [0.0f32; 4];
+        // Baseline: with zero motor votes and calm homeostasis, N_OBSERVE wins.
+        let baseline = [0.55, 0.30, 0.40, 0.05];
+        assert_eq!(
+            sel.select_contextual(ctx, baseline, 0.0),
+            ActionCore::N_OBSERVE
+        );
+
+        // (2) The same baseline evidence with a saturated N_EXPLORE ensemble
+        // vote flips the argmax to N_EXPLORE through the evidence channel only.
+        let dopamine = 0.3; // >= 0.2 -> consolidation base term is 0.1
+        let evidence = [
+            0.55 + action_pop_ema[0] * 0.5,
+            (0.30 + action_pop_ema[1] + 0.18 * 0.0).min(2.2),
+            0.1 + action_pop_ema[2] + 0.25 * 0.0,
+            0.05,
+        ];
+        assert_eq!(
+            sel.select_contextual(ctx, evidence, dopamine),
+            ActionCore::N_EXPLORE
+        );
+
+        // (3) Interoceptive tension: a cold arena reports full under-tension;
+        // a hyper-excited 320..352 band reports full over-tension and drives
+        // N_CONSOLIDATE via the continuous evidence channel.
+        let mut arena = NeuronArena::new(NEURON_CAPACITY);
+        let (over, under) = compute_homeostatic_tension(&arena);
+        assert_eq!(under, 1.0);
+        assert_eq!(over, 0.0);
+        // Daemon-identical topology: 64 sensory + 256 associative + 32
+        // homeostatic + 32 action.
+        for _ in 0..64 {
+            arena.spawn_neuron(kartol_core::arena::neuron_arena::REGION_SENSORY, true, false);
+        }
+        for _ in 0..256 {
+            arena.spawn_neuron(kartol_core::arena::neuron_arena::REGION_ASSOCIATIVE, true, false);
+        }
+        for _ in 0..32 {
+            arena.spawn_neuron(kartol_core::arena::neuron_arena::REGION_HOMEOSTATIC, true, false);
+        }
+        for _ in 0..32 {
+            arena.spawn_neuron(kartol_core::arena::neuron_arena::REGION_ACTION, true, false);
+        }
+        // Calm homeostatic band: sigma_est 0.20 sits inside [0.03, 0.35] —
+        // neither tension term fires.
+        for id in 320..352u32 {
+            arena.sigma_est[id as usize] = 0.20;
+        }
+        let (over, under) = compute_homeostatic_tension(&arena);
+        assert_eq!(over, 0.0);
+        assert_eq!(under, 0.0);
+        // Hyper-excited band: sigma_est 0.98 -> full over-tension.
+        for id in 320..352u32 {
+            arena.sigma_est[id as usize] = 0.98;
+        }
+        let (over, under) = compute_homeostatic_tension(&arena);
+        assert_eq!(over, 1.0);
+        assert_eq!(under, 0.0);
+        // The over-tension term must lift N_CONSOLIDATE above the N_OBSERVE
+        // baseline (0.55) through the evidence array alone — motor votes are
+        // calm again (zeroed) and low dopamine (< 0.2) gives the consolidation
+        // base term 0.4, so 0.4 + 0.25 * over_tension = 0.65 wins the argmax.
+        let action_pop_ema = [0.0f32; 4];
+        let low_dopamine = 0.1;
+        let evidence = [
+            0.55 + action_pop_ema[0] * 0.5,
+            (0.30 + action_pop_ema[1] + 0.18 * under).min(2.2),
+            (if low_dopamine < 0.2 { 0.4 } else { 0.1 })
+                + action_pop_ema[2]
+                + 0.25 * over,
+            0.05,
+        ];
+        assert_eq!(
+            sel.select_contextual(ctx, evidence, low_dopamine),
+            ActionCore::N_CONSOLIDATE
+        );
+    }
 
     #[test]
     fn feed_urchin_utf8_bytes_matches_turkish_utf8_and_ignores_non256() {
