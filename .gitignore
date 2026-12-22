@@ -11,3 +11,4 @@ local-run/
 __pycache__/
 *.pyc
 .venv/
+/docs/KAGGLE_ADIM_ADIM_REHBER.md
