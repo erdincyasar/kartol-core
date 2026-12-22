@@ -143,6 +143,27 @@ Unit test: `causal_pre_before_post_potentiates_while_post_before_pre_depresses`
 $A$ fires at $1\,\text{ms}$, $B$ at $8\,\text{ms}$ ($+7\,\text{ms}$ causal gap): asserts
 $w(A{\to}B) > 2.0$ (LTP) and $w(B{\to}A) < 2.0$ (anti-causal LTD).
 
+## Phase 11 Step 2A — Live Synaptogenesis & Synaptic Pruning (Self-Wiring Topology Turnover)
+
+The connectome is no longer static: the daemon and trainer continuously evolve their own physical connectivity.
+
+- **Pacemaker-safe pruning (`SynapseSlabAllocator::prune_weak_plastic_synapses`, `src/arena/synapse_slab.rs`):**
+  frees weak unused synapses ($|w| < \text{threshold}$) back to the fixed `free_slots` stack, but NEVER
+  severs an outgoing synapse sourced from an `EndogenousPacemaker` seed neuron (`Boundary 3`: endogenous
+  rhythm guaranteed forever). Wired at $0.08$ in the daemon quiet-window sleep consolidation and at $0.05$
+  on `N_CONSOLIDATE` (after multiplicative scaling) and in the trainer quiet-window replay block.
+- **DMN-guided synaptogenesis (`apply_dmn_synaptogenesis`, `src/dmn/episodic_replay.rs`):** high-salience
+  transitive `AssocLink`s ($\text{strength} \ge 0.20$) from DMN replay become **real new physical synapses**
+  ($w = 0.45$, $1\,500\,\mu s$ delay) between active associative anchors in `80..320`; endpoints map through
+  the lived `FeatureChunker` co-activation hash (or a deterministic modulo fallback), and set-semantics
+  `rewire_synapses` guarantees no duplicate `(src, dst)` edges. Max 4 sprouts per call, zero heap.
+- **Telemetry:** `daemon.jsonl` heartbeats carry `"alive_synapses":<usize>` (`slabs.alive_count`).
+
+Unit test: `structural_turnover_prunes_weak_non_pacemaker_and_sprouts_dmn_bridges`
+(`src/arena/synapse_slab.rs`) — a pacemaker fan-out ($w = 0.01$) survives `prune_weak_plastic_synapses(0.08)`
+while a weak non-pacemaker synapse is pruned and its slot recycled; the two high-salience `AssocLink`s
+sprout real bridges at $w = 0.45$ and a re-run sprouts nothing (set semantics).
+
 ## Phase 7C — Verification (`tests/plasticity_phase7.rs`, `0f6f470`)
 
 Deterministic, **offline** A/B proof suite — no `llama-server`, no GPU VRAM; each test runs on the pure-Rust zero-heap core in milliseconds.

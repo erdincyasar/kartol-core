@@ -36,8 +36,8 @@ use kartol_core::cognition::{
 };
 use kartol_core::cognition::SemanticProjector;
 use kartol_core::dmn::episodic_replay::{
-    consolidate_replay_into_rules, run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace,
-    MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
+    apply_dmn_synaptogenesis, consolidate_replay_into_rules, run_dmn_replay_step, AssocLink,
+    EpisodicBuffer, EpisodicTrace, MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::modulator::NeuromodulatorBus;
@@ -728,13 +728,19 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
             }
             // Quiet-window replay consolidation (Phase 8 locks intact).
             if items_done % args.quiet_every == 0 {
+                let mut n_links = 0usize;
                 for _q in 0..REPLAY_MIN_QUIET_WINDOWS {
                     t_us += QUIET_WINDOW_US;
                     bus.tick_decoupled(QUIET_WINDOW_US as f32 / 1000.0);
-                    let _ = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
+                    n_links = run_dmn_replay_step(&dmn, &mut dmn_links, &mut dmn_hypo);
                     replay_consolidated +=
                         consolidate_replay_into_rules(&mut dmn, &mut rules, REPLAY_MIN_QUIET_WINDOWS, t_us);
                 }
+                // Phase 11 Step 2A: live self-wiring topology turnover —
+                // pacemaker-safe pruning of weak unused synapses plus
+                // DMN-replay-driven sprouting of new physical bridges.
+                let _ = slabs.prune_weak_plastic_synapses(&arena, 0.05);
+                let _ = apply_dmn_synaptogenesis(&arena, &mut slabs, &chunker, &dmn_links, n_links, 4);
             }
         }
         // Multi-epoch JSONL replay: reshuffle deterministically is unnecessary;

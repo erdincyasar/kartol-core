@@ -29,8 +29,8 @@ use kartol_core::cognition::{
     WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
-    consolidate_replay_into_rules, run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace,
-    MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
+    apply_dmn_synaptogenesis, consolidate_replay_into_rules, run_dmn_replay_step, AssocLink,
+    EpisodicBuffer, EpisodicTrace, MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::governor::{HardwareGovernor, SafetyMachine};
@@ -1512,6 +1512,13 @@ fn main() -> io::Result<()> {
             if quiet_windows >= REPLAY_MIN_QUIET_WINDOWS && !llm_busy {
                 let _replayed =
                     consolidate_replay_into_rules(&mut dmn, &mut rules, quiet_windows, now_us);
+                // Phase 11 Step 2A: live self-wiring topology turnover during
+                // sleep — pacemaker-safe homeostatic pruning of weak unused
+                // synapses, then DMN-replay-driven sprouting of new physical
+                // bridges between co-active associative assemblies.
+                let _pruned = slabs.prune_weak_plastic_synapses(&arena, 0.08);
+                let _sprouted =
+                    apply_dmn_synaptogenesis(&arena, &mut slabs, &chunker, &dmn_links, n_links, 4);
             }
 
             let social_prof = contingency.profile(SOCIAL_CHANNEL);
@@ -1686,6 +1693,9 @@ fn main() -> io::Result<()> {
             match last_action {
                 ActionCore::N_CONSOLIDATE => {
                     let _ = apply_multiplicative_scaling(&arena, &mut slabs, 16.0);
+                    // Phase 11 Step 2A: consolidation also retires weak unused
+                    // synapses (pacemaker fan-out is never touched).
+                    let _ = slabs.prune_weak_plastic_synapses(&arena, 0.05);
                 }
                 ActionCore::N_SUMMON_LLM => {
                     llm_summon_requests += 1;
@@ -1886,10 +1896,10 @@ fn main() -> io::Result<()> {
             );
             match gpu_metrics {
                 Some(g) => {
-                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error);
+                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3},\"alive_synapses\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error, slabs.alive_count);
                 }
                 None => {
-                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3}}}", desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error);
+                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3},\"alive_synapses\":{}}}", desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error, slabs.alive_count);
                 }
             }
             let _ = out.flush();

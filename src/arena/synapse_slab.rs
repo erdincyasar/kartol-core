@@ -12,7 +12,7 @@
 //! bitmap inside [`SynapseSlabAllocator::rebuild_free_slots_and_count`],
 //! which already runs on every checkpoint load.
 
-use super::neuron_arena::{FreeList, NEURON_CAPACITY};
+use super::neuron_arena::{FreeList, NeuronArena, NEURON_CAPACITY};
 
 /// Fixed slab size (synapses per slab).
 pub const SLAB_SIZE: usize = 32;
@@ -190,6 +190,30 @@ impl SynapseSlabAllocator {
         pruned
     }
 
+    /// Phase 11 Step 2A — pacemaker-safe homeostatic pruning: free weak
+    /// unused synapses (|w| < `threshold`) back to the `free_slots` stack,
+    /// but NEVER sever an outgoing synapse sourced from an
+    /// `EndogenousPacemaker` seed neuron (Boundary 3: the endogenous rhythm
+    /// is guaranteed forever). Zero heap; slots return through the intrusive
+    /// adjacency unlink + fixed `free_slots` stack.
+    pub fn prune_weak_plastic_synapses(
+        &mut self,
+        arena: &NeuronArena,
+        threshold: f32,
+    ) -> usize {
+        let mut pruned = 0;
+        for s in 0..self.capacity {
+            if self.alive[s]
+                && !arena.is_pacemaker(self.sources[s])
+                && self.weights[s].abs() < threshold
+            {
+                self.free_slot(s);
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
     /// SET-based structural plasticity rewire: add `src -> dst` only if the
     /// pair is not already present (set semantics, no duplicates), using the
     /// `free_slots` stack. Returns the new synapse id, or `None` if the pair
@@ -288,6 +312,80 @@ impl SynapseSlabAllocator {
 #[cfg(test)]
 mod tests {
     use super::{SynapseSlabAllocator, SYNAPSE_NONE};
+
+    /// Phase 11 Step 2A — structural turnover: pacemaker-safe pruning plus
+    /// DMN-guided synaptogenesis sprouting real physical bridges.
+    #[test]
+    fn structural_turnover_prunes_weak_non_pacemaker_and_sprouts_dmn_bridges() {
+        use crate::arena::neuron_arena::{NeuronArena, REGION_ASSOCIATIVE};
+        use crate::cognition::epistemic_bridge::{FeatureChunk, FeatureChunker};
+        use crate::dmn::episodic_replay::{apply_dmn_synaptogenesis, AssocLink};
+
+        let mut arena = NeuronArena::new(512);
+        // First spawn is id 0 (free list yields ascending ids): make it the
+        // pacemaker seed; ids 1..399 are ordinary associative neurons.
+        let pm = arena.spawn_neuron(REGION_ASSOCIATIVE, true, true).unwrap();
+        assert_eq!(pm, 0);
+        for _ in 1..400 {
+            arena.spawn_neuron(REGION_ASSOCIATIVE, true, false).unwrap();
+        }
+        let mut slabs = SynapseSlabAllocator::new(512);
+
+        // 1) Pacemaker seed fan-out (w = 0.01) must survive pruning...
+        let s_pm = slabs.add_synapse(pm, 10, 0.01, 1_000).unwrap();
+        // ...while a weak non-pacemaker synapse (source = 90, w = 0.02) is pruned.
+        let s_weak = slabs.add_synapse(90, 91, 0.02, 1_000).unwrap();
+        let alive_before = slabs.alive_count;
+        let pruned = slabs.prune_weak_plastic_synapses(&arena, 0.08);
+        assert_eq!(pruned, 1, "only the weak non-pacemaker synapse may be pruned");
+        assert!(slabs.alive[s_pm as usize], "pacemaker fan-out must never be severed");
+        assert!(!slabs.alive[s_weak as usize]);
+        assert_eq!(slabs.alive_count, alive_before - 1);
+        // The freed slot is recycled through the fixed free_slots stack.
+        let s_reuse = slabs.add_synapse(92, 93, 1.0, 1_000).unwrap();
+        assert_eq!(s_reuse, s_weak, "pruned slot must be recycled via free_slots");
+
+        // 2) DMN-guided synaptogenesis: high-salience links sprout real
+        // physical bridges in the associative anchor range 80..320.
+        let mut chunker = FeatureChunker::new();
+        chunker.chunks[0] = FeatureChunk {
+            id: 0,
+            n_a: 100,
+            n_b: 50,
+            co_count: 3,
+            promoted: true,
+        };
+        chunker.len = 1;
+        let mut links = [AssocLink::default(); 4];
+        // Chunker path: from = 0 (chunk 0), to = 1 (no chunk -> fallback).
+        links[0] = AssocLink { from: 0, to: 7, strength: 0.5 };
+        // Fallback path for both ends: 80 + (5 % 240) -> 80 + (9 % 240).
+        links[1] = AssocLink { from: 5, to: 9, strength: 0.3 };
+        // Sub-threshold strength (0.1 < 0.20) must NOT sprout.
+        links[2] = AssocLink { from: 11, to: 13, strength: 0.1 };
+
+        // Chunker path: src = 80 + ((100*7 + 50) % 240) = 110, dst = 80 + (7 % 240) = 87.
+        let sprouted = apply_dmn_synaptogenesis(&arena, &mut slabs, &chunker, &links, 3, 4);
+        assert_eq!(sprouted, 2, "only the two high-salience links may sprout");
+        // Locate the sprouted physical bridges directly (test-only O(capacity)
+        // scan; `rewire_synapses` returns None precisely when a pair exists).
+        let find_edge = |slabs: &SynapseSlabAllocator, src: u32, dst: u32| -> Option<u32> {
+            for s in 0..slabs.capacity {
+                if slabs.alive[s] && slabs.sources[s] == src && slabs.targets[s] == dst {
+                    return Some(s as u32);
+                }
+            }
+            None
+        };
+        let s_chunk = find_edge(&slabs, 110, 87).expect("chunker-path bridge must exist");
+        assert_eq!(slabs.weights[s_chunk as usize], 0.45);
+        let s_fb = find_edge(&slabs, 85, 89).expect("fallback-path bridge must exist");
+        assert_eq!(slabs.weights[s_fb as usize], 0.45);
+
+        // Set semantics: re-running the same links sprouts nothing (no duplicates).
+        let sprouted2 = apply_dmn_synaptogenesis(&arena, &mut slabs, &chunker, &links, 3, 4);
+        assert_eq!(sprouted2, 0, "rewire set semantics must prevent duplicate edges");
+    }
 
     /// Collect an intrusive chain (out or in) into a sorted `Vec` for exact
     /// set comparison; asserts every visited slot is alive (zero orphans).

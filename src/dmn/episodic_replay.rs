@@ -6,7 +6,9 @@
 //! (`consolidate_replay_into_rules`) that feeds replay support into the
 //! CLARION RER `RuleTable` without ever mutating external evidence.
 
-use crate::cognition::epistemic_bridge::RuleTable;
+use crate::arena::neuron_arena::NeuronArena;
+use crate::arena::synapse_slab::SynapseSlabAllocator;
+use crate::cognition::epistemic_bridge::{FeatureChunker, RuleTable};
 
 /// Maximum nodes recorded per episode.
 pub const TRACE_NODES: usize = 8;
@@ -150,6 +152,52 @@ pub struct AssocLink {
     pub from: u32,
     pub to: u32,
     pub strength: f32,
+}
+
+/// Phase 11 Step 2A — DMN-guided synaptogenesis: turn high-salience
+/// transitive `AssocLink`s discovered during quiet/sleep DMN replay into
+/// **real new physical synapses** inside the associative region (anchor
+/// range `80..320`) via set-semantics `rewire_synapses` (duplicate
+/// `(src, dst)` pairs are never created). Zero heap allocation; returns
+/// the number of sprouted bridges (capped at `max_sprouts`).
+pub fn apply_dmn_synaptogenesis(
+    arena: &NeuronArena,
+    slabs: &mut SynapseSlabAllocator,
+    chunker: &FeatureChunker,
+    links: &[AssocLink],
+    n_links: usize,
+    max_sprouts: usize,
+) -> usize {
+    let mut sprouted = 0;
+    for i in 0..n_links.min(links.len()) {
+        if sprouted >= max_sprouts {
+            break;
+        }
+        if links[i].strength < 0.20 {
+            continue;
+        }
+        // Map the abstract link endpoints onto active associative anchor
+        // neurons: prefer the lived FeatureChunker co-activation hash, else
+        // a deterministic modulo fallback into the 80..320 anchor range.
+        let src = match chunker.get(links[i].from as u16) {
+            Some(ch_a) if ch_a.co_count > 0 => {
+                80 + ((ch_a.n_a.wrapping_mul(7).wrapping_add(ch_a.n_b)) % 240)
+            }
+            _ => 80 + (links[i].from % 240),
+        };
+        let dst = match chunker.get(links[i].to as u16) {
+            Some(ch_b) if ch_b.co_count > 0 => {
+                80 + ((ch_b.n_b.wrapping_mul(11).wrapping_add(ch_b.n_a)) % 240)
+            }
+            _ => 80 + (links[i].to % 240),
+        };
+        if src != dst && arena.is_active(src) && arena.is_active(dst) {
+            if slabs.rewire_synapses(src, dst, 0.45, 1_500).is_some() {
+                sprouted += 1;
+            }
+        }
+    }
+    sprouted
 }
 
 /// DMN replay step: merge past events sharing a common intermediate node and

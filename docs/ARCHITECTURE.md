@@ -128,6 +128,11 @@ src/
 - Spike propagation, eligibility accumulation (`first_in` walk), metaplasticity raising and multiplicative scaling (`first_out` walk) traverse these chains in O(degree) instead of scanning all slots; daemon fan-out per spike is capped by `MAX_FAN_OUT = 16`.
 - Lists are maintained on `add_synapse`/`free_slot` (via `link_slot`/`unlink_slot`), rebuilt by `rebuild_free_slots_and_count`, and checkpoint loaders must construct with the exact saved capacity (`CheckpointError::CapacityMismatch`).
 
+### Live Synaptogenesis & Synaptic Pruning (`src/arena/synapse_slab.rs`, `src/dmn/episodic_replay.rs`, Phase 11 Step 2A)
+- **Pacemaker-safe pruning (`prune_weak_plastic_synapses(&arena, threshold)`):** frees weak unused synapses ($|w| < \text{threshold}$) back to the fixed `free_slots` stack, but never severs an outgoing synapse sourced from an `EndogenousPacemaker` seed (`arena.is_pacemaker(sources[s])` — Boundary 3: the endogenous rhythm is guaranteed forever). The daemon calls it with `0.08` during quiet-window sleep consolidation and with `0.05` on `N_CONSOLIDATE` and in the trainer's quiet-window replay block.
+- **DMN-guided synaptogenesis (`apply_dmn_synaptogenesis`, zero heap):** high-salience transitive `AssocLink`s ($\text{strength} \ge 0.20$) discovered during DMN replay are turned into **real new physical synapses** ($w = 0.45$, delay $1\,500\,\mu s$) between active associative anchor neurons in `80..320` — endpoints are mapped through the lived `FeatureChunker` co-activation hash when available, else a deterministic modulo fallback. Set-semantics `rewire_synapses` prevents duplicate `(src, dst)` edges; at most 4 bridges sprout per call.
+- **Telemetry:** the `daemon.jsonl` heartbeat now carries `"alive_synapses":<usize>` (`slabs.alive_count`), making structural turnover directly observable.
+
 ---
 
 ## 3. Three-Class `EventQueue` Design (`src/runtime/event_queue.rs`)

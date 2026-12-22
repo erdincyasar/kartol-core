@@ -53,6 +53,8 @@ Each line written via `BufWriter` contains (sample from calibrated 12 s live bur
 {"t_ms":3002,"governor_state":"Healthy","throttle":1.00,"cpu":0.039,"ram":0.222,"firing_hz":1.61,"raw_inotify":89,"coalesced":41,"overflows":0,"action":"N_EXPLORE","llm_summon_requests":0,"active_neurons":384,"mean_weight":3.012}
 ```
 
+Phase 11 Step 2A appends `"alive_synapses":<usize>` (`slabs.alive_count`) to every heartbeat line — a flat JSON integer, so the `tests/daemon_phase2.rs` number parser stays intact. It makes the live synaptic turnover observable: pacemaker-safe `prune_weak_plastic_synapses` (quiet-window sleep at $|w| < 0.08$, `N_CONSOLIDATE` at $|w| < 0.05$) retires weak unused synapses while DMN-replay-driven `apply_dmn_synaptogenesis` sprouts up to 4 new physical bridges (set semantics, no duplicate edges) between co-active associative assemblies.
+
 ---
 
 ## 4. Verified Phase 2 Integration & Storm Tests
