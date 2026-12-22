@@ -456,7 +456,6 @@ const DMN_REPLAY_CURIOSITY_GAIN: f32 = 0.08;
 struct ActiveSynapseRing {
     buf: [u32; 8],
     len: usize,
-    head: usize,
 }
 
 impl ActiveSynapseRing {
@@ -464,29 +463,32 @@ impl ActiveSynapseRing {
         Self {
             buf: [0; 8],
             len: 0,
-            head: 0,
         }
     }
 
-    /// Record a synapse that just transmitted a spike. Skips an immediate
-    /// duplicate of the most recent entry; overwrites the oldest slot when
-    /// full (O(1), zero heap).
+    /// Record a synapse that just transmitted a spike with true LRU recency
+    /// refresh: if already present, moves it to the newest slot so re-firing
+    /// synapses are never evicted as "oldest"; otherwise appends or shifts out
+    /// slot 0 when full (bounded 8-slot stack array, O(1), zero heap).
     fn record(&mut self, syn_id: u32) {
-        // Skip if this synapse is already tracked in the ring: a synapse that
-        // fires repeatedly within the same window must not occupy multiple
-        // slots. O(8) scan over the live region, zero heap.
         let n = self.len.min(8);
         for i in 0..n {
             if self.buf[i] == syn_id {
+                for j in i..(n - 1) {
+                    self.buf[j] = self.buf[j + 1];
+                }
+                self.buf[n - 1] = syn_id;
                 return;
             }
         }
-        if self.len < 8 {
-            self.buf[self.len] = syn_id;
-            self.len += 1;
+        if n < 8 {
+            self.buf[n] = syn_id;
+            self.len = n + 1;
         } else {
-            self.buf[self.head] = syn_id;
-            self.head = (self.head + 1) % 8;
+            for j in 0..7 {
+                self.buf[j] = self.buf[j + 1];
+            }
+            self.buf[7] = syn_id;
         }
     }
 
@@ -494,10 +496,7 @@ impl ActiveSynapseRing {
     /// first) into `out`; returns the count. Zero heap.
     fn snapshot(&self, out: &mut [u32; 8]) -> usize {
         let n = self.len.min(8);
-        let start = if self.len < 8 { 0 } else { self.head };
-        for i in 0..n {
-            out[i] = self.buf[(start + i) % 8];
-        }
+        out[..n].copy_from_slice(&self.buf[..n]);
         n
     }
 
@@ -1157,10 +1156,13 @@ fn main() -> io::Result<()> {
                         let sdr = pop_encoder.encode_ngram_flyhash(&v.evidence_summary);
                         let top = PopulationEncoder::project_to_snn_top_k(&sdr);
                         let fb_drive = 4.0 + 4.0 * v.confidence.clamp(0.0, 1.0);
-                        for &n in top.iter().take(4) {
+                        // 5 ms staggered Control volley on 0..62 so distinct
+                        // sensory-echo spikes never coalesce away and form clean
+                        // causal pairs inside FeatureChunker's 500 ms window.
+                        for (k, &n) in top.iter().take(4).enumerate() {
                             let _ = queue.push(Event {
-                                t_us: now_us,
-                                class: EventClass::Telemetry,
+                                t_us: now_us + (k as u64) * 5_000,
+                                class: EventClass::Control,
                                 source: EventSource::Internal,
                                 neuron: n % 62,
                                 drive: fb_drive,
@@ -1325,10 +1327,14 @@ fn main() -> io::Result<()> {
                 if bus.prefilter(z, 1.2) {
                     bus.dopamine = (bus.dopamine + 0.08).min(1.0);
                 }
-                if ev.source == EventSource::External && ev.neuron < 64 {
-                    // Remember the last external sensory neuron as the wiring
-                    // anchor for any young neuron spawned by neurogenesis.
-                    last_sensory_neuron = ev.neuron;
+                let is_external_sensory = ev.source == EventSource::External && ev.neuron < 64;
+                let is_internal_sensory_echo = ev.source == EventSource::Internal && ev.neuron < 62;
+                if is_external_sensory || is_internal_sensory_echo {
+                    if is_external_sensory {
+                        // Remember the last external sensory neuron as the wiring
+                        // anchor for any young neuron spawned by neurogenesis.
+                        last_sensory_neuron = ev.neuron;
+                    }
                     if let Some(fid) = chunker.observe_sensory_spike(ev.neuron, ev.t_us, 500_000, 2)
                     {
                         if let Some(prev_fid) = last_promoted_feat {
@@ -1368,15 +1374,14 @@ fn main() -> io::Result<()> {
                                         btsp.apply_plateau(&mut slabs, sig.prediction_error, &astro) as u64;
                                 }
                                 // Phase 10 Step 2B: real causal episodic trace — record
-                                // the lived FeatureChunker chain (2 or 3 nodes of real
-                                // FeatureIds < MAX_FEATURES) instead of fabricated
-                                // neuron-id neighbors, so sleep replay consolidates
-                                // genuine transitive experiences.
+                                // the lived FeatureChunker chain (exact 2 or 3 nodes of
+                                // real FeatureIds < MAX_FEATURES, no duplicate mid-node)
+                                // instead of fabricated neuron-id neighbors, so sleep
+                                // replay consolidates genuine transitive experiences.
                                 let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
                                 if let Some(p2) = prev2_promoted_feat {
                                     if p2 != prev_fid && p2 != fid {
                                         tr.push_node(p2 as u32);
-                                        tr.push_node(prev_fid as u32);
                                     }
                                 }
                                 tr.push_node(prev_fid as u32);
@@ -2405,21 +2410,31 @@ mod tests {
     #[test]
     fn active_synapse_ring_tracks_recent_causal_synapses_not_slot_zero() {
         // Phase 10 Step 2B: the ring must remember the synapses that actually
-        // transmitted spikes (42, 99, 17, 205 — the duplicate 99 is skipped),
-        // never the hardcoded first-4 slots [0, 1, 2, 3].
+        // transmitted spikes in true LRU recency order (duplicate 99 moves to
+        // newest rather than aging out), never hardcoded [0, 1, 2, 3].
         let mut ring = ActiveSynapseRing::new();
         for id in [42u32, 99, 17, 99, 205] {
             ring.record(id);
         }
         let mut slabs = SynapseSlabAllocator::new(256);
-        for id in [42u32, 99, 17, 205] {
+        for id in [42u32, 99, 17, 205, 10, 11, 12, 13, 14, 15] {
             slabs.alive[id as usize] = true;
             slabs.sources[id as usize] = 7;
         }
         let mut out = [0u32; 8];
         let n = ring.snapshot_alive(&slabs, &mut out);
-        assert_eq!(&out[..n], &[42, 99, 17, 205]);
+        assert_eq!(&out[..n], &[42, 17, 99, 205]);
         assert_ne!(&out[..n], &[0, 1, 2, 3]);
+
+        // Full-ring LRU refresh: fill 8 slots, re-fire the oldest (42), then
+        // push one more (15) — 42 must survive at the recent tail while 17 is evicted.
+        for id in [10u32, 11, 12, 13] {
+            ring.record(id);
+        }
+        ring.record(42); // refresh oldest slot
+        ring.record(15); // evicts 17, NOT 42
+        let n2 = ring.snapshot_alive(&slabs, &mut out);
+        assert_eq!(&out[..n2], &[99, 205, 10, 11, 12, 13, 42, 15]);
     }
 
     #[test]

@@ -76,9 +76,11 @@ Full autonomous mode:
 
 > **Organ-to-SNN experiential feedback & embodied `N_EXPLORE` (Phase 10 Step 3A):** every completed LLM turn with a
 > non-empty `evidence_summary` is re-encoded through the daemon's own `PopulationEncoder`; the Top-4 projected
-> neurons (`n % 62`, confidence-scaled drive `4.0..8.0`) are pushed back into the SNN as `EventSource::Internal`
-> telemetry spikes so STDP, `FeatureChunker`, and `EpisodicBuffer` learn from the organ's discoveries — internal
-> sourcing keeps `ContingencyTracker` from misattributing Kartol's own findings as external human/object events.
+> neurons (`n % 62`, confidence-scaled drive `4.0..8.0`, 5 ms staggered `EventClass::Control` volley) are pushed
+> back into the SNN as `EventSource::Internal` sensory-echo spikes. The sensory-feature gate admits both external
+> sensory spikes (`0..64`) and internal sensory-echo spikes (`0..62`) so STDP, `FeatureChunker`, `RuleTable`, and
+> `EpisodicBuffer` genuinely learn from the organ's discoveries while `last_sensory_neuron` and `ContingencyTracker`
+> remain strictly external-only (preventing self-echo from being misattributed as an external human/object event).
 > Endogenous turns also close their own STC credit loop immediately on verdict (`Supported` positive, `Refuted`
 > negative delayed credit); human-initiated summons still wait for the human reply via `pending_vocal_tag`.
 > Meanwhile `ActionCore::N_EXPLORE` acts directly on the neural body: one discrete internal probe into the

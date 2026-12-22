@@ -592,13 +592,13 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                                         );
                                     }
                                     // Phase 10 Step 2B: real causal episodic trace —
-                                    // lived FeatureChunker chain (2 or 3 nodes of real
-                                    // FeatureIds < MAX_FEATURES), daemon-identical.
+                                    // lived FeatureChunker chain (exact 2 or 3 nodes of
+                                    // real FeatureIds < MAX_FEATURES, no duplicate mid-node),
+                                    // daemon-identical.
                                     let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
                                     if let Some(p2) = prev2_promoted_feat {
                                         if p2 != prev_fid && p2 != fid {
                                             tr.push_node(p2 as u32);
-                                            tr.push_node(prev_fid as u32);
                                         }
                                     }
                                     tr.push_node(prev_fid as u32);
