@@ -697,7 +697,11 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                                 let post = slabs.targets[s];
                                 stdp.accumulate_eligibility(&mut slabs, post, release * 0.15);
                             }
-                            let post_drive = release * slabs.weights[s] * 10.0;
+                            // Phase 12 Step 1A: Dale's Law signed E/I propagation —
+                            // GABAergic interneurons (id % 5 == 4) deliver negative
+                            // post-synaptic current; stored weights stay >= 0.0.
+                            let sign = if arena.is_inhibitory(ev.neuron) { -0.60 } else { 1.0 };
+                            let post_drive = sign * release * slabs.weights[s] * 10.0;
                             let _ = queue.push(Event {
                                 t_us: ev.t_us + slabs.delays_us[s] as u64,
                                 class: EventClass::Control,

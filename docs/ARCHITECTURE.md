@@ -133,6 +133,10 @@ src/
 - **DMN-guided synaptogenesis (`apply_dmn_synaptogenesis`, zero heap):** high-salience transitive `AssocLink`s ($\text{strength} \ge 0.20$) discovered during DMN replay are turned into **real new physical synapses** ($w = 0.45$, delay $1\,500\,\mu s$) between active associative anchor neurons in `80..320` — endpoints are mapped through the lived `FeatureChunker` co-activation hash when available, else a deterministic modulo fallback. Set-semantics `rewire_synapses` prevents duplicate `(src, dst)` edges; at most 4 bridges sprout per call.
 - **Telemetry:** the `daemon.jsonl` heartbeat now carries `"alive_synapses":<usize>` (`slabs.alive_count`), making structural turnover directly observable.
 
+### Dale's Law E/I Microcircuit & NMDA Working Memory (`src/arena/neuron_arena.rs`, `src/neuron/ed_alif.rs`, Phase 12 Step 1A)
+- **80/20 GABAergic split:** `NeuronArena::is_inhibitory(id)` deterministically marks non-pacemaker associative neurons at `id >= 80` with `id % 5 == 4` (~20%) as inhibitory interneurons. Stored `weights[s] >= 0.0` are conductance magnitudes; the sign lives at propagation time — `kartol-daemon.rs` / `kartol-train.rs` compute `sign = -0.60` for inhibitory sources, else `+1.0`, giving `post_drive = sign * release * w * 10.0`. `DentateGate::filter` is linear, so negative currents pass through signed and the `< 80 Hz` epileptic safety is untouched.
+- **Reversal clamp & NMDA trace:** inside `EventDrivenAlif::on_event`, inhibitory drive ($\le 0$) is clamped at the biological reversal floor `v = v.max(-1.5)`; excitatory associative neurons receive a bounded NMDA carry-over `nmda_gain * min(s_trace, 2.5)` (`nmda_gain = 0.10`) with the slow `s_trace` window `tau_nmda_ms = 180 ms` (the 20 ms `tau_s_ms` stays reserved for STDP traces). Cell assemblies therefore reverberate for hundreds of milliseconds across inter-event gaps with zero background current (Boundary 3 intact) and no `KRTLCHK2` format change.
+
 ---
 
 ## 3. Three-Class `EventQueue` Design (`src/runtime/event_queue.rs`)

@@ -241,6 +241,21 @@ impl NeuronArena {
         Self::bit_get(&self.pacemaker_mask, id as usize)
     }
 
+    /// Phase 12 Step 1A — Deterministic 80/20 Dale's Law split in the
+    /// associative cortex: non-pacemaker associative neurons at `id >= 80`
+    /// with `id % 5 == 4` (~20%) act as GABAergic inhibitory interneurons
+    /// (signed negative outgoing current; stored `weights[s] >= 0.0`
+    /// represent conductance magnitude).
+    #[inline]
+    pub fn is_inhibitory(&self, id: u32) -> bool {
+        let i = id as usize;
+        i >= 80
+            && i < NEURON_CAPACITY
+            && self.region_id[i] == REGION_ASSOCIATIVE
+            && !self.is_pacemaker(id)
+            && (id % 5 == 4)
+    }
+
     /// Rebuild `free` list and `active_count` directly from `active_mask`
     /// after checkpoint restore (zero heap allocation).
     pub fn rebuild_free_list_and_count(&mut self) {

@@ -152,6 +152,34 @@ exponential integration (Boundary 3 — no fixed $\Delta t = 1\,\text{ms}$ stepp
   `kartol-daemon.rs` and `kartol-train.rs`; the periodic `tick_count % 8` housekeeping now relaxes
   metaplasticity with $e_{ij} = 0.0$ instead of randomly inflating weights.
 
+### 4.7 80/20 Dale's Law E/I Lateral Inhibition & NMDA `s_trace` Working Memory (Phase 12 Step 1A — Implemented)
+
+The main `NeuronArena` grows from a purely excitatory wave-blur into an E/I-balanced cortical
+microcircuit with lateral competition and multi-hundred-millisecond reverberating working memory,
+with **zero change to the `KRTLCHK2` binary format**.
+
+- **Deterministic Dale's Law split (`NeuronArena::is_inhibitory`):** non-pacemaker associative
+  neurons at $\text{id} \ge 80$ with $\text{id} \bmod 5 = 4$ ($\approx 20\%$) are GABAergic inhibitory
+  interneurons. Stored conductances stay $w_s \ge 0.0$ — inhibition is a *sign at propagation time*,
+  not a negative weight:
+  $$\text{sign} = \begin{cases} -0.60 & \text{if } \text{is\_inhibitory}(i) \\ +1.0 & \text{otherwise} \end{cases}, \qquad I_{\text{post}} = \text{sign} \cdot r \cdot w_s \cdot 10.0$$
+  where $r$ is the Tsodyks-Markram release. `DentateGate::filter` is linear ($I \cdot g$, $g \in [0,1]$),
+  so negative (inhibitory) currents pass through signed and the epileptic $< 80\,\text{Hz}$ safety stays intact.
+- **Reversal-potential floor:** inhibitory drive ($I_{\text{drive}} \le 0$) is applied directly and the
+  membrane is clamped at the biological reversal potential:
+  $$v \leftarrow \max(v,\; -1.5)$$
+  so inhibition can never drive $v$ to $-\infty$.
+- **NMDA slow working-memory trace (`s_trace`, $\tau_{\text{NMDA}} = 180\,\text{ms}$):** the hitherto unused
+  `arena.s_trace` array is now a bounded NMDA-like conductance with its own slow window (the $20\,\text{ms}$
+  $\tau_s$ window stays reserved for the causal STDP traces). On every event arrival:
+  $$s_i \leftarrow s_i \cdot e^{-\Delta t_{\text{ms}} / 180}, \qquad \text{carry}_i = g_{\text{NMDA}} \cdot \min(s_i,\; 2.5), \quad g_{\text{NMDA}} = 0.10$$
+  and for **excitatory associative** neurons ($\text{region} = \text{ASSOC} \wedge \neg\,\text{is\_inhibitory}$) with
+  $I_{\text{drive}} > 0$ the carry-over is added to the membrane:
+  $$v = v_{\text{rest}} + (v_i - v_{\text{rest}})\, e^{-\Delta t_{\text{ms}} / \tau_v} + I_{\text{drive}} + \text{carry}_i$$
+  `s_trace` is stamped $+1.0$ on each somatic spike, so cell assemblies hold recent context across
+  inter-event gaps. **Boundary 3 preserved:** the trace only decays exponentially *on event arrival* —
+  zero background current when no events arrive.
+
 ---
 
 ## 5. $O(1)$ Hawkes Intensity & Welford Surprise Pre-Filter (`src/modulator/bus.rs`)
