@@ -122,6 +122,36 @@ bridge in one shot. Zero heap allocation: the eligibility trace lives in the exi
   $e_s \leftarrow 0.25 \cdot e_s$. The daemon counts remodeled synapses per plateau as the `btsp_updates`
   heartbeat field of `daemon.jsonl`.
 
+### 4.6 True Temporal Causal STDP — Analytic `pre_trace` / `post_trace` (Phase 11 Step 1B — Implemented)
+
+Instead of blindly passing a hardcoded $e_{ij} = 2.0$ on every presynaptic spike, the pre-allocated
+`arena.pre_trace` / `arena.post_trace` arrays carry genuine temporal causality with **analytic**
+exponential integration (Boundary 3 — no fixed $\Delta t = 1\,\text{ms}$ stepping).
+
+- **Trace stamping & decay (`EventDrivenAlif::on_event`, `tau_s = 20\,\text{ms}`):** with the already-computed
+  $e_s = e^{-\Delta t_{\text{ms}} / \tau_s}$,
+  $$\text{pre\_trace}_i \leftarrow \text{pre\_trace}_i \cdot e_s, \qquad \text{post\_trace}_i \leftarrow \text{post\_trace}_i \cdot e_s$$
+  plus $+1.0$ on each somatic spike (both traces are written back on the refractory path too).
+- **Analytic readback (`decayed_pre_trace` / `decayed_post_trace`):** for a neuron last active at
+  $t_{\text{last}}$ (never fired: $t_{\text{last}} = u64::\text{MAX} \Rightarrow 0.0$):
+  $$\text{pre\_trace}_i(t) = \text{pre\_trace}_i \cdot e^{-\Delta t_{\text{ms}} / \tau_{\text{stdp}}}, \qquad \tau_{\text{stdp}} = 20\,\text{ms}$$
+- **Causal STDP (`ThreeFactorStdp::on_spike_causal_stdp`):** gated on $\text{dopamine} > 0.15$ and a mature
+  spiking neuron; zero heap, $O(\text{in\_degree} + \text{out\_degree})$ via the Step 1A intrusive
+  `first_in` / `first_out` adjacency lists (each walk capped at 16 steps):
+  - **LTP over incoming synapses** ($s \in \text{first\_in}[j]$, $i = \text{source}(s)$): if the decayed
+    $\text{pre\_trace}_i(t_j) > 0.02$ (i.e. $i$ fired shortly **before** $j$), then
+    $$e_{ij}^{\text{LTP}} = \min(2.2 \cdot \text{pre\_trace}_i,\; 3.0) > 0$$
+    applied through `apply_astrocyte_gated` with the presynaptic gate $g_i$.
+  - **Anti-causal LTD over outgoing synapses** ($s \in \text{first\_out}[i]$, $j = \text{target}(s)$): skipping
+    synchronous spikes ($t_{\text{spike}}(j) = t_i$), if the decayed $\text{post\_trace}_j(t_i) > 0.05$
+    ($j$ fired shortly **before** $i$), then
+    $$e_{ij}^{\text{LTD}} = -\min(0.45 \cdot \text{post\_trace}_j,\; 1.0) < 0$$
+    applied through `apply_astrocyte_gated` with the spiking neuron's gate $g_i$. The bound is deliberately
+    gentle so causal bursts still net-potentiate.
+- **Daemon / trainer wiring:** the blind `e_{ij} = 2.0` propagation update was removed from both
+  `kartol-daemon.rs` and `kartol-train.rs`; the periodic `tick_count % 8` housekeeping now relaxes
+  metaplasticity with $e_{ij} = 0.0$ instead of randomly inflating weights.
+
 ---
 
 ## 5. $O(1)$ Hawkes Intensity & Welford Surprise Pre-Filter (`src/modulator/bus.rs`)

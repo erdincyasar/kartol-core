@@ -1429,6 +1429,18 @@ fn main() -> io::Result<()> {
                     // Phase 7B: stamp the slow eligibility trace on every synapse
                     // driven by this mature pre-synaptic spike (tau = 3 s).
                     btsp.mark_presynaptic_spike(&mut slabs, ev.neuron, 0.5);
+                    // Phase 11 Step 1B: true temporal causal STDP — potentiate
+                    // causal incoming synapses (LTP) and depress anti-causal
+                    // outgoing ones (LTD) via decayed pre/post traces.
+                    stdp.on_spike_causal_stdp(
+                        &arena,
+                        &mut slabs,
+                        &astro,
+                        ev.neuron,
+                        ev.t_us,
+                        bus.dopamine,
+                        bus.noradrenaline,
+                    );
                     // Phase 11 Step 1A: walk the intrusive outgoing adjacency
                     // chain in O(degree), capped at MAX_FAN_OUT to prevent runaway.
                     let mut fan = 0usize;
@@ -1454,20 +1466,9 @@ fn main() -> io::Result<()> {
                             neuron: slabs.targets[s],
                             drive: post_drive,
                         });
-                        if bus.dopamine > 0.15 {
-                            // Phase 7A: 4th-factor astrocyte gating — the pre-synaptic
-                            // neuron's gate scales plasticity down for consistently
-                            // active neurons (catastrophic-forgetting protection).
-                            stdp.apply_astrocyte_gated(
-                                &mut slabs,
-                                s as u32,
-                                20.0,
-                                bus.dopamine,
-                                bus.noradrenaline,
-                                2.0,
-                                astro.plasticity_gate(ev.neuron),
-                            );
-                        }
+                        // Phase 11 Step 1B: the blind `e_ij = 2.0` propagation-time
+                        // potentiation was removed — weight changes now come from
+                        // the temporal causal STDP update above (LTP/LTD).
                         fan += 1;
                     }
                 }
@@ -1486,13 +1487,16 @@ fn main() -> io::Result<()> {
             let syn_idx = (tick_count as usize) % slabs.capacity;
             if slabs.alive[syn_idx] {
                 let gate = astro.plasticity_gate(slabs.sources[syn_idx]);
+                // Phase 11 Step 1B: background housekeeping ticks only relax the
+                // metaplasticity lock (`e_ij = 0.0` => no blind weight inflation);
+                // real weight changes come from temporal causal STDP.
                 stdp.apply_astrocyte_gated(
                     &mut slabs,
                     syn_idx as u32,
                     20.0,
                     bus.dopamine,
                     bus.noradrenaline,
-                    1.0,
+                    0.0,
                     gate,
                 );
             }

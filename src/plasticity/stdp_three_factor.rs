@@ -21,6 +21,7 @@
 
 use crate::arena::neuron_arena::{NeuronArena, REGION_ASSOCIATIVE};
 use crate::arena::synapse_slab::{SynapseSlabAllocator, SYNAPSE_NONE};
+use crate::neuron::ed_alif::EventDrivenAlif;
 
 /// Mean-metaplasticity gate for neurogenesis (spec: > 0.75).
 pub const MU_NEUROGENESIS_GATE: f32 = 0.75;
@@ -181,6 +182,88 @@ impl ThreeFactorStdp {
         slabs.metaplasticity[s] = mu * (-(dt_ms / self.tau_mu_ms)).exp();
     }
 
+    /// True temporal causal STDP (Phase 11 Step 1B): invoked when
+    /// `spiked_neuron` fires at `t_us`. Walks the intrusive adjacency chains
+    /// from Step 1A in O(in_degree + out_degree), zero heap:
+    ///   1. **Postsynaptic LTP** over incoming synapses (`first_in`): each
+    ///      presynaptic partner with a decayed `pre_trace > 0.02` potentiates
+    ///      the synapse with `e_ij = min(2.2 * pre_trace, 3.0) > 0` (pre
+    ///      before post => causal potentiation).
+    ///   2. **Presynaptic anti-causal LTD** over outgoing synapses (`first_out`):
+    ///      each postsynaptic partner that fired *earlier* (not synchronously)
+    ///      with a decayed `post_trace > 0.05` depresses the synapse with
+    ///      `e_ij = -min(0.45 * post_trace, 1.0) < 0` (post before pre =>
+    ///      anti-causal depression, bounded gently so causal bursts still
+    ///      net-potentiate cleanly).
+    /// Gated by `dopamine > 0.15` and presynaptic maturity.
+    pub fn on_spike_causal_stdp(
+        &self,
+        arena: &NeuronArena,
+        slabs: &mut SynapseSlabAllocator,
+        astro: &AstrocyteGate,
+        spiked_neuron: u32,
+        t_us: u64,
+        dopamine: f32,
+        noradrenaline: f32,
+    ) {
+        if dopamine <= 0.15 || !arena.is_mature(spiked_neuron) {
+            return;
+        }
+
+        // 1) Postsynaptic LTP over incoming synapses (capped at 16 steps).
+        let mut s_cur = slabs.first_in[spiked_neuron as usize];
+        let mut fan = 0usize;
+        while s_cur != SYNAPSE_NONE && fan < 16 {
+            let s = s_cur as usize;
+            s_cur = slabs.next_in[s];
+            if slabs.alive[s] {
+                let pre = slabs.sources[s];
+                let pre_tr = EventDrivenAlif::decayed_pre_trace(arena, pre, t_us, 20.0);
+                if pre_tr > 0.02 {
+                    let e_ltp = (2.2 * pre_tr).min(3.0);
+                    self.apply_astrocyte_gated(
+                        slabs,
+                        s as u32,
+                        20.0,
+                        dopamine,
+                        noradrenaline,
+                        e_ltp,
+                        astro.plasticity_gate(pre),
+                    );
+                }
+            }
+            fan += 1;
+        }
+
+        // 2) Presynaptic anti-causal LTD over outgoing synapses (capped at 16).
+        let mut s_cur = slabs.first_out[spiked_neuron as usize];
+        let mut fan = 0usize;
+        while s_cur != SYNAPSE_NONE && fan < 16 {
+            let s = s_cur as usize;
+            s_cur = slabs.next_out[s];
+            if slabs.alive[s] {
+                let post = slabs.targets[s];
+                // A synchronous spike is not anti-causal — skip it.
+                if arena.t_spike[post as usize] != t_us {
+                    let post_tr = EventDrivenAlif::decayed_post_trace(arena, post, t_us, 20.0);
+                    if post_tr > 0.05 {
+                        let e_ltd = -(0.45 * post_tr).min(1.0);
+                        self.apply_astrocyte_gated(
+                            slabs,
+                            s as u32,
+                            20.0,
+                            dopamine,
+                            noradrenaline,
+                            e_ltd,
+                            astro.plasticity_gate(spiked_neuron),
+                        );
+                    }
+                }
+            }
+            fan += 1;
+        }
+    }
+
     /// Accumulate eligibility on all synapses targeting `post` (used by the
     /// silent-synapse path: young neurons only accumulate eligibility).
     /// Phase 11 Step 1A: walks the intrusive incoming chain in O(degree).
@@ -309,7 +392,9 @@ pub fn mean_alive_metaplasticity(slabs: &SynapseSlabAllocator) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{mean_alive_metaplasticity, AstrocyteGate, ThreeFactorStdp, MAX_ASTROCYTE_NEURONS};
+    use super::{
+        mean_alive_metaplasticity, AstrocyteGate, ThreeFactorStdp, MAX_ASTROCYTE_NEURONS,
+    };
     use crate::arena::neuron_arena::NeuronArena;
     use crate::arena::synapse_slab::SynapseSlabAllocator;
 
@@ -432,5 +517,48 @@ mod tests {
         // Gated update on the mature path still builds metaplasticity.
         stdp.apply_astrocyte_gated(&mut slabs, syn, 20.0, 0.5, 0.0, 2.0, gate.plasticity_gate(3));
         assert!(mean_alive_metaplasticity(&slabs) > 0.0);
+    }
+
+    #[test]
+    fn causal_pre_before_post_potentiates_while_post_before_pre_depresses() {
+        let stdp = ThreeFactorStdp::default();
+        let astro = AstrocyteGate::new();
+        let mut arena = NeuronArena::new(64);
+        let a = arena.spawn_neuron(1, true, false).expect("spawn A");
+        let b = arena.spawn_neuron(1, true, false).expect("spawn B");
+
+        let mut slabs = SynapseSlabAllocator::new(64);
+        let s_ab = slabs.add_synapse(a, b, 2.0, 0).expect("A->B synapse");
+        let s_ba = slabs.add_synapse(b, a, 2.0, 0).expect("B->A synapse");
+
+        // Fire A at t = 1_000 us (stamp its traces exactly like on_event does).
+        arena.t_spike[a as usize] = 1_000;
+        arena.t_last[a as usize] = 1_000;
+        arena.pre_trace[a as usize] = 1.0;
+        arena.post_trace[a as usize] = 1.0;
+        stdp.on_spike_causal_stdp(&arena, &mut slabs, &astro, a, 1_000, 0.8, 0.0);
+        // B has never fired: no causal evidence yet, weights untouched.
+        assert!((slabs.weights[s_ab as usize] - 2.0).abs() < f32::EPSILON);
+        assert!((slabs.weights[s_ba as usize] - 2.0).abs() < f32::EPSILON);
+
+        // Fire B at t = 8_000 us (+7 ms causal gap after A).
+        arena.t_spike[b as usize] = 8_000;
+        arena.t_last[b as usize] = 8_000;
+        arena.pre_trace[b as usize] = 1.0;
+        arena.post_trace[b as usize] = 1.0;
+        stdp.on_spike_causal_stdp(&arena, &mut slabs, &astro, b, 8_000, 0.8, 0.0);
+
+        // A fired BEFORE B on the A->B path => causal LTP potentiation.
+        assert!(
+            slabs.weights[s_ab as usize] > 2.0,
+            "causal pre-before-post must potentiate (got {})",
+            slabs.weights[s_ab as usize]
+        );
+        // B fired AFTER A on the B->A path => anti-causal LTD depression.
+        assert!(
+            slabs.weights[s_ba as usize] < 2.0,
+            "anti-causal post-before-pre must depress (got {})",
+            slabs.weights[s_ba as usize]
+        );
     }
 }

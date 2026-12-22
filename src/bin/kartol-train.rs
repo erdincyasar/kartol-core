@@ -674,6 +674,18 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                     }
                     if arena.is_mature(ev.neuron) {
                         btsp.mark_presynaptic_spike(&mut slabs, ev.neuron, 0.5);
+                        // Phase 11 Step 1B: true temporal causal STDP — potentiate
+                        // causal incoming synapses (LTP) and depress anti-causal
+                        // outgoing ones (LTD) via decayed pre/post traces.
+                        stdp.on_spike_causal_stdp(
+                            &arena,
+                            &mut slabs,
+                            &astro,
+                            ev.neuron,
+                            ev.t_us,
+                            bus.dopamine,
+                            bus.noradrenaline,
+                        );
                         // Phase 11 Step 1A: walk the intrusive outgoing adjacency
                         // chain in O(degree), capped at MAX_FAN_OUT.
                         let mut fan = 0usize;
@@ -693,17 +705,9 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                                 neuron: slabs.targets[s],
                                 drive: post_drive,
                             });
-                            if bus.dopamine > 0.15 {
-                                stdp.apply_astrocyte_gated(
-                                    &mut slabs,
-                                    s as u32,
-                                    20.0,
-                                    bus.dopamine,
-                                    bus.noradrenaline,
-                                    2.0,
-                                    astro.plasticity_gate(ev.neuron),
-                                );
-                            }
+                            // Phase 11 Step 1B: the blind `e_ij = 2.0` propagation-time
+                            // potentiation was removed — weight changes now come from
+                            // the temporal causal STDP update above (LTP/LTD).
                             fan += 1;
                         }
                     }

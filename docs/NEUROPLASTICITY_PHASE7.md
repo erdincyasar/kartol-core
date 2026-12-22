@@ -116,6 +116,33 @@ fired.
 
 ---
 
+## Phase 11 Step 1B — True Temporal Causal STDP (analytic `pre_trace` / `post_trace`)
+
+The blind `e_ij = 2.0` update fired on every presynaptic spike propagated in the daemon and trainer loops.
+Phase 11 Step 1B replaces it with genuine temporal causality:
+
+- **Traces:** `EventDrivenAlif::on_event` analytically decays and stamps the pre-allocated
+  `arena.pre_trace` / `arena.post_trace` arrays with $\tau_s = 20\,\text{ms}$ and adds $+1.0$ on each spike
+  (the dead `arena.s_trace[i] = arena.s_trace[i];` self-assignment was removed).
+- **Causal rule (`ThreeFactorStdp::on_spike_causal_stdp`):** when a mature neuron spikes with
+  $\text{dopamine} > 0.15$:
+  - **`pre` before `post` ⇒ LTP:** incoming synapses (`first_in[post]`, zero-heap intrusive list,
+    cap 16) potentiate with $e_{ij}^{\text{LTP}} = \min(2.2 \cdot \text{pre\_trace}_{\text{pre}}, 3.0) > 0$
+    when the analytically decayed presynaptic trace exceeds $0.02$.
+  - **`post` before `pre` ⇒ anti-causal LTD:** outgoing synapses (`first_out[pre]`, cap 16) depress with
+    $e_{ij}^{\text{LTD}} = -\min(0.45 \cdot \text{post\_trace}_{\text{post}}, 1.0) < 0$ when the decayed
+    postsynaptic trace exceeds $0.05$ and the postsynaptic spike is not synchronous. The bound is gentle
+    so causal bursts still net-potentiate.
+  - Both branches route through `apply_astrocyte_gated` (three-factor + astrocyte gate + metaplasticity),
+    keeping the $O(\text{degree})$ zero-heap guarantees of Step 1A intact.
+- **Housekeeping:** daemon `tick_count % 8` background ticks now use $e_{ij} = 0.0$ (relaxing
+  metaplasticity only) instead of randomly inflating weights.
+
+Unit test: `causal_pre_before_post_potentiates_while_post_before_pre_depresses`
+(`src/plasticity/stdp_three_factor.rs`) — reciprocal synapses $A \leftrightarrow B$ at $w_0 = 2.0$;
+$A$ fires at $1\,\text{ms}$, $B$ at $8\,\text{ms}$ ($+7\,\text{ms}$ causal gap): asserts
+$w(A{\to}B) > 2.0$ (LTP) and $w(B{\to}A) < 2.0$ (anti-causal LTD).
+
 ## Phase 7C — Verification (`tests/plasticity_phase7.rs`, `0f6f470`)
 
 Deterministic, **offline** A/B proof suite — no `llama-server`, no GPU VRAM; each test runs on the pure-Rust zero-heap core in milliseconds.

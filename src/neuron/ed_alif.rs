@@ -79,6 +79,10 @@ impl EventDrivenAlif {
         let es = (-(dt_ms / self.tau_s_ms)).exp();
         let s = arena.s_trace[i] * es;
         arena.s_trace[i] = s;
+        // Phase 11 Step 1B: analytic decay of the causal STDP traces over the
+        // same exponential window (tau_s_ms = 20 ms, standard biological STDP).
+        let mut pre_tr = arena.pre_trace[i] * es;
+        let mut post_tr = arena.post_trace[i] * es;
         // Tsodyks-Markram resource recovery: x = 1 - (1 - x) * exp(-dt/tau_rec)
         let er = (-(dt_ms / self.tau_rec_ms)).exp();
         let x = 1.0 - (1.0 - arena.x_resource[i]) * er;
@@ -91,6 +95,8 @@ impl EventDrivenAlif {
             arena.v[i] = v;
             arena.theta[i] = theta;
             arena.s_trace[i] = s;
+            arena.pre_trace[i] = pre_tr;
+            arena.post_trace[i] = post_tr;
             arena.update_sigma(id, false, self.sigma_alpha);
             return None;
         }
@@ -110,11 +116,15 @@ impl EventDrivenAlif {
             arena.t_spike[i] = t_us;
             arena.spike_count[i] += 1;
             arena.s_trace[i] = s + 1.0;
+            // Phase 11 Step 1B: stamp BOTH causal STDP traces on a spike.
+            pre_tr += 1.0;
+            post_tr += 1.0;
         }
 
         arena.v[i] = v;
         arena.theta[i] = theta;
-        arena.s_trace[i] = arena.s_trace[i];
+        arena.pre_trace[i] = pre_tr;
+        arena.post_trace[i] = post_tr;
         arena.update_sigma(id, spiked, self.sigma_alpha);
 
         if spiked && arena.is_mature(id) {
@@ -122,5 +132,29 @@ impl EventDrivenAlif {
         } else {
             None
         }
+    }
+
+    /// Analytic decay of neuron `id`'s presynaptic STDP trace to `now_us`:
+    /// `pre_trace * exp(-(now - t_last) / tau_ms)` (zero heap, Boundary 3 —
+    /// no fixed `dt = 1 ms` stepping). Returns `0.0` for never-fired neurons.
+    #[inline]
+    pub fn decayed_pre_trace(arena: &NeuronArena, id: u32, now_us: u64, tau_ms: f32) -> f32 {
+        if arena.t_last[id as usize] == u64::MAX {
+            return 0.0;
+        }
+        let dt_ms = now_us.saturating_sub(arena.t_last[id as usize]) as f32 / 1000.0;
+        arena.pre_trace[id as usize] * (-(dt_ms / tau_ms)).exp()
+    }
+
+    /// Analytic decay of neuron `id`'s postsynaptic STDP trace to `now_us`:
+    /// `post_trace * exp(-(now - t_last) / tau_ms)` (zero heap, Boundary 3).
+    /// Returns `0.0` for never-fired neurons.
+    #[inline]
+    pub fn decayed_post_trace(arena: &NeuronArena, id: u32, now_us: u64, tau_ms: f32) -> f32 {
+        if arena.t_last[id as usize] == u64::MAX {
+            return 0.0;
+        }
+        let dt_ms = now_us.saturating_sub(arena.t_last[id as usize]) as f32 / 1000.0;
+        arena.post_trace[id as usize] * (-(dt_ms / tau_ms)).exp()
     }
 }
