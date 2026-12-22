@@ -15,7 +15,7 @@
 //! `if/else` action overrides, and zero changes to the `KRTLCHK2` binary
 //! format.
 
-use crate::arena::synapse_slab::SynapseSlabAllocator;
+use crate::arena::synapse_slab::{SynapseSlabAllocator, SYNAPSE_NONE};
 use crate::plasticity::stdp_three_factor::AstrocyteGate;
 
 /// Slow eligibility trace decay time constant (ms).
@@ -75,15 +75,19 @@ impl BtspRule {
     /// Stamp a slow eligibility trace on every alive synapse sourced from `pre`.
     ///
     /// The trace saturates at [`BTSP_ELI_MAX`] so repeated spikes cannot grow
-    /// the trace without bound.
+    /// the trace without bound. Phase 11 Step 1A: walks the intrusive
+    /// outgoing chain in O(degree) instead of scanning `0..capacity`.
     pub fn mark_presynaptic_spike(
         &self,
         slabs: &mut SynapseSlabAllocator,
         pre: u32,
         strength: f32,
     ) {
-        for s in 0..slabs.capacity {
-            if slabs.alive[s] && slabs.sources[s] == pre {
+        let mut s_cur = slabs.first_out[pre as usize];
+        while s_cur != SYNAPSE_NONE {
+            let s = s_cur as usize;
+            s_cur = slabs.next_out[s];
+            if slabs.alive[s] {
                 slabs.eligibility[s] = (slabs.eligibility[s] + strength).min(BTSP_ELI_MAX);
             }
         }

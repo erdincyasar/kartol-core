@@ -29,7 +29,7 @@ use kartol_core::action::ActionSelection;
 use kartol_core::arena::neuron_arena::{
     NeuronArena, REGION_ACTION, REGION_ASSOCIATIVE, REGION_HOMEOSTATIC, REGION_SENSORY,
 };
-use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
+use kartol_core::arena::synapse_slab::{SynapseSlabAllocator, DEFAULT_SYNAPSE_CAPACITY, SYNAPSE_NONE};
 use kartol_core::cognition::{
     ContingencyTracker, EpistemicPredictionEngine, FeatureChunker, PopulationEncoder, RuleStatus,
     RuleTable, SensoryLexicon, SynapticTagRing, DEFAULT_SDR_ACTIVE_BITS, TOP_K_SPIKES,
@@ -75,6 +75,10 @@ const ITEM_DECAY_MS: f32 = 20.0;
 /// (desktop idle) or neuron `63` (`SOCIAL_CHANNEL`, reserved strictly for
 /// human/room social contingency).
 const SENSORY_PROJECTION_BOUND: u32 = 62;
+
+/// Phase 11 Step 1A: maximum outgoing fan-out propagated per mature spike
+/// while walking the intrusive `first_out` / `next_out` adjacency chain.
+const MAX_FAN_OUT: usize = 16;
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -455,7 +459,7 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
 
     // Pre-allocated substrate (all construction happens here, cold path).
     let mut arena = NeuronArena::new(512);
-    let mut slabs = SynapseSlabAllocator::new(2048);
+    let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
     let mut bus = NeuromodulatorBus::default();
     let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
     let mut queue = EventQueue::new(8192);
@@ -670,37 +674,37 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                     }
                     if arena.is_mature(ev.neuron) {
                         btsp.mark_presynaptic_spike(&mut slabs, ev.neuron, 0.5);
+                        // Phase 11 Step 1A: walk the intrusive outgoing adjacency
+                        // chain in O(degree), capped at MAX_FAN_OUT.
                         let mut fan = 0usize;
-                        for s in 0..slabs.capacity {
-                            if slabs.alive[s] && slabs.sources[s] == ev.neuron {
-                                if !arena.is_mature(slabs.targets[s]) {
-                                    let post = slabs.targets[s];
-                                    stdp.accumulate_eligibility(&mut slabs, post, release * 0.15);
-                                }
-                                let post_drive = release * slabs.weights[s] * 10.0;
-                                let _ = queue.push(Event {
-                                    t_us: ev.t_us + slabs.delays_us[s] as u64,
-                                    class: EventClass::Control,
-                                    source: EventSource::Internal,
-                                    neuron: slabs.targets[s],
-                                    drive: post_drive,
-                                });
-                                if bus.dopamine > 0.15 {
-                                    stdp.apply_astrocyte_gated(
-                                        &mut slabs,
-                                        s as u32,
-                                        20.0,
-                                        bus.dopamine,
-                                        bus.noradrenaline,
-                                        2.0,
-                                        astro.plasticity_gate(ev.neuron),
-                                    );
-                                }
-                                fan += 1;
-                                if fan >= 4 {
-                                    break;
-                                }
+                        let mut s_cur = slabs.first_out[ev.neuron as usize];
+                        while s_cur != SYNAPSE_NONE && fan < MAX_FAN_OUT {
+                            let s = s_cur as usize;
+                            s_cur = slabs.next_out[s];
+                            if !arena.is_mature(slabs.targets[s]) {
+                                let post = slabs.targets[s];
+                                stdp.accumulate_eligibility(&mut slabs, post, release * 0.15);
                             }
+                            let post_drive = release * slabs.weights[s] * 10.0;
+                            let _ = queue.push(Event {
+                                t_us: ev.t_us + slabs.delays_us[s] as u64,
+                                class: EventClass::Control,
+                                source: EventSource::Internal,
+                                neuron: slabs.targets[s],
+                                drive: post_drive,
+                            });
+                            if bus.dopamine > 0.15 {
+                                stdp.apply_astrocyte_gated(
+                                    &mut slabs,
+                                    s as u32,
+                                    20.0,
+                                    bus.dopamine,
+                                    bus.noradrenaline,
+                                    2.0,
+                                    astro.plasticity_gate(ev.neuron),
+                                );
+                            }
+                            fan += 1;
                         }
                     }
                 }
@@ -937,7 +941,7 @@ mod tests {
 
         // Reload into a fresh substrate exactly like `kartol-daemon --resume`.
         let mut arena = NeuronArena::new(512);
-        let mut slabs = SynapseSlabAllocator::new(2048);
+        let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
         let mut bus = NeuromodulatorBus::default();
         let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
         let mut contingency = ContingencyTracker::new();

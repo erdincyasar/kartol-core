@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kartol_core::action::basal_ganglia::{ActionCore, ActionSelection};
 use kartol_core::arena::neuron_arena::{NeuronArena, REGION_ASSOCIATIVE, REGION_SENSORY};
-use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
+use kartol_core::arena::synapse_slab::{SynapseSlabAllocator, DEFAULT_SYNAPSE_CAPACITY};
 use kartol_core::cognition::contingency::{ActionKind, ContingencyTracker, SensoryLexicon};
 use kartol_core::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagRing};
 use kartol_core::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};
@@ -385,9 +385,9 @@ fn test_daemon_krtlchk2_resume_preserves_cognition() {
         .expect("checkpoint başlığı okunamadı");
     assert_eq!(&head, b"KRTLCHK2", "checkpoint v2 sihirli baytları taşımalı");
 
-    // 3. Dosyayı doğrudan yükle (daemon 2048 slab kapasitesiyle açar).
+    // 3. Dosyayı doğrudan yükle (daemon DEFAULT_SYNAPSE_CAPACITY=16384 slab kapasitesiyle açar).
     let mut arena = NeuronArena::new(512);
-    let mut slabs = SynapseSlabAllocator::new(2048);
+    let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
     let mut bus = NeuromodulatorBus::default();
     let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
     let (mut c2, mut l2, mut ch2, mut r2, mut t2, mut a2) = (

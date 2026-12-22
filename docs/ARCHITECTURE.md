@@ -66,7 +66,7 @@ src/
 ├── lib.rs                        # Public module exports & top-level re-exports
 ├── arena/
 │   ├── neuron_arena.rs           # NeuronArena (SoA, 65,536 cap, default partition_size=512), FreeList
-│   └── synapse_slab.rs           # SynapseSlabAllocator (SLAB_SIZE=32, u32 targets, add/prune/rewire)
+│   └── synapse_slab.rs           # SynapseSlabAllocator (default 16,384 slots, u32 targets, intrusive first_out/next_out + first_in/next_in adjacency, add/prune/rewire — Phase 11 Step 1A)
 ├── neuron/
 │   └── ed_alif.rs                # EventDrivenAlif + Tsodyks-Markram STD + regional sigma homeostasis
 ├── gate/
@@ -122,6 +122,11 @@ src/
 - `REGION_ASSOCIATIVE = 1` — Associative / DMN ($\sigma_{\text{target}} = 0.98$)
 - `REGION_HOMEOSTATIC = 2` ($\sigma_{\text{target}} = 0.70$)
 - `REGION_ACTION = 3` ($\sigma_{\text{target}} = 0.70$)
+
+### Zero-Heap Synapse Adjacency Graph (`src/arena/synapse_slab.rs`, Phase 11 Step 1A)
+- `SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY)` pre-allocates a `16_384`-slot connectome plus four intrusive linked-list arrays — `first_out`/`next_out` (outgoing, indexed by source neuron) and `first_in`/`next_in` (incoming, indexed by target neuron) — each `u32` with the `SYNAPSE_NONE = u32::MAX` sentinel. No heap allocation ever occurs inside simulation loops.
+- Spike propagation, eligibility accumulation (`first_in` walk), metaplasticity raising and multiplicative scaling (`first_out` walk) traverse these chains in O(degree) instead of scanning all slots; daemon fan-out per spike is capped by `MAX_FAN_OUT = 16`.
+- Lists are maintained on `add_synapse`/`free_slot` (via `link_slot`/`unlink_slot`), rebuilt by `rebuild_free_slots_and_count`, and checkpoint loaders must construct with the exact saved capacity (`CheckpointError::CapacityMismatch`).
 
 ---
 

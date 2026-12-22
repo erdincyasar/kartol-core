@@ -21,7 +21,7 @@ This document is the binding reference for all coding agents and human contribut
 8. **Hardware & Dependency Hygiene:** Target CPU is AMD Ryzen 7 7735HS (Zen 3+, **AVX2 only — NO AVX-512**). Never add unverified crates or hardware-incompatible SIMD dependencies. Phase 1A has **no GPU/CUDA dependency**; `GpuWorkerController` (`src/runtime/mod.rs`) is a child-process isolation trait only.
 
 ## 3. Hard Runtime Rules
-- **Zero Heap Allocation in Simulation Loops:** All neuron (`NEURON_CAPACITY = 65_536`) and synapse (`SLAB_SIZE = 32`) pools, `EventQueue`, and `EpisodicBuffer` (`4096`) are pre-allocated at construction. `malloc`/`free` or dynamic `Vec` growth inside hot simulation loops is forbidden.
+- **Zero Heap Allocation in Simulation Loops:** All neuron (`NEURON_CAPACITY = 65_536`) and synapse (`DEFAULT_SYNAPSE_CAPACITY = 16_384`) pools, `EventQueue`, and `EpisodicBuffer` (`4096`) are pre-allocated at construction. `malloc`/`free` or dynamic `Vec` growth inside hot simulation loops is forbidden. Synapse adjacency uses the zero-heap intrusive graph (`first_out`/`next_out`, `first_in`/`next_in`, `SYNAPSE_NONE = u32::MAX` sentinel) — walk chains, never scan all slots.
 - **32-bit Synapse Addressing:** Synapse `sources` and `targets` in `SynapseSlabAllocator` must be `u32` (`u16` is forbidden).
 - **3-Class Event Queue:** `EventClass::Control` and `EventClass::Reward` are lossless; only `EventClass::Telemetry` is coalesced within `COALESCE_WINDOW_US = 50_000` (50 ms) per neuron.
 - **No Fixed `dt = 1 ms` Stepping:** `EventDrivenAlif::on_event` uses analytic exponential integration over event gaps.
@@ -29,7 +29,7 @@ This document is the binding reference for all coding agents and human contribut
 ## 4. Module Map (`src/`)
 | Module | File(s) | Responsibility |
 |---|---|---|
-| `arena` | `src/arena/neuron_arena.rs`, `synapse_slab.rs` | Cache-aware SoA `NeuronArena` (default `partition_size = 512`), bitset lifecycle, 32-slot `SynapseSlabAllocator` |
+| `arena` | `src/arena/neuron_arena.rs`, `synapse_slab.rs` | Cache-aware SoA `NeuronArena` (default `partition_size = 512`), bitset lifecycle, `SynapseSlabAllocator` (16,384 slots) with zero-heap intrusive outgoing/incoming adjacency (`first_out`/`next_out`, `first_in`/`next_in`) |
 | `neuron` | `src/neuron/ed_alif.rs` | `EventDrivenAlif` + Tsodyks-Markram STD + regional $\sigma$ homeostasis |
 | `gate` | `src/gate/dentate_gate.rs` | Feed-forward `DentateGate` seizure barrier (decoupled from serotonin) |
 | `pacemaker` | `src/pacemaker/endogenous.rs` | `EndogenousPacemaker` (discrete `Internal` SO + spindle waves) |

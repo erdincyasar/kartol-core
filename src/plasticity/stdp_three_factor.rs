@@ -20,7 +20,7 @@
 //! contribution threshold is exceeded, otherwise it is despawned.
 
 use crate::arena::neuron_arena::{NeuronArena, REGION_ASSOCIATIVE};
-use crate::arena::synapse_slab::SynapseSlabAllocator;
+use crate::arena::synapse_slab::{SynapseSlabAllocator, SYNAPSE_NONE};
 
 /// Mean-metaplasticity gate for neurogenesis (spec: > 0.75).
 pub const MU_NEUROGENESIS_GATE: f32 = 0.75;
@@ -183,23 +183,31 @@ impl ThreeFactorStdp {
 
     /// Accumulate eligibility on all synapses targeting `post` (used by the
     /// silent-synapse path: young neurons only accumulate eligibility).
+    /// Phase 11 Step 1A: walks the intrusive incoming chain in O(degree).
     pub fn accumulate_eligibility(
         &self,
         slabs: &mut SynapseSlabAllocator,
         post: u32,
         amount: f32,
     ) {
-        for s in 0..slabs.capacity {
-            if slabs.alive[s] && slabs.targets[s] == post {
+        let mut s_cur = slabs.first_in[post as usize];
+        while s_cur != SYNAPSE_NONE {
+            let s = s_cur as usize;
+            s_cur = slabs.next_in[s];
+            if slabs.alive[s] {
                 slabs.eligibility[s] += amount;
             }
         }
     }
 
     /// Raise the metaplasticity lock on synapses sourced from `pre`.
+    /// Phase 11 Step 1A: walks the intrusive outgoing chain in O(degree).
     pub fn raise_metaplasticity(&self, slabs: &mut SynapseSlabAllocator, pre: u32, mu: f32) {
-        for s in 0..slabs.capacity {
-            if slabs.alive[s] && slabs.sources[s] == pre {
+        let mut s_cur = slabs.first_out[pre as usize];
+        while s_cur != SYNAPSE_NONE {
+            let s = s_cur as usize;
+            s_cur = slabs.next_out[s];
+            if slabs.alive[s] {
                 slabs.metaplasticity[s] = mu.max(slabs.metaplasticity[s]);
             }
         }
@@ -243,7 +251,8 @@ impl ThreeFactorStdp {
 /// whenever an active neuron's outgoing synaptic weight sum exceeds
 /// `target_sum`, all of its outgoing weights are scaled proportionally
 /// (`target_sum / sum`), preserving relative weight ratios without saturation.
-/// Zero heap allocation. Returns the number of neurons scaled.
+/// Zero heap allocation. Phase 11 Step 1A: both passes walk the intrusive
+/// outgoing chain in O(degree). Returns the number of neurons scaled.
 pub fn apply_multiplicative_scaling(
     arena: &NeuronArena,
     slabs: &mut SynapseSlabAllocator,
@@ -255,15 +264,21 @@ pub fn apply_multiplicative_scaling(
     let mut scaled_neurons = 0usize;
     arena.for_each_active(&mut |pre| {
         let mut sum = 0.0f32;
-        for s in 0..slabs.capacity {
-            if slabs.alive[s] && slabs.sources[s] == pre {
+        let mut s_cur = slabs.first_out[pre as usize];
+        while s_cur != SYNAPSE_NONE {
+            let s = s_cur as usize;
+            s_cur = slabs.next_out[s];
+            if slabs.alive[s] {
                 sum += slabs.weights[s];
             }
         }
         if sum > target_sum {
             let factor = target_sum / sum;
-            for s in 0..slabs.capacity {
-                if slabs.alive[s] && slabs.sources[s] == pre {
+            let mut s_cur = slabs.first_out[pre as usize];
+            while s_cur != SYNAPSE_NONE {
+                let s = s_cur as usize;
+                s_cur = slabs.next_out[s];
+                if slabs.alive[s] {
                     slabs.weights[s] *= factor;
                 }
             }

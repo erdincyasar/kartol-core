@@ -14,7 +14,7 @@
 
 use kartol_core::action::basal_ganglia::ActionSelection;
 use kartol_core::arena::neuron_arena::NeuronArena;
-use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
+use kartol_core::arena::synapse_slab::{SynapseSlabAllocator, DEFAULT_SYNAPSE_CAPACITY};
 use kartol_core::cognition::contingency::{ContingencyTracker, SensoryLexicon};
 use kartol_core::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagRing};
 use kartol_core::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};
@@ -89,7 +89,7 @@ fn synthetic_curriculum_learns_and_persists() {
 
     // Load the checkpoint into completely fresh cognitive state.
     let mut arena = NeuronArena::new(512);
-    let mut slabs = SynapseSlabAllocator::new(2048);
+    let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
     let mut bus = NeuromodulatorBus::default();
     let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
     let mut contingency = ContingencyTracker::default();
@@ -164,7 +164,7 @@ fn resume_from_checkpoint_loads() {
 
     // The updated checkpoint still loads.
     let mut arena = NeuronArena::new(512);
-    let mut slabs = SynapseSlabAllocator::new(2048);
+    let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
     let mut bus = NeuromodulatorBus::default();
     let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
     let mut contingency = ContingencyTracker::default();

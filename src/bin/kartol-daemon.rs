@@ -16,7 +16,7 @@ use kartol_core::action::{ActionCore, ActionSelection};
 use kartol_core::arena::neuron_arena::{
     NeuronArena, REGION_ACTION, REGION_ASSOCIATIVE, REGION_HOMEOSTATIC, REGION_SENSORY,
 };
-use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
+use kartol_core::arena::synapse_slab::{SynapseSlabAllocator, DEFAULT_SYNAPSE_CAPACITY, SYNAPSE_NONE};
 use kartol_core::bridge::{
     sanitize_room_utterance, LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, PolicyConfig,
     ToolPolicy, VerdictKind,
@@ -395,24 +395,28 @@ fn preserve_curiosity_while_busy(
 /// sensory + 1 outgoing associative edges from the neurogenesis trigger)
 /// would stay alive forever, leaking slab slots and wiring dead endpoints
 /// over long uptimes. Clears the live state of every slot incident to
-/// `neuron`, rebuilds the free-slot stack when anything was cleared, and
-/// returns the number of reclaimed slots.
+/// `neuron` and returns each slot to the `free_slots` stack via
+/// [`SynapseSlabAllocator::remove_synapse`], which also unlinks it from the
+/// intrusive adjacency chains (Phase 11 Step 1A), and returns the number
+/// of reclaimed slots.
 fn reclaim_neuron_synapses(slabs: &mut SynapseSlabAllocator, neuron: u32) -> usize {
     let mut reclaimed = 0usize;
     for s in 0..slabs.capacity {
         if slabs.alive[s] && (slabs.sources[s] == neuron || slabs.targets[s] == neuron) {
-            slabs.alive[s] = false;
             slabs.weights[s] = 0.0;
             slabs.eligibility[s] = 0.0;
             slabs.metaplasticity[s] = 0.0;
+            slabs.remove_synapse(s);
             reclaimed += 1;
         }
     }
-    if reclaimed > 0 {
-        slabs.rebuild_free_slots_and_count();
-    }
     reclaimed
 }
+
+/// Phase 11 Step 1A: maximum outgoing fan-out propagated per mature spike.
+/// Caps runaway propagation while walking the intrusive `first_out` /
+/// `next_out` adjacency chain in O(degree).
+const MAX_FAN_OUT: usize = 16;
 
 /// Event window (microseconds) for pending epistemic expectations swept by
 /// [`EpistemicPredictionEngine::step`].
@@ -603,7 +607,7 @@ fn main() -> io::Result<()> {
 
     // Pre-allocated cognitive core topology (zero heap in hot loop).
     let mut arena = NeuronArena::new(512);
-    let mut slabs = SynapseSlabAllocator::new(2048);
+    let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
     let mut alif = EventDrivenAlif::default();
     alif.tau_theta_ms = 2_000.0; // steady adaptation for continuous operation
     let mut gate = DentateGate::default();
@@ -1425,46 +1429,46 @@ fn main() -> io::Result<()> {
                     // Phase 7B: stamp the slow eligibility trace on every synapse
                     // driven by this mature pre-synaptic spike (tau = 3 s).
                     btsp.mark_presynaptic_spike(&mut slabs, ev.neuron, 0.5);
+                    // Phase 11 Step 1A: walk the intrusive outgoing adjacency
+                    // chain in O(degree), capped at MAX_FAN_OUT to prevent runaway.
                     let mut fan = 0usize;
-                    for s in 0..slabs.capacity {
-                        if slabs.alive[s] && slabs.sources[s] == ev.neuron {
-                            // Phase 10 Step 2B: causal STC credit — remember that
-                            // this synapse actually transmitted a spike.
-                            active_syns.record(s as u32);
-                            // Silent-synapse eligibility: pre-synaptic activity onto
-                            // a young (immature) post-neuron charges its eligibility
-                            // tag instead of driving it.
-                            if !arena.is_mature(slabs.targets[s]) {
-                                let post = slabs.targets[s];
-                                stdp.accumulate_eligibility(&mut slabs, post, release * 0.15);
-                            }
-                            let post_drive = release * slabs.weights[s] * 10.0;
-                            let _ = queue.push(Event {
-                                t_us: ev.t_us + slabs.delays_us[s] as u64,
-                                class: EventClass::Control,
-                                source: EventSource::Internal,
-                                neuron: slabs.targets[s],
-                                drive: post_drive,
-                            });
-                            if bus.dopamine > 0.15 {
-                                // Phase 7A: 4th-factor astrocyte gating — the pre-synaptic
-                                // neuron's gate scales plasticity down for consistently
-                                // active neurons (catastrophic-forgetting protection).
-                                stdp.apply_astrocyte_gated(
-                                    &mut slabs,
-                                    s as u32,
-                                    20.0,
-                                    bus.dopamine,
-                                    bus.noradrenaline,
-                                    2.0,
-                                    astro.plasticity_gate(ev.neuron),
-                                );
-                            }
-                            fan += 1;
-                            if fan >= 4 {
-                                break;
-                            }
+                    let mut s_cur = slabs.first_out[ev.neuron as usize];
+                    while s_cur != SYNAPSE_NONE && fan < MAX_FAN_OUT {
+                        let s = s_cur as usize;
+                        s_cur = slabs.next_out[s];
+                        // Phase 10 Step 2B: causal STC credit — remember that
+                        // this synapse actually transmitted a spike.
+                        active_syns.record(s as u32);
+                        // Silent-synapse eligibility: pre-synaptic activity onto
+                        // a young (immature) post-neuron charges its eligibility
+                        // tag instead of driving it.
+                        if !arena.is_mature(slabs.targets[s]) {
+                            let post = slabs.targets[s];
+                            stdp.accumulate_eligibility(&mut slabs, post, release * 0.15);
                         }
+                        let post_drive = release * slabs.weights[s] * 10.0;
+                        let _ = queue.push(Event {
+                            t_us: ev.t_us + slabs.delays_us[s] as u64,
+                            class: EventClass::Control,
+                            source: EventSource::Internal,
+                            neuron: slabs.targets[s],
+                            drive: post_drive,
+                        });
+                        if bus.dopamine > 0.15 {
+                            // Phase 7A: 4th-factor astrocyte gating — the pre-synaptic
+                            // neuron's gate scales plasticity down for consistently
+                            // active neurons (catastrophic-forgetting protection).
+                            stdp.apply_astrocyte_gated(
+                                &mut slabs,
+                                s as u32,
+                                20.0,
+                                bus.dopamine,
+                                bus.noradrenaline,
+                                2.0,
+                                astro.plasticity_gate(ev.neuron),
+                            );
+                        }
+                        fan += 1;
                     }
                 }
             }
@@ -1952,6 +1956,7 @@ mod tests {
         reclaim_neuron_synapses, serotonin_exploration_noise, should_arm_social_credit_timer,
         social_timeout_expired, update_cognitive_modulators, ActiveSynapseRing, AstrocyteGate,
         mean_alive_metaplasticity, FeatureChunker, RuleTable, CURIOSITY_DECAY_IDLE,
+        DEFAULT_SYNAPSE_CAPACITY,
         DMN_REPLAY_CURIOSITY_GAIN,
         EPISTEMIC_TRANSITION_GAIN, NeuronArena, SequencePredictionOrgan, SynapseSlabAllocator,
         ThreeFactorStdp,
@@ -2173,7 +2178,7 @@ mod tests {
     #[test]
     fn neurogenesis_spawn_eligibility_mature_despawn_lifecycle() {
         let mut arena = NeuronArena::new(512);
-        let mut slabs = SynapseSlabAllocator::new(2048);
+        let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
         let stdp = ThreeFactorStdp::default();
         let mut astro = AstrocyteGate::new();
 
