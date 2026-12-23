@@ -423,7 +423,10 @@ it to `N_CONSOLIDATE` — purely through the evidence vector.
 
 ## 6F. Active Inference multi-step Expected Free Energy rollout (Phase 14 Step 1A — complete)
 
-`src/cognition/active_inference.rs` gives the organism genuine prospective
+`src/cognition/active_inference.rs` gives the organism a **zero-heap heuristic
+Expected Free Energy (EFE) approximation** (not a full probabilistic POMDP)
+with signed `[-0.20, +0.30]` policy priors preserved in Basal Ganglia
+competition (`combine_bg_evidence` in `kartol-daemon.rs`).
 agency in Karl Friston's Active Inference sense: before every periodic
 cognitive cycle the daemon runs a zero-heap 2-step internal "what-if"
 rollout over its learned world model and turns the result into a bounded,

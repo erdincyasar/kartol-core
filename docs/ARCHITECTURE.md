@@ -94,11 +94,11 @@ src/
     ├── nvml_observer.rs          # Dynamic dlopen NVML GPU VRAM/temp -> HardwareGovernor (zero-alloc sample)
     └── desktop_sensory.rs        # Phase 6: crash-isolated dlopen X11 active-window/idle transducer (no keys/pointer/pixels)
 └── persistence/                  # Phase 3.1 / Phase 5 (Implemented): Atomic binary checkpoint & crash recovery
-    └── checkpoint.rs             # KRTLCHK1 / KRTLCHK2 / KRTLCHK3 little-endian format, FNV-1a checksum, .tmp + sync_all + rename (v3 adds metacognition + astrocyte gate + epistemic engine; v1/v2/v3 loaders accept each other)
+    └── checkpoint.rs             # KRTLCHK1 / KRTLCHK2 / KRTLCHK3 / KRTLCHK4 little-endian format, FNV-1a checksum, .tmp + sync_all + rename (v3 adds metacognition + 65,536-neuron astrocyte gate + epistemic engine; v4 adds neurogenesis queue, curiosity/cooldown & optional URCHIN runtime state; v1-v4 backward compatible)
 └── regime/                       # Phase 3.2 (Implemented): Regime A <-> B child-process VRAM isolation
     └── mod.rs                    # RegimeManager, RegimeState, RegimeError (SIGTERM + wait + VRAM gate)
 └── cognition/                    # Phase 4.1 (Implemented): Inside-Out Contingency & Epistemic Bridge
-    ├── active_inference.rs       # Phase 14 Step 1A: zero-heap 2-step Expected Free Energy rollout over the RuleTable (epistemic ambiguity H_2step, policy priors clamped [-0.20, +0.30], continuous BG evidence terms only)
+    ├── active_inference.rs       # Phase 14/15: zero-heap heuristic Expected Free Energy rollout over RuleTable (confidence- & branching-aware H_2step, signed policy priors clamped [-0.20, +0.30], continuous BG evidence terms only)
     ├── contingency.rs            # Corollary discharge ContingencyTracker (Self/Object/Social-Other) + SensoryLexicon
     ├── epistemic_bridge.rs       # BECCA FeatureChunker (saturation eviction), CLARION RuleTable, STC SynapticTagRing, JSON briefing
     ├── epistemic_prediction.rs   # Phase 6 Faz 3A: zero-heap EpistemicPredictionEngine -> bounded EpistemicSignal (prediction_error/omission/uncertainty/drive) for BG D1/D2; shares the single authoritative RuleTable with epistemic_bridge/KRTLCHK2 (no duplicate rule table — rules are passed in per call)

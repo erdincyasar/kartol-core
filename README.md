@@ -97,7 +97,7 @@ flowchart LR
     COG["Inside-Out Cognition (Phase 4)<br/>ContingencyTracker (Self/Obj/Social)<br/>SensoryLexicon | FeatureChunker | RuleTable | STC"] <--> BG
     COG <--> ARENA
 
-    CHK["Atomic Persistence (KRTLCHK1/2/3)<br/>Core + Cognitive State + Full Self-Model<br/>FNV-1a + .tmp + sync_all + rename"] <--> ARENA
+    CHK["Atomic Persistence (KRTLCHK1/2/3/4)<br/>Core + Cognitive + Self-Model + Continuity<br/>FNV-1a + .tmp + sync_all + rename"] <--> ARENA
     CHK <--> COG
 
     GOV["HardwareGovernor (SafetyMachine)<br/>CPU / RAM / GPU -> metabolic_throttle<br/>(Independent of 5-HT, highest priority)"] -.-> ARENA
@@ -186,7 +186,8 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 - **Phase 11 (Implemented — Structural Synapse Graph & Self-Wiring, Complete):** zero-heap intrusive outgoing/incoming synapse adjacency lists (`first_out`/`next_out`, `first_in`/`next_in`) with `DEFAULT_SYNAPSE_CAPACITY = 16_384` and `O(degree)` wiring, true temporal causal `pre_trace`/`post_trace` STDP (causal LTP / anti-causal LTD), and live synaptogenesis & pruning (pacemaker-safe weak-synapse pruning + DMN-replay-driven sprouting into real physical bridges).
 - **Phase 12 (Implemented — Cortical Microcircuit, Complete):** deterministic 80/20 Dale's Law inhibitory interneurons for lateral E/I competition and a bounded NMDA-like slow `s_trace` working-memory conductance (`tau_nmda_ms = 180.0`) enabling reverberating cell assemblies — with zero change to the checkpoint binary format.
 - **Phase 13 (Implemented — Spinal Cord, Complete):** `REGION_ACTION 352..384` spiking motor ensembles cast bounded population votes into the Basal Ganglia evidence vector, and `REGION_HOMEOSTATIC 320..352` firing deviation becomes an interoceptive tension signal nudging `N_CONSOLIDATE` / `N_EXPLORE`.
-- **Phase 14 (Implemented — Active Inference & Metacognitive Precision, Complete):** zero-heap 2-step Expected Free Energy rollout (`src/cognition/active_inference.rs`) feeding a bounded policy prior into the Basal Ganglia, active metacognitive precision weighting (miscalibration boosts ACh/NE gain, calibration rewards serotonin calm), and the `KRTLCHK3` checkpoint format persisting the full self-model (cognition + metacognition + astrocyte gates + epistemic engine) with bidirectional v2/v3 compatibility.
+- **Phase 14 (Implemented — Active Inference & Metacognitive Precision, Complete):** zero-heap heuristic 2-step Expected Free Energy rollout (`src/cognition/active_inference.rs`) feeding a bounded signed policy prior into the Basal Ganglia, active metacognitive precision weighting (miscalibration boosts ACh/NE gain, calibration rewards serotonin calm), and the `KRTLCHK3` checkpoint format persisting the full self-model (cognition + metacognition + astrocyte gates + epistemic engine) with bidirectional v2/v3 compatibility.
+- **Phase 15 (Implemented — Core Hardening, Signed EFE & `KRTLCHK4` Continuity, Complete):** `unlink_slot` `SYNAPSE_NONE` guard, STDP double-negative anti-causal LTD fix + `w_max` clamp, `AstrocyteGate` scaled to `NEURON_CAPACITY = 65_536` (256 KiB pre-allocated, zero-heap hot loop), `DentateGate` signed GABAergic inhibition preservation, excitatory spinal-cord bridges, signed EFE priors preserved in Basal Ganglia competition + confidence/branching-aware `H_2step`, and `KRTLCHK4` full continuity (`young_neurons` neurogenesis queue, curiosity bootstrap/cooldown, optional URCHIN runtime state) across `kartol-daemon` and `kartol-train` (`178/178` Rust release tests + `16/16` Python knowledge tests + `cargo clippy --all-targets --all-features` 0 errors).
 
 ---
 
