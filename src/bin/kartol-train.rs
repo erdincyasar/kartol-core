@@ -44,6 +44,8 @@ use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::cognition::metacognitive::MetacognitiveMonitor;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::SEED_COUNT;
+#[cfg(test)]
+use kartol_core::persistence::load_checkpoint_v2;
 use kartol_core::persistence::{
     load_checkpoint_v4, save_checkpoint_v4_atomic, CognitiveStateMut, CognitiveStateRef,
     ContinuityStateMut, ContinuityStateRef, DaemonContinuityState, ExtendedCognitiveMut,
@@ -488,7 +490,6 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
     let mut t_us: u64 = 0;
     let mut resumed = false;
     let mut metacog = MetacognitiveMonitor::new();
-    let mut epistemic_engine = EpistemicPredictionEngine::new(EPISTEMIC_EVENT_WINDOW_US);
     let mut continuity = DaemonContinuityState::default();
     if let Some(p) = &args.resume {
         if p.exists() {
@@ -510,7 +511,7 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                         },
                         metacog: &mut metacog,
                         astro: &mut astro,
-                        epistemic_engine: &mut epistemic_engine,
+                        epistemic_engine: &mut epe,
                     },
                     continuity: &mut continuity,
                     urchin: None,
@@ -827,7 +828,7 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                 },
                 metacog: &metacog,
                 astro: &astro,
-                epistemic_engine: &epistemic_engine,
+                epistemic_engine: &epe,
             },
             continuity: &continuity,
             urchin: None,

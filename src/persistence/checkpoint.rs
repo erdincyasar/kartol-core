@@ -1215,7 +1215,7 @@ mod tests {
     #[test]
     fn krtlchk4_persists_neurogenesis_queue_curiosity_cooldown_and_urchin_state() {
         let mut arena = NeuronArena::new(512);
-        let slabs = SynapseSlabAllocator::new(16_384);
+        let mut slabs = SynapseSlabAllocator::new(16_384);
         let bus = NeuromodulatorBus::default();
         let dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
         let contingency = ContingencyTracker::new();
@@ -1229,7 +1229,10 @@ mod tests {
         let epistemic = EpistemicPredictionEngine::new(2_000_000);
 
         let t_us = 20_000_000u64;
+        let anchor_id = arena.spawn_neuron(100, true, false).unwrap();
         let new_id = arena.spawn_neuron(100, false, false).unwrap();
+        let syn = slabs.add_synapse(anchor_id, new_id, 0.5, 1_000).unwrap() as usize;
+        slabs.eligibility[syn] = 1.0; // above default contribution_threshold -> matures on eval
         let mut continuity = DaemonContinuityState::default();
         continuity.young_neurons[0] = (new_id, t_us + 10_000_000);
         continuity.young_count = 1;
@@ -1315,11 +1318,57 @@ mod tests {
         assert_eq!(loaded_t, t_us);
         assert_eq!(cont2, continuity);
 
+        // Resumed immature neuron stays immature until deadline, then matures via evaluate_neurogenesis.
+        let (resumed_id, resumed_deadline) = cont2.young_neurons[0];
+        assert_eq!(resumed_id, new_id);
+        assert!(arena2.is_active(resumed_id));
+        assert!(!arena2.is_mature(resumed_id));
+        let now_after_deadline = resumed_deadline;
+        assert!(now_after_deadline >= resumed_deadline);
+        let stdp = crate::plasticity::stdp_three_factor::ThreeFactorStdp::default();
+        assert!(
+            stdp.evaluate_neurogenesis(&mut arena2, &slabs2, resumed_id),
+            "resumed immature neuron with sufficient eligibility must mature"
+        );
+        assert!(arena2.is_mature(resumed_id));
+
         // URCHIN next-token prediction parity.
         let pa = urchin.step_token(5);
         let pb = urchin2.step_token(5);
         assert_eq!(pa.predicted_token, pb.predicted_token);
         assert_eq!(pa.confidence.to_bits(), pb.confidence.to_bits());
+
+        // load_checkpoint_v4 with urchin: None cleanly skips the stored URCHIN runtime state.
+        let mut cont_no_urchin = DaemonContinuityState::default();
+        assert_eq!(
+            load_checkpoint_v4(
+                &path,
+                &mut arena2,
+                &mut slabs2,
+                &mut bus2,
+                &mut dmn2,
+                ContinuityStateMut {
+                    ext: ExtendedCognitiveMut {
+                        cog: CognitiveStateMut {
+                            contingency: &mut c2,
+                            lexicon: &mut l2,
+                            chunker: &mut ch2,
+                            rules: &mut r2,
+                            tags: &mut t2,
+                            action_selection: &mut a2,
+                        },
+                        metacog: &mut m2,
+                        astro: &mut as2,
+                        epistemic_engine: &mut ep2,
+                    },
+                    continuity: &mut cont_no_urchin,
+                    urchin: None,
+                },
+            )
+            .expect("v4 loader with urchin: None must skip URCHIN state"),
+            t_us
+        );
+        assert_eq!(cont_no_urchin, continuity);
 
         // load_checkpoint_v2 and load_checkpoint_v3 both accept KRTLCHK4 cleanly.
         assert_eq!(
@@ -1366,6 +1415,96 @@ mod tests {
             t_us
         );
 
+        // load_checkpoint_v4 accepts legacy v1, v2, and v3 files cleanly,
+        // leaving DaemonContinuityState at its default.
+        let p_v1 = std::env::temp_dir().join("krtlchk4_legacy_v1.chk");
+        let p_v2 = std::env::temp_dir().join("krtlchk4_legacy_v2.chk");
+        let p_v3 = std::env::temp_dir().join("krtlchk4_legacy_v3.chk");
+        save_checkpoint_atomic(
+            &p_v1,
+            &CheckpointState {
+                t_us,
+                arena: &arena,
+                slabs: &slabs,
+                bus: &bus,
+                dmn: &dmn,
+            },
+        )
+        .expect("save legacy v1");
+        save_checkpoint_v2_atomic(
+            &p_v2,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            CognitiveStateRef {
+                contingency: &contingency,
+                lexicon: &lexicon,
+                chunker: &chunker,
+                rules: &rules,
+                tags: &tags,
+                action_selection: &action_selection,
+            },
+        )
+        .expect("save legacy v2");
+        save_checkpoint_v3_atomic(
+            &p_v3,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ExtendedCognitiveRef {
+                cog: CognitiveStateRef {
+                    contingency: &contingency,
+                    lexicon: &lexicon,
+                    chunker: &chunker,
+                    rules: &rules,
+                    tags: &tags,
+                    action_selection: &action_selection,
+                },
+                metacog: &metacog,
+                astro: &astro,
+                epistemic_engine: &epistemic,
+            },
+        )
+        .expect("save legacy v3");
+
+        for legacy in [&p_v1, &p_v2, &p_v3] {
+            let mut cont_legacy = DaemonContinuityState::default();
+            let lt = load_checkpoint_v4(
+                legacy,
+                &mut arena2,
+                &mut slabs2,
+                &mut bus2,
+                &mut dmn2,
+                ContinuityStateMut {
+                    ext: ExtendedCognitiveMut {
+                        cog: CognitiveStateMut {
+                            contingency: &mut c2,
+                            lexicon: &mut l2,
+                            chunker: &mut ch2,
+                            rules: &mut r2,
+                            tags: &mut t2,
+                            action_selection: &mut a2,
+                        },
+                        metacog: &mut m2,
+                        astro: &mut as2,
+                        epistemic_engine: &mut ep2,
+                    },
+                    continuity: &mut cont_legacy,
+                    urchin: None,
+                },
+            )
+            .expect("v4 loader must accept legacy v1/v2/v3 files");
+            assert_eq!(lt, t_us);
+            assert_eq!(cont_legacy, DaemonContinuityState::default());
+        }
+
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&p_v1);
+        let _ = fs::remove_file(&p_v2);
+        let _ = fs::remove_file(&p_v3);
     }
 }
