@@ -146,6 +146,60 @@ impl MetacognitiveMonitor {
     pub fn last_action_outcome_error(&self) -> f32 {
         self.last_action_outcome_error
     }
+
+    /// Phase 14 Step 1B: serialize the full calibration state plus the
+    /// nested [`AgentCapabilityModel`] in fixed little-endian layout
+    /// (cold path only, `KRTLCHK3` checkpoint): `bin_counts[5]`,
+    /// `bin_conf_sum[5]`, `bin_acc_sum[5]`, `brier_ema`, `total_samples`,
+    /// `last_action_outcome_error`, then the capability payload.
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for &v in self.bin_counts.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in self.bin_conf_sum.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in self.bin_acc_sum.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.brier_ema.to_le_bytes());
+        out.extend_from_slice(&self.total_samples.to_le_bytes());
+        out.extend_from_slice(&self.last_action_outcome_error.to_le_bytes());
+        self.capability.encode_binary(out);
+    }
+
+    /// Phase 14 Step 1B: deserialize from `bytes` starting at `cursor`;
+    /// `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        // Capability payload is a fixed 40 bytes (see its own codec).
+        const CAP_LEN: usize = 40;
+        const LEN: usize = CALIBRATION_BINS * 4 * 3 + 4 + 4 + 4 + CAP_LEN;
+        if *cursor + LEN > bytes.len() {
+            return Err("truncated");
+        }
+        let mut m = MetacognitiveMonitor::new();
+        for b in m.bin_counts.iter_mut() {
+            *b = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        for b in m.bin_conf_sum.iter_mut() {
+            *b = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        for b in m.bin_acc_sum.iter_mut() {
+            *b = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        m.brier_ema = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        m.total_samples = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        m.last_action_outcome_error =
+            f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        m.capability = AgentCapabilityModel::decode_binary(bytes, cursor)?;
+        Ok(m)
+    }
 }
 
 #[cfg(test)]

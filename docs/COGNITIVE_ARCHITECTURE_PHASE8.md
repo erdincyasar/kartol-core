@@ -460,6 +460,48 @@ Unit tests `efe_rollout_prefers_explore_under_epistemic_ambiguity`,
 `efe_rollout_is_zero_heap_and_under_50us_p99` (1,000 calls on a 64-rule
 table, p99 < 50 µs) lock the semantics.
 
+## 6G. Active Metacognitive Precision Weighting & `KRTLCHK3` continuity (Phase 14 Step 1B — complete)
+
+`MetacognitiveMonitor` graduates from a purely observational instrument to an
+active participant in the daemon's precision control loop — and the whole
+self-model now survives restarts.
+
+- **`apply_metacognitive_precision(&mut bus, cal)` (`src/bin/kartol-daemon.rs`).**
+  Called once per cognitive cycle immediately after
+  `update_cognitive_modulators(...)`. Gated on `cal.samples >= 4` (no
+  trusting an untrained calibration estimate). With
+  $m = \max(\text{action\_outcome\_error}, \text{ece})$:
+  - **Miscalibrated** ($m > 0.35$): the world/self model is stale —
+    $\text{boost} = (m - 0.35) \cdot 0.06$ raises acetylcholine
+    (attentional update precision for stale beliefs) and noradrenaline by
+    $0.75 \times \text{boost}$ (state-flexibility / exploration readiness),
+    both clamped to 1.0.
+  - **Well-calibrated** ($m < 0.15$): predictions match reality — serotonin
+    gains $+0.008$ calm cognitive confidence.
+- **Boundary 1 (critical):** the driver is purely cognitive —
+  prediction/outcome error only, **never** hardware CPU/RAM/GPU metrics. The
+  function is a pure, zero-heap transform of `CalibrationState` into bounded
+  modulator increments.
+- **Boundary 7:** precision enters only as continuous neuromodulator terms on
+  the shared bus; there is no `if/else` action override anywhere in the path.
+- **`KRTLCHK3` full self-model continuity (`src/persistence/checkpoint.rs`).**
+  `save_checkpoint_v3_atomic` / `load_checkpoint_v3` persist, on top of the
+  complete v2 payload, the `MetacognitiveMonitor` (including the nested
+  `AgentCapabilityModel`), the `AstrocyteGate` traces, and the
+  `EpistemicPredictionEngine`, via new zero-heap little-endian
+  `encode_binary`/`decode_binary` codecs and the
+  `ExtendedCognitiveRef<'a>` / `ExtendedCognitiveMut<'a>` bundles. The daemon
+  saves and resumes through v3, so calibration state, capability estimates,
+  astrocyte traces, and pending epistemic expectations continue seamlessly
+  across restarts. Cross-compatibility is bidirectional: the v3 loader accepts
+  `KRTLCHK1`/`KRTLCHK2` files (extensions stay default) and the v2 loader
+  accepts v3 files (full checksum validated, extension bytes ignored).
+- **Tests:** `metacognitive_miscalibration_boosts_acetylcholine_precision`
+  (miscalibration raises ACh/NE, `samples < 4` is a no-op, well-calibrated
+  raises only serotonin) and
+  `krtlchk3_persists_metacognition_astrocytes_and_stays_v2_compatible`
+  (bit-exact v3 round-trip + clean v2 backward load).
+
 ## 7. Verification
 
 Baseline invariants (`tests/phase8_baseline.rs`, Step 1A):

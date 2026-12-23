@@ -95,12 +95,12 @@ fn test_phase5_endurance_and_krtlchk2_continuity() {
     );
     assert!(chk_path.exists(), "kapanışta checkpoint dosyası oluşmadı");
 
-    // 2. İlk 8 bayt KRTLCHK2 olmalı.
+    // 2. İlk 8 bayt Phase 14'ten beri KRTLCHK3 olmalı (v2 yükleyicisi de kabul eder).
     let mut head = [0u8; 8];
     File::open(&chk_path)
         .and_then(|mut f| f.read_exact(&mut head))
         .expect("checkpoint başlığı okunamadı");
-    assert_eq!(&head, b"KRTLCHK2", "checkpoint v2 sihirli baytları taşımalı");
+    assert_eq!(&head, b"KRTLCHK3", "checkpoint v3 sihirli baytları taşımalı");
 
     // 3. Tüm JSONL heartbeat'lerinde overflows == 0 ve sağlıklı firing_hz.
     let stdout1 = String::from_utf8_lossy(&out1.stdout);

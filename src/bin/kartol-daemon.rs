@@ -22,9 +22,9 @@ use kartol_core::bridge::{
     ToolPolicy, VerdictKind,
 };
 use kartol_core::cognition::{
-    format_epistemic_packet_json, ActionKind, ContingencyTracker, EpistemicPredictionEngine,
-    evaluate_expected_free_energy, FeatureChunker, InternalStateSummary, MetacognitiveMonitor,
-    RuleStatus, RuleTable, SensoryLexicon,
+    format_epistemic_packet_json, ActionKind, CalibrationState, ContingencyTracker,
+    EpistemicPredictionEngine, evaluate_expected_free_energy, FeatureChunker,
+    InternalStateSummary, MetacognitiveMonitor, RuleStatus, RuleTable, SensoryLexicon,
     SequencePredictionOrgan, SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder,
     WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
 };
@@ -42,8 +42,8 @@ use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
 use kartol_core::persistence::{
-    fnv1a_64, load_checkpoint_v2, save_checkpoint_v2_atomic, CognitiveStateMut,
-    CognitiveStateRef,
+    fnv1a_64, load_checkpoint_v3, save_checkpoint_v3_atomic, CognitiveStateMut,
+    CognitiveStateRef, ExtendedCognitiveMut, ExtendedCognitiveRef,
 };
 use kartol_core::plasticity::btsp::BtspRule;
 use kartol_core::plasticity::stdp_three_factor::{
@@ -387,6 +387,36 @@ fn update_cognitive_modulators(
     }
 }
 
+/// Phase 14 Step 1B: active metacognitive precision weighting. The daemon's
+/// OWN self-calibration error (expected calibration error and the
+/// action-outcome EMA from `MetacognitiveMonitor`) modulates learning
+/// precision: high miscalibration raises attentional acetylcholine (update
+/// stale beliefs faster) plus noradrenaline (state-flexibility / exploration
+/// readiness); well-calibrated accuracy gently supports calm cognitive
+/// stability via serotonin.
+///
+/// BOUNDARY 1 (CRITICAL): the driver is purely cognitive — prediction/outcome
+/// error only, NEVER hardware CPU/RAM/GPU metrics. Zero heap, pure function.
+fn apply_metacognitive_precision(bus: &mut NeuromodulatorBus, cal: CalibrationState) {
+    // Wait until a minimum number of observations exists before trusting the
+    // calibration estimate.
+    if cal.samples < 4 {
+        return;
+    }
+    let miscalibration = cal.action_outcome_error.max(cal.ece);
+    if miscalibration > 0.35 {
+        // Stale world/self model: raise sensory/learning precision and
+        // network flexibility so the organism corrects faster.
+        let boost = (miscalibration - 0.35) * 0.06;
+        bus.acetylcholine = (bus.acetylcholine + boost).min(1.0);
+        bus.noradrenaline = (bus.noradrenaline + boost * 0.75).min(1.0);
+    } else if miscalibration < 0.15 {
+        // Predictions match reality: calm cognitive confidence (Boundary-1
+        // safe — strictly cognitive, never hardware-driven).
+        bus.serotonin = (bus.serotonin + 0.008).min(1.0);
+    }
+}
+
 /// Phase 8 Step 1B: serotonin-modulated exploration-noise floor for the
 /// `N_EXPLORE` evidence channel. High 5-HT (calm, verified predictability)
 /// lowers impulsive exploration; the floor stays within `[0.05, 0.40]` so
@@ -683,22 +713,39 @@ fn main() -> io::Result<()> {
     let mut t_offset_us = 0u64;
     let mut resumed = false;
 
+    // Event-driven epistemic curiosity (Phase 6 / Faz 3B): zero wall-clock
+    // `dt` growth — drive only rises from real prediction errors, omissions,
+    // and the one-time bootstrap awakening. Declared before `--resume` so the
+    // KRTLCHK3 loader can bind the restored expectations directly (Phase 14).
+    let mut epistemic_engine = EpistemicPredictionEngine::new(EPISTEMIC_EVENT_WINDOW_US);
+    // Phase 8 Step 4B: zero-heap metacognitive monitor. Purely observational:
+    // it never gates, throttles, or alters action selection, speech, or tool
+    // initiative — it only accumulates calibration telemetry on the cold path
+    // (and since Phase 14, feeds `apply_metacognitive_precision` and the
+    // KRTLCHK3 self-model checkpoint).
+    let mut metacog = MetacognitiveMonitor::new();
+
     if cfg.resume {
         if let Some(ref chk_path) = cfg.checkpoint_path {
             if chk_path.exists() {
-                match load_checkpoint_v2(
+                match load_checkpoint_v3(
                     chk_path,
                     &mut arena,
                     &mut slabs,
                     &mut bus,
                     &mut dmn,
-                    CognitiveStateMut {
-                        contingency: &mut contingency,
-                        lexicon: &mut lexicon,
-                        chunker: &mut chunker,
-                        rules: &mut rules,
-                        tags: &mut stc,
-                        action_selection: &mut action_sel,
+                    ExtendedCognitiveMut {
+                        cog: CognitiveStateMut {
+                            contingency: &mut contingency,
+                            lexicon: &mut lexicon,
+                            chunker: &mut chunker,
+                            rules: &mut rules,
+                            tags: &mut stc,
+                            action_selection: &mut action_sel,
+                        },
+                        metacog: &mut metacog,
+                        astro: &mut astro,
+                        epistemic_engine: &mut epistemic_engine,
                     },
                 ) {
                     Ok(saved_t_us) => {
@@ -936,18 +983,12 @@ fn main() -> io::Result<()> {
             "disabled (missing DISPLAY/X11)"
         }
     );
-    // Event-driven epistemic curiosity (Phase 6 / Faz 3B): zero wall-clock
-    // `dt` growth — drive only rises from real prediction errors, omissions,
-    // and the one-time bootstrap awakening.
-    let mut epistemic_engine = EpistemicPredictionEngine::new(EPISTEMIC_EVENT_WINDOW_US);
+    // Event-driven epistemic curiosity engine moved before the `--resume`
+    // block (Phase 14 Step 1B) so KRTLCHK3 can restore its expectations.
     // Phase 8 Step 2B: zero-heap 4-slot WTA global workspace + last focus
     // snapshot (kept across cycles for the JSONL heartbeat cold path).
     let mut workspace = SpikingGlobalWorkspace::new();
     let mut last_ws_focus = WorkspaceFocus::default();
-    // Phase 8 Step 4B: zero-heap metacognitive monitor. Purely observational:
-    // it never gates, throttles, or alters action selection, speech, or tool
-    // initiative — it only accumulates calibration telemetry on the cold path.
-    let mut metacog = MetacognitiveMonitor::new();
     let mut curiosity_evidence = 0.0f32;
     let mut epistemic_bootstrapped = false;
     let pop_encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
@@ -1701,6 +1742,9 @@ fn main() -> io::Result<()> {
                 external_event_this_cycle,
                 refuted_this_cycle,
             );
+            // Phase 14 Step 1B: active metacognitive precision weighting —
+            // the organism's own calibration error modulates ACh/NE/5-HT.
+            apply_metacognitive_precision(&mut bus, metacog.calibration_state());
             external_event_this_cycle = false;
             // Phase 8 Step 4B: capture the refutation flag before the reset so
             // the local action-outcome feedback below can use it.
@@ -2002,20 +2046,25 @@ fn main() -> io::Result<()> {
         // 7) Periodic atomic checkpoint (cold path, outside hot micro-ticks).
         if let Some(ref chk_path) = cfg.checkpoint_path {
             if now_us >= next_checkpoint_us {
-                if let Err(e) = save_checkpoint_v2_atomic(
+                if let Err(e) = save_checkpoint_v3_atomic(
                     chk_path,
                     now_us,
                     &arena,
                     &slabs,
                     &bus,
                     &dmn,
-                    CognitiveStateRef {
-                        contingency: &contingency,
-                        lexicon: &lexicon,
-                        chunker: &chunker,
-                        rules: &rules,
-                        tags: &stc,
-                        action_selection: &action_sel,
+                    ExtendedCognitiveRef {
+                        cog: CognitiveStateRef {
+                            contingency: &contingency,
+                            lexicon: &lexicon,
+                            chunker: &chunker,
+                            rules: &rules,
+                            tags: &stc,
+                            action_selection: &action_sel,
+                        },
+                        metacog: &metacog,
+                        astro: &astro,
+                        epistemic_engine: &epistemic_engine,
                     },
                 ) {
                     eprintln!("warn: periodic checkpoint save failed: {}", e);
@@ -2028,20 +2077,25 @@ fn main() -> io::Result<()> {
     // Final atomic checkpoint on graceful shutdown (SIGINT/SIGTERM or duration).
     if let Some(ref chk_path) = cfg.checkpoint_path {
         let final_t_us = t_offset_us + start.elapsed().as_micros() as u64;
-        save_checkpoint_v2_atomic(
+        save_checkpoint_v3_atomic(
             chk_path,
             final_t_us,
             &arena,
             &slabs,
             &bus,
             &dmn,
-            CognitiveStateRef {
-                contingency: &contingency,
-                lexicon: &lexicon,
-                chunker: &chunker,
-                rules: &rules,
-                tags: &stc,
-                action_selection: &action_sel,
+            ExtendedCognitiveRef {
+                cog: CognitiveStateRef {
+                    contingency: &contingency,
+                    lexicon: &lexicon,
+                    chunker: &chunker,
+                    rules: &rules,
+                    tags: &stc,
+                    action_selection: &action_sel,
+                },
+                metacog: &metacog,
+                astro: &astro,
+                epistemic_engine: &epistemic_engine,
             },
         )
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
@@ -2054,7 +2108,7 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        endogenous_curiosity_ready, endogenous_summon_allowed, feed_urchin_utf8_bytes,
+        apply_metacognitive_precision, endogenous_curiosity_ready, endogenous_summon_allowed, feed_urchin_utf8_bytes,
         intrinsic_curiosity_drive, peer_entered_curiosity_evidence, pick_exploration_target,
         preserve_curiosity_while_busy,
         reclaim_neuron_synapses, serotonin_exploration_noise, should_arm_social_credit_timer,
@@ -2516,6 +2570,8 @@ mod tests {
 
             // Live cognitive modulator drivers under test.
             update_cognitive_modulators(&mut bus, surprise_z, prediction_error, external, refuted);
+            // Phase 14 Step 1B precision weighting is covered by its own
+            // dedicated test below (metacognitive_miscalibration_boosts_acetylcholine_precision).
 
             // Existing daemon-side drivers stay untouched: dopamine rises on
             // prefilter-passing novelty / external events; acetylcholine rises
@@ -2675,5 +2731,75 @@ mod tests {
         let t = pick_exploration_target(&rules, &chunker, &mut cursor);
         assert_eq!(t, 64 + 33);
         assert!((64..320).contains(&t));
+    }
+
+    #[test]
+    fn metacognitive_miscalibration_boosts_acetylcholine_precision() {
+        use kartol_core::cognition::CalibrationState;
+        use kartol_core::modulator::NeuromodulatorBus;
+
+        // (a) Miscalibrated organism (ECE 0.5, action-outcome error 0.6,
+        // >= 4 samples): sensory/learning precision must rise — acetylcholine
+        // gets the full boost and noradrenaline the 0.75x companion boost.
+        let mut bus = NeuromodulatorBus::default();
+        let ach0 = bus.acetylcholine;
+        let ne0 = bus.noradrenaline;
+        let ht0 = bus.serotonin;
+        apply_metacognitive_precision(
+            &mut bus,
+            CalibrationState {
+                ece: 0.5,
+                brier_ema: 0.0,
+                action_outcome_error: 0.6,
+                samples: 10,
+            },
+        );
+        let miscal = 0.6f32.max(0.5) - 0.35; // max(action_outcome_error, ece) over threshold
+        assert!(
+            (bus.acetylcholine - ach0 - miscal * 0.06).abs() < 1e-6,
+            "acetylcholine boost wrong: {} vs expected +{}",
+            bus.acetylcholine - ach0,
+            miscal * 0.06
+        );
+        assert!(
+            (bus.noradrenaline - ne0 - miscal * 0.06 * 0.75).abs() < 1e-6,
+            "noradrenaline companion boost wrong"
+        );
+        assert_eq!(bus.serotonin, ht0, "serotonin must not move under miscalibration");
+
+        // (b) Insufficient samples (< 4): the weighting is a no-op.
+        let mut bus = NeuromodulatorBus::default();
+        apply_metacognitive_precision(
+            &mut bus,
+            CalibrationState {
+                ece: 0.9,
+                brier_ema: 0.9,
+                action_outcome_error: 0.9,
+                samples: 3,
+            },
+        );
+        assert_eq!(bus.acetylcholine, 0.0);
+        assert_eq!(bus.noradrenaline, 0.0);
+        assert_eq!(bus.serotonin, 0.0);
+
+        // (c) Well-calibrated organism (error 0.05 < 0.15): calm stability —
+        // serotonin rises while ACh/NE stay untouched.
+        let mut bus = NeuromodulatorBus::default();
+        apply_metacognitive_precision(
+            &mut bus,
+            CalibrationState {
+                ece: 0.02,
+                brier_ema: 0.02,
+                action_outcome_error: 0.05,
+                samples: 10,
+            },
+        );
+        assert!(
+            (bus.serotonin - 0.008).abs() < 1e-6,
+            "serotonin calm boost wrong: {}",
+            bus.serotonin
+        );
+        assert_eq!(bus.acetylcholine, 0.0);
+        assert_eq!(bus.noradrenaline, 0.0);
     }
 }

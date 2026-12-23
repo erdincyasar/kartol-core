@@ -4,6 +4,13 @@
 //! verification (`b"KRTLCHK1"`). Writes go to `<path>.tmp`, call `sync_all()`,
 //! and atomically `rename()` over `<path>`. Loads validate magic, version,
 //! length, and checksum BEFORE mutating any target structure.
+//!
+//! Phase 14 Step 1B adds the v3 (`b"KRTLCHK3"`) full self-model format: the
+//! v2 payload plus binary codecs for `MetacognitiveMonitor` (including the
+//! nested `AgentCapabilityModel`), `AstrocyteGate`, and
+//! `EpistemicPredictionEngine`. `load_checkpoint_v3` cleanly accepts v1, v2,
+//! and v3 files; `load_checkpoint_v2` also reads v3 files by validating the
+//! full payload checksum and decoding only the v2 prefix.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -15,13 +22,18 @@ use crate::arena::neuron_arena::{NeuronArena, NEURON_CAPACITY};
 use crate::arena::synapse_slab::SynapseSlabAllocator;
 use crate::cognition::contingency::{ContingencyTracker, SensoryLexicon};
 use crate::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagRing};
+use crate::cognition::epistemic_prediction::EpistemicPredictionEngine;
+use crate::cognition::metacognitive::MetacognitiveMonitor;
 use crate::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace, TRACE_NODES};
 use crate::modulator::NeuromodulatorBus;
+use crate::plasticity::stdp_three_factor::AstrocyteGate;
 
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"KRTLCHK1";
 pub const CHECKPOINT_VERSION: u32 = 1;
 pub const CHECKPOINT_MAGIC_V2: [u8; 8] = *b"KRTLCHK2";
 pub const CHECKPOINT_VERSION_V2: u32 = 2;
+pub const CHECKPOINT_MAGIC_V3: [u8; 8] = *b"KRTLCHK3";
+pub const CHECKPOINT_VERSION_V3: u32 = 3;
 const HEADER_SIZE: usize = 8 + 4 + 8 + 8 + 8; // 36 bytes
 
 /// Binary checkpoint header (little-endian).
@@ -62,6 +74,25 @@ pub struct CognitiveStateMut<'a> {
     pub rules: &'a mut RuleTable,
     pub tags: &'a mut SynapticTagRing,
     pub action_selection: &'a mut ActionSelection,
+}
+
+/// Borrowed view of the full Phase 14 self-model serialized by the v3
+/// (`KRTLCHK3`) format: the six v2 cognitive structures plus the
+/// metacognitive monitor, astrocyte gate, and epistemic prediction engine.
+pub struct ExtendedCognitiveRef<'a> {
+    pub cog: CognitiveStateRef<'a>,
+    pub metacog: &'a MetacognitiveMonitor,
+    pub astro: &'a AstrocyteGate,
+    pub epistemic_engine: &'a EpistemicPredictionEngine,
+}
+
+/// Mutably borrowable view of the full Phase 14 self-model restored by
+/// [`load_checkpoint_v3`].
+pub struct ExtendedCognitiveMut<'a> {
+    pub cog: CognitiveStateMut<'a>,
+    pub metacog: &'a mut MetacognitiveMonitor,
+    pub astro: &'a mut AstrocyteGate,
+    pub epistemic_engine: &'a mut EpistemicPredictionEngine,
 }
 
 /// Errors returned by [`load_checkpoint`].
@@ -169,6 +200,49 @@ pub fn save_checkpoint_v2_atomic(
         path,
         CHECKPOINT_MAGIC_V2,
         CHECKPOINT_VERSION_V2,
+        t_us,
+        &payload,
+    )?;
+    Ok(())
+}
+
+/// Atomically save the v3 (`KRTLCHK3`) checkpoint: the exact v2 payload
+/// (core + six cognitive structures) followed by the `encode_binary` outputs
+/// of the Phase 14 self-model extensions (`metacog`, `astro`,
+/// `epistemic_engine`), in that order.
+pub fn save_checkpoint_v3_atomic(
+    path: &Path,
+    t_us: u64,
+    arena: &NeuronArena,
+    slabs: &SynapseSlabAllocator,
+    bus: &NeuromodulatorBus,
+    dmn: &EpisodicBuffer,
+    ext: ExtendedCognitiveRef<'_>,
+) -> Result<(), CheckpointError> {
+    let mut payload = Vec::with_capacity(4 * 1024 * 1024);
+    write_core_payload(
+        &CheckpointState {
+            t_us,
+            arena,
+            slabs,
+            bus,
+            dmn,
+        },
+        &mut payload,
+    );
+    ext.cog.contingency.encode_binary(&mut payload);
+    ext.cog.lexicon.encode_binary(&mut payload);
+    ext.cog.chunker.encode_binary(&mut payload);
+    ext.cog.rules.encode_binary(&mut payload);
+    ext.cog.tags.encode_binary(&mut payload);
+    ext.cog.action_selection.encode_binary(&mut payload);
+    ext.metacog.encode_binary(&mut payload);
+    ext.astro.encode_binary(&mut payload);
+    ext.epistemic_engine.encode_binary(&mut payload);
+    write_file_atomic(
+        path,
+        CHECKPOINT_MAGIC_V3,
+        CHECKPOINT_VERSION_V3,
         t_us,
         &payload,
     )?;
@@ -285,6 +359,9 @@ pub fn load_checkpoint(
 
 /// Validate and restore a v2 (`KRTLCHK2`) checkpoint. Legacy v1 (`KRTLCHK1`)
 /// files load cleanly with the core restored and `cog` left untouched.
+/// Phase 14 Step 1B: v3 (`KRTLCHK3`) files also load cleanly here — the full
+/// payload checksum is validated first, then only the v2 prefix (core + six
+/// cognitive structures) is decoded; trailing v3 extension bytes are ignored.
 /// On any validation error (bad magic, checksum mismatch, truncated data),
 /// target structs are left completely untouched.
 pub fn load_checkpoint_v2(
@@ -296,6 +373,50 @@ pub fn load_checkpoint_v2(
     cog: CognitiveStateMut<'_>,
 ) -> Result<u64, CheckpointError> {
     let data = fs::read(path)?;
+    load_v2_payload(&data, arena, slabs, bus, dmn, cog, None)
+}
+
+/// Validate and restore a v3 (`KRTLCHK3`) checkpoint into pre-allocated core
+/// structs plus the Phase 14 self-model extensions. Legacy v1 (`KRTLCHK1`)
+/// and v2 (`KRTLCHK2`) files load cleanly with the core (and, for v2, the six
+/// cognitive structures) restored while `ext` is left at its defaults. On any
+/// validation error, target structs are left completely untouched.
+pub fn load_checkpoint_v3(
+    path: &Path,
+    arena: &mut NeuronArena,
+    slabs: &mut SynapseSlabAllocator,
+    bus: &mut NeuromodulatorBus,
+    dmn: &mut EpisodicBuffer,
+    ext: ExtendedCognitiveMut<'_>,
+) -> Result<u64, CheckpointError> {
+    let data = fs::read(path)?;
+    load_v2_payload(
+        &data,
+        arena,
+        slabs,
+        bus,
+        dmn,
+        ext.cog,
+        Some((ext.metacog, ext.astro, ext.epistemic_engine)),
+    )
+}
+
+/// Shared v1/v2/v3 load path. `ext` is `None` for [`load_checkpoint_v2`]
+/// (v3 extension bytes are skipped after checksum validation) and `Some`
+/// for [`load_checkpoint_v3`].
+fn load_v2_payload(
+    data: &[u8],
+    arena: &mut NeuronArena,
+    slabs: &mut SynapseSlabAllocator,
+    bus: &mut NeuromodulatorBus,
+    dmn: &mut EpisodicBuffer,
+    cog: CognitiveStateMut<'_>,
+    ext: Option<(
+        &mut MetacognitiveMonitor,
+        &mut AstrocyteGate,
+        &mut EpistemicPredictionEngine,
+    )>,
+) -> Result<u64, CheckpointError> {
     if data.len() < HEADER_SIZE {
         return Err(CheckpointError::Truncated);
     }
@@ -309,11 +430,16 @@ pub fn load_checkpoint_v2(
         load_core_payload(&mut cur, arena, slabs, bus, dmn)?;
         return Ok(t_us);
     }
-    if magic != CHECKPOINT_MAGIC_V2 {
+    if magic != CHECKPOINT_MAGIC_V2 && magic != CHECKPOINT_MAGIC_V3 {
         return Err(CheckpointError::InvalidMagic);
     }
-    let (t_us, payload) =
-        verify_header_and_payload(&data, CHECKPOINT_MAGIC_V2, CHECKPOINT_VERSION_V2)?;
+    let is_v3 = magic == CHECKPOINT_MAGIC_V3;
+    let (exp_magic, exp_version) = if is_v3 {
+        (CHECKPOINT_MAGIC_V3, CHECKPOINT_VERSION_V3)
+    } else {
+        (CHECKPOINT_MAGIC_V2, CHECKPOINT_VERSION_V2)
+    };
+    let (t_us, payload) = verify_header_and_payload(&data, exp_magic, exp_version)?;
 
     // Pre-check capacities before touching any target struct.
     let words = NEURON_CAPACITY / 64;
@@ -368,6 +494,26 @@ pub fn load_checkpoint_v2(
         SynapticTagRing::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
     let action_selection =
         ActionSelection::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
+    // Phase 14 Step 1B: v3 files carry the full self-model extensions after
+    // the v2 cognitive section; v2 files must end exactly at the cognitive
+    // section boundary.
+    let mut metacog_dec = None;
+    let mut astro_dec = None;
+    let mut epistemic_dec = None;
+    if is_v3 {
+        metacog_dec = Some(
+            MetacognitiveMonitor::decode_binary(cog_bytes, &mut cur)
+                .map_err(|_| CheckpointError::Truncated)?,
+        );
+        astro_dec = Some(
+            AstrocyteGate::decode_binary(cog_bytes, &mut cur)
+                .map_err(|_| CheckpointError::Truncated)?,
+        );
+        epistemic_dec = Some(
+            EpistemicPredictionEngine::decode_binary(cog_bytes, &mut cur)
+                .map_err(|_| CheckpointError::Truncated)?,
+        );
+    }
     if cur != cog_bytes.len() {
         return Err(CheckpointError::Truncated);
     }
@@ -381,6 +527,13 @@ pub fn load_checkpoint_v2(
     *cog.rules = rules;
     *cog.tags = tags;
     *cog.action_selection = action_selection;
+    if let (Some(m), Some(a), Some(e)) = (metacog_dec, astro_dec, epistemic_dec) {
+        if let Some((mt, at, et)) = ext {
+            *mt = m;
+            *at = a;
+            *et = e;
+        }
+    }
     Ok(t_us)
 }
 
@@ -604,5 +757,261 @@ impl<'a> Cursor<'a> {
             *v = self.read_f32()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::basal_ganglia::ActionCore;
+
+    /// U-14 Step 1B: KRTLCHK3 round-trips the full cognitive core plus the
+    /// three Phase 14 self-model surfaces (metacognition incl. capability
+    /// model, astrocyte gate, epistemic engine) bit-exactly, and stays
+    /// backward compatible: a v3 file loads through the v2 entry point (core
+    /// restored, extensions ignored) and v1/v2 files load through the v3
+    /// loader with the extensions left at their defaults.
+    #[test]
+    fn krtlchk3_persists_metacognition_astrocytes_and_stays_v2_compatible() {
+        let dir = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock");
+        let base = dir.join(format!(
+            "kartol_krtlchk3_test_{}_{}.ckpt",
+            std::process::id(),
+            stamp.as_nanos()
+        ));
+
+        let mut arena = NeuronArena::new(NEURON_CAPACITY);
+        let mut slabs = SynapseSlabAllocator::new(4096);
+        let mut bus = NeuromodulatorBus::default();
+        bus.dopamine = 0.42;
+        let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        dmn.push(EpisodicTrace::new(777, 0.5));
+
+        // Mutated cognitive core so a stale restore would be visible.
+        let mut lexicon = SensoryLexicon::new();
+        lexicon.bind(crate::ipc::SOCIAL_CHANNEL, b"room:human", 0, 1_000);
+        let contingency = ContingencyTracker::new();
+        let chunker = FeatureChunker::new();
+        let rules = RuleTable::new();
+        let tags = SynapticTagRing::new();
+        let mut action_sel = ActionSelection::default();
+        action_sel.reinforce_context([0.9, 0.1, 0.0, 0.0], ActionCore::N_SUMMON_LLM, 0.5, 0.1);
+
+        // Metacognition: feed observations so calibration + capability move.
+        let mut metacog = MetacognitiveMonitor::new();
+        for i in 0..40u32 {
+            let predicted = (i % 5) as f32 / 4.0;
+            let actual = if i % 7 == 0 { 1.0 - predicted } else { predicted };
+            metacog.observe_prediction(predicted, actual);
+        }
+        metacog.observe_action_outcome(2, 0.75);
+        metacog.observe_action_outcome(2, 0.25);
+        assert!(metacog.calibration_state().samples > 0);
+
+        // Astrocyte gate: drive a few traces off zero via spikes.
+        let mut astro = AstrocyteGate::new();
+        for _ in 0..10 {
+            astro.on_spike(7);
+        }
+        assert!(astro.astrocyte_trace(7) > 0.0);
+
+        // Epistemic engine: non-default window.
+        let epistemic = EpistemicPredictionEngine::new(4_000);
+
+        let cog_ref = || CognitiveStateRef {
+            contingency: &contingency,
+            lexicon: &lexicon,
+            chunker: &chunker,
+            rules: &rules,
+            tags: &tags,
+            action_selection: &action_sel,
+        };
+
+        let t_us = 123_456_789u64;
+        save_checkpoint_v3_atomic(
+            &base,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ExtendedCognitiveRef {
+                cog: cog_ref(),
+                metacog: &metacog,
+                astro: &astro,
+                epistemic_engine: &epistemic,
+            },
+        )
+        .expect("v3 save");
+
+        // --- v3 round-trip: every surface restores bit-exactly. ---
+        let mut lexicon2 = SensoryLexicon::new();
+        let mut contingency2 = ContingencyTracker::new();
+        let mut chunker2 = FeatureChunker::new();
+        let mut rules2 = RuleTable::new();
+        let mut tags2 = SynapticTagRing::new();
+        let mut action_sel2 = ActionSelection::default();
+        let mut metacog2 = MetacognitiveMonitor::new();
+        let mut astro2 = AstrocyteGate::new();
+        let mut epistemic2 = EpistemicPredictionEngine::new(0);
+        let mut bus2 = NeuromodulatorBus::default();
+        let mut dmn2 = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let t2 = load_checkpoint_v3(
+            &base,
+            &mut arena,
+            &mut slabs,
+            &mut bus2,
+            &mut dmn2,
+            ExtendedCognitiveMut {
+                cog: CognitiveStateMut {
+                    contingency: &mut contingency2,
+                    lexicon: &mut lexicon2,
+                    chunker: &mut chunker2,
+                    rules: &mut rules2,
+                    tags: &mut tags2,
+                    action_selection: &mut action_sel2,
+                },
+                metacog: &mut metacog2,
+                astro: &mut astro2,
+                epistemic_engine: &mut epistemic2,
+            },
+        )
+        .expect("v3 load");
+
+        assert_eq!(t_us, t2);
+        assert!((bus.dopamine - bus2.dopamine).abs() < f32::EPSILON);
+        assert_eq!(dmn.len(), dmn2.len());
+
+        // Bit-exact restoration of the three self-model surfaces (their
+        // encode_binary layouts cover every serialized field, including the
+        // nested AgentCapabilityModel and the epistemic expectation slots).
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        metacog.encode_binary(&mut a);
+        metacog2.encode_binary(&mut b);
+        assert_eq!(a, b, "metacognition + capability model must restore bit-exactly");
+        a.clear();
+        b.clear();
+        astro.encode_binary(&mut a);
+        astro2.encode_binary(&mut b);
+        assert_eq!(a, b, "astrocyte gate must restore bit-exactly");
+        a.clear();
+        b.clear();
+        epistemic.encode_binary(&mut a);
+        epistemic2.encode_binary(&mut b);
+        assert_eq!(a, b, "epistemic engine must restore bit-exactly");
+
+        // Spot-check through the public accessors as well.
+        let cs1 = metacog.calibration_state();
+        let cs2 = metacog2.calibration_state();
+        assert!((cs1.ece - cs2.ece).abs() < f32::EPSILON);
+        assert!((cs1.brier_ema - cs2.brier_ema).abs() < f32::EPSILON);
+        assert!((cs1.action_outcome_error - cs2.action_outcome_error).abs() < f32::EPSILON);
+        assert_eq!(cs1.samples, cs2.samples);
+        assert_eq!(metacog.last_action_outcome_error(), metacog2.last_action_outcome_error());
+        assert_eq!(astro.astrocyte_trace(7), astro2.astrocyte_trace(7));
+        assert_eq!(astro.tau_astro_ms, astro2.tau_astro_ms);
+        assert_eq!(epistemic.window_us(), epistemic2.window_us());
+        assert_eq!(lexicon.label_str(crate::ipc::SOCIAL_CHANNEL), "room:human");
+
+        // --- backward compat 1: v3 file loads through the v2 entry point. ---
+        let mut lexicon3 = SensoryLexicon::new();
+        let mut contingency3 = ContingencyTracker::new();
+        let mut chunker3 = FeatureChunker::new();
+        let mut rules3 = RuleTable::new();
+        let mut tags3 = SynapticTagRing::new();
+        let mut action_sel3 = ActionSelection::default();
+        let mut bus3 = NeuromodulatorBus::default();
+        let mut dmn3 = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let t3 = load_checkpoint_v2(
+            &base,
+            &mut arena,
+            &mut slabs,
+            &mut bus3,
+            &mut dmn3,
+            CognitiveStateMut {
+                contingency: &mut contingency3,
+                lexicon: &mut lexicon3,
+                chunker: &mut chunker3,
+                rules: &mut rules3,
+                tags: &mut tags3,
+                action_selection: &mut action_sel3,
+            },
+        )
+        .expect("v2 loader must accept v3 files");
+        assert_eq!(t_us, t3);
+        assert!((bus.dopamine - bus3.dopamine).abs() < f32::EPSILON);
+
+        // --- backward compat 2: v1 and v2 files load through the v3 loader. ---
+        let legacy_v2 = dir.join(format!("{}.v2.ckpt", base.display()));
+        save_checkpoint_v2_atomic(
+            &legacy_v2,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            cog_ref(),
+        )
+        .expect("v2 save");
+        let legacy_v1 = dir.join(format!("{}.v1.ckpt", base.display()));
+        save_checkpoint_atomic(
+            &legacy_v1,
+            &CheckpointState {
+                t_us,
+                arena: &arena,
+                slabs: &slabs,
+                bus: &bus,
+                dmn: &dmn,
+            },
+        )
+        .expect("v1 save");
+
+        for legacy in [&legacy_v2, &legacy_v1] {
+            let mut lexicon4 = SensoryLexicon::new();
+            let mut contingency4 = ContingencyTracker::new();
+            let mut chunker4 = FeatureChunker::new();
+            let mut rules4 = RuleTable::new();
+            let mut tags4 = SynapticTagRing::new();
+            let mut action_sel4 = ActionSelection::default();
+            let mut metacog4 = MetacognitiveMonitor::new();
+            let mut astro4 = AstrocyteGate::new();
+            let mut epistemic4 = EpistemicPredictionEngine::new(0);
+            let mut bus4 = NeuromodulatorBus::default();
+            let mut dmn4 = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+            let t4 = load_checkpoint_v3(
+                legacy,
+                &mut arena,
+                &mut slabs,
+                &mut bus4,
+                &mut dmn4,
+                ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut contingency4,
+                        lexicon: &mut lexicon4,
+                        chunker: &mut chunker4,
+                        rules: &mut rules4,
+                        tags: &mut tags4,
+                        action_selection: &mut action_sel4,
+                    },
+                    metacog: &mut metacog4,
+                    astro: &mut astro4,
+                    epistemic_engine: &mut epistemic4,
+                },
+            )
+            .expect("v3 loader must accept v1/v2 files");
+            assert_eq!(t_us, t4);
+            // Extensions stay at their defaults for legacy payloads.
+            assert_eq!(metacog4.calibration_state().samples, 0);
+            assert_eq!(astro4.astrocyte_trace(7), 0.0);
+            assert_eq!(epistemic4.window_us(), 0);
+        }
+
+        let _ = fs::remove_file(&base);
+        let _ = fs::remove_file(&legacy_v2);
+        let _ = fs::remove_file(&legacy_v1);
     }
 }

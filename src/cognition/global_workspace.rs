@@ -227,6 +227,43 @@ impl AgentCapabilityModel {
         error
     }
 
+    /// Phase 14 Step 1B: serialize the capability state in fixed
+    /// little-endian layout (cold path only, `KRTLCHK3` checkpoint):
+    /// `predicted[4]`, `counts[4]`, `alpha`, `mean_error` (40 bytes).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for &v in self.predicted.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in self.counts.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.alpha.to_le_bytes());
+        out.extend_from_slice(&self.mean_error.to_le_bytes());
+    }
+
+    /// Phase 14 Step 1B: deserialize from `bytes` starting at `cursor`;
+    /// `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        const LEN: usize = 4 * 4 + 4 * 4 + 4 + 4;
+        if *cursor + LEN > bytes.len() {
+            return Err("truncated");
+        }
+        let mut m = AgentCapabilityModel::new();
+        for p in m.predicted.iter_mut() {
+            *p = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        for c in m.counts.iter_mut() {
+            *c = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        m.alpha = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        m.mean_error = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        Ok(m)
+    }
+
     /// EMA of absolute action-outcome error across all trials.
     pub fn mean_error(&self) -> f32 {
         self.mean_error

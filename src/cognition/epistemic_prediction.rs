@@ -126,6 +126,45 @@ impl EpistemicPredictionEngine {
         self.window_us
     }
 
+    /// Phase 14 Step 1B: serialize the event window and every pending
+    /// expectation slot in fixed little-endian layout (cold path only,
+    /// `KRTLCHK3` checkpoint): `window_us`, then
+    /// `MAX_PENDING_EXPECTATIONS` × (`pre_feature`, `expected_post`,
+    /// `deadline_us`, `active`).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.window_us.to_le_bytes());
+        for p in self.pending.iter() {
+            out.extend_from_slice(&p.pre_feature.to_le_bytes());
+            out.extend_from_slice(&p.expected_post.to_le_bytes());
+            out.extend_from_slice(&p.deadline_us.to_le_bytes());
+            out.push(p.active as u8);
+        }
+    }
+
+    /// Phase 14 Step 1B: deserialize from `bytes` starting at `cursor`;
+    /// `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        const SLOT_LEN: usize = 2 + 2 + 8 + 1;
+        const LEN: usize = 8 + MAX_PENDING_EXPECTATIONS * SLOT_LEN;
+        if *cursor + LEN > bytes.len() {
+            return Err("truncated");
+        }
+        let mut e = EpistemicPredictionEngine::new(0);
+        e.window_us = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
+        *cursor += 8;
+        for p in e.pending.iter_mut() {
+            p.pre_feature = u16::from_le_bytes(bytes[*cursor..*cursor + 2].try_into().unwrap());
+            *cursor += 2;
+            p.expected_post = u16::from_le_bytes(bytes[*cursor..*cursor + 2].try_into().unwrap());
+            *cursor += 2;
+            p.deadline_us = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
+            *cursor += 8;
+            p.active = bytes[*cursor] != 0;
+            *cursor += 1;
+        }
+        Ok(e)
+    }
+
     /// Register a learned expectation: after `pre_feature`, feature
     /// `expected_post` is expected within the event window. If all slots are
     /// busy, the entry with the nearest deadline is replaced.

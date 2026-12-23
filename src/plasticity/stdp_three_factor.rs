@@ -87,6 +87,44 @@ impl AstrocyteGate {
         };
         (1.0 - 0.85 * s).clamp(0.15, 1.0)
     }
+
+    /// Read-only access to the astrocytic trace of `neuron` (diagnostics and
+    /// `KRTLCHK3` checkpoint round-trip tests). Out-of-range indices return
+    /// 0.0.
+    pub fn astrocyte_trace(&self, neuron: u32) -> f32 {
+        let i = neuron as usize;
+        if i < MAX_ASTROCYTE_NEURONS {
+            self.state[i]
+        } else {
+            0.0
+        }
+    }
+
+    /// Phase 14 Step 1B: serialize `tau_astro_ms` and every astrocytic trace
+    /// in fixed little-endian layout (cold path only, `KRTLCHK3` checkpoint).
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.tau_astro_ms.to_le_bytes());
+        for &v in self.state.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// Phase 14 Step 1B: deserialize from `bytes` starting at `cursor`;
+    /// `Err("truncated")` on short buffers.
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        const LEN: usize = 4 + MAX_ASTROCYTE_NEURONS * 4;
+        if *cursor + LEN > bytes.len() {
+            return Err("truncated");
+        }
+        let mut g = AstrocyteGate::new();
+        g.tau_astro_ms = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        for s in g.state.iter_mut() {
+            *s = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        Ok(g)
+    }
 }
 
 pub struct ThreeFactorStdp {
