@@ -74,12 +74,31 @@ impl HardwareGovernor {
 
     /// Deterministic update from the current hardware loads (fractions).
     /// Serotonin is never consulted here.
+    ///
+    /// Phase 16 Step 1A: GPU thermal hysteresis — the thermal brake latches
+    /// while the last observed GPU temperature stays at/above the brake
+    /// threshold (and a hold applies while at/above the warn threshold), so a
+    /// subsequent low CPU/RAM `update()` can no longer cancel the brake while
+    /// the GPU is still overheating.
     pub fn update(&mut self, cpu: f32, ram: f32, gpu: f32) -> f32 {
         let over = |x: f32, lim: f32| x > lim;
         let warn = |x: f32, lim: f32| x > lim * self.warn_band;
         let eff_gpu = if self.regime_b_active { 0.0 } else { gpu };
 
-        if over(cpu, self.cpu_limit) || over(ram, self.ram_limit) || over(eff_gpu, self.gpu_limit)
+        let gpu_thermal_brake = self
+            .last_gpu_temp_c
+            .is_some_and(|t| t >= self.gpu_temp_brake_c);
+        let gpu_thermal_hold = self.state == SafetyMachine::Braked
+            && self.last_gpu_temp_c.is_some_and(|t| t >= self.gpu_temp_warn_c);
+        let gpu_thermal_warn = self
+            .last_gpu_temp_c
+            .is_some_and(|t| t >= self.gpu_temp_warn_c);
+
+        if over(cpu, self.cpu_limit)
+            || over(ram, self.ram_limit)
+            || over(eff_gpu, self.gpu_limit)
+            || gpu_thermal_brake
+            || gpu_thermal_hold
         {
             self.state = SafetyMachine::Braked;
             self.metabolic_throttle = 0.1;
@@ -98,6 +117,7 @@ impl HardwareGovernor {
                     if warn(cpu, self.cpu_limit)
                         || warn(ram, self.ram_limit)
                         || warn(eff_gpu, self.gpu_limit)
+                        || gpu_thermal_warn
                     {
                         self.state = SafetyMachine::Warning;
                         self.metabolic_throttle = 0.7;
@@ -166,6 +186,44 @@ impl HardwareGovernor {
 #[cfg(test)]
 mod tests {
     use super::{HardwareGovernor, SafetyMachine};
+    use crate::sensory::nvml_observer::GpuMetrics;
+
+    fn gpu(total: u64, used: u64, temp: u32) -> GpuMetrics {
+        GpuMetrics {
+            total_bytes: total,
+            used_bytes: used,
+            free_bytes: total.saturating_sub(used),
+            temp_c: temp,
+        }
+    }
+
+    /// Phase 16 Step 1A: the GPU thermal brake must survive low CPU/RAM
+    /// `update()` calls until the observed temperature cools below the warn
+    /// threshold, then recover deterministically to Healthy.
+    #[test]
+    fn gpu_thermal_brake_survives_low_cpu_ram_update_until_cooled() {
+        let mut gov = HardwareGovernor::default();
+        let hot = gpu(8 * 1024 * 1024 * 1024, 1024 * 1024 * 1024, 94);
+        gov.update_gpu(hot);
+        assert_eq!(gov.state, SafetyMachine::Braked, "94 C must brake");
+
+        // Five low-load updates must NOT cancel the thermal brake.
+        for _ in 0..5 {
+            let throttle = gov.update(0.1, 0.1, 0.1);
+            assert_eq!(gov.state, SafetyMachine::Braked);
+            assert!((gov.metabolic_throttle - 0.1).abs() < f32::EPSILON);
+            assert!((throttle - 0.1).abs() < f32::EPSILON);
+        }
+
+        // Cooled below the warn threshold: deterministic recovery to Healthy.
+        let cool = gpu(8 * 1024 * 1024 * 1024, 1024 * 1024 * 1024, 70);
+        gov.update_gpu(cool);
+        for _ in 0..40 {
+            gov.update(0.1, 0.1, 0.1);
+        }
+        assert_eq!(gov.state, SafetyMachine::Healthy);
+        assert!((gov.metabolic_throttle - 1.0).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn low_free_vram_blocks_admission_when_regime_b_inactive() {

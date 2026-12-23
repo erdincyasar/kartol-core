@@ -45,12 +45,22 @@ impl EndogenousPacemaker {
     }
 
     /// Advance schedule past time `t` (no allocation).
+    ///
+    /// Phase 16 Step 1A: O(1) catch-up via integer division (guarded against
+    /// zero period and `u64` overflow) instead of a per-beat `while` loop,
+    /// so resuming a 1-month checkpoint (`t ≈ 2.6e12 us`) is instant.
     pub fn advance(&mut self, t: u64) {
-        while self.next_so_us <= t {
-            self.next_so_us += self.so_period_us;
+        if self.so_period_us > 0 && self.next_so_us <= t {
+            let steps = (t - self.next_so_us) / self.so_period_us + 1;
+            self.next_so_us = self
+                .next_so_us
+                .saturating_add(steps.saturating_mul(self.so_period_us));
         }
-        while self.next_spindle_us <= t {
-            self.next_spindle_us += self.spindle_period_us;
+        if self.spindle_period_us > 0 && self.next_spindle_us <= t {
+            let steps = (t - self.next_spindle_us) / self.spindle_period_us + 1;
+            self.next_spindle_us = self
+                .next_spindle_us
+                .saturating_add(steps.saturating_mul(self.spindle_period_us));
         }
     }
 
@@ -82,5 +92,34 @@ impl EndogenousPacemaker {
             let _ = alif.on_event(arena, seeds[k], t_us + jitter, drive);
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EndogenousPacemaker;
+    use std::time::Instant;
+
+    /// Phase 16 Step 1A: resuming a ~1-month checkpoint must be O(1), not a
+    /// 31+ million iteration `while` loop.
+    #[test]
+    fn advance_o1_handles_one_month_jump_instantly() {
+        let t = 30 * 86_400 * 1_000_000u64; // 30 days in microseconds
+        let mut pm = EndogenousPacemaker::new(42);
+        let start = Instant::now();
+        pm.advance(t);
+        let elapsed = start.elapsed();
+
+        assert!(pm.next_so_us > t, "SO schedule must be past t");
+        assert!(pm.next_so_us - t <= pm.so_period_us, "SO within one period");
+        assert!(pm.next_spindle_us > t, "spindle schedule must be past t");
+        assert!(
+            pm.next_spindle_us - t <= pm.spindle_period_us,
+            "spindle within one period"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1),
+            "O(1) advance must be instant, took {elapsed:?}"
+        );
     }
 }

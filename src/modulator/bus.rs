@@ -9,6 +9,12 @@ pub const TAU_NORADRENALINE_MS: f32 = 3_000.0;
 pub const TAU_ACETYLCHOLINE_MS: f32 = 5_000.0;
 pub const TAU_SEROTONIN_MS: f32 = 20_000.0;
 
+/// Phase 16 Step 1A: adaptive Welford cap. Beyond this many samples the
+/// count is pinned and `s_m2` is decayed once per new sample, so the
+/// surprise detector keeps adapting to regime shifts instead of freezing
+/// (`d / s_count -> 0`) after 100k+ constant steps.
+const WELFORD_COUNT_CAP: f64 = 1024.0;
+
 /// Welford-style incremental surprise statistics (O(1), no allocation).
 pub struct NeuromodulatorBus {
     pub dopamine: f32,
@@ -83,8 +89,19 @@ impl NeuromodulatorBus {
     }
 
     /// Incremental surprise z-score (Welford); returns the z-score.
+    ///
+    /// Phase 16 Step 1A: once `s_count` reaches [`WELFORD_COUNT_CAP`] it is
+    /// pinned there and `s_m2` is decayed by `(CAP - 1) / CAP` per new
+    /// sample, keeping the estimator responsive across checkpoints. The
+    /// checkpoint format (`snapshot_internal` / `restore_internal`) is
+    /// untouched.
     pub fn surprise_zscore(&mut self, x: f32) -> f32 {
-        self.s_count += 1.0;
+        if self.s_count >= WELFORD_COUNT_CAP {
+            self.s_m2 *= (WELFORD_COUNT_CAP - 1.0) / WELFORD_COUNT_CAP;
+            // s_count stays pinned at the cap (never grows past it).
+        } else {
+            self.s_count += 1.0;
+        }
         let d = x as f64 - self.s_mean;
         self.s_mean += d / self.s_count;
         self.s_m2 += d * (x as f64 - self.s_mean);
@@ -127,5 +144,37 @@ impl NeuromodulatorBus {
     #[inline]
     pub fn prefilter(&self, z: f32, z_thresh: f32) -> bool {
         z > z_thresh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NeuromodulatorBus;
+
+    /// Phase 16 Step 1A: after 100k constant samples the capped Welford
+    /// estimator must still respond strongly to a regime shift and adapt its
+    /// mean toward the new level instead of freezing at the old one.
+    #[test]
+    fn welford_adapts_after_100k_constant_steps_on_regime_shift() {
+        let mut bus = NeuromodulatorBus::default();
+        for _ in 0..100_000 {
+            bus.surprise_zscore(1.0);
+        }
+        // First shifted sample: strong surprise response.
+        let first_shift = bus.surprise_zscore(5.0);
+        assert!(
+            first_shift > 5.0,
+            "regime shift must produce a strong z-score, got {first_shift}"
+        );
+        for _ in 1..20 {
+            bus.surprise_zscore(5.0);
+        }
+        // Uncapped Welford would leave s_mean at ~1.0008 (d/100k per step);
+        // the capped estimator moves materially toward 5.0.
+        assert!(
+            bus.s_mean > 1.05,
+            "s_mean must adapt toward the new regime, got {}",
+            bus.s_mean
+        );
     }
 }

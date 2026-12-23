@@ -969,6 +969,9 @@ fn main() -> io::Result<()> {
     let mut quiet_windows = 0u32;
     let mut coalesced_acc = 0usize;
     let mut overflows_acc = 0usize;
+    // Phase 16 Step 1A: last-reported Control/Reward drop counter so the
+    // heartbeat can warn loudly when reserved-headroom drops are growing.
+    let mut last_report_dropped_cr = 0u64;
     let mut desktop_events_acc: u64 = 0;
     let mut llm_summon_requests = 0u64;
     let mut last_action = ActionCore::N_OBSERVE;
@@ -2014,9 +2017,24 @@ fn main() -> io::Result<()> {
             // Phase 8 Step 4B: calibration snapshot for the heartbeat (cold path).
             let cal_snap = metacog.calibration_state();
 
+            // Phase 16 Step 1A: surface the queue's reserved-headroom drop
+            // counters in the periodic heartbeat JSON, and warn loudly on
+            // stderr when Control/Reward drops grew since the last report —
+            // those events are NOT lossless even with the 10% headroom.
+            let dropped_cr = queue.dropped_control_reward;
+            let dropped_tel = queue.dropped_telemetry;
+            if dropped_cr > last_report_dropped_cr {
+                eprintln!(
+                    "[kartol-daemon] WARNING: {} Control/Reward event(s) dropped (queue full despite reserved headroom); cumulative dropped_telemetry={}",
+                    dropped_cr - last_report_dropped_cr,
+                    dropped_tel
+                );
+            }
+            last_report_dropped_cr = dropped_cr;
+
             let _ = write!(
                 out,
-                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"mean_mu\":{:.3},\"llm_backoff_failures\":{},\"tool_calls\":{},\"gpu_free_mb\":",
+                "{{\"t_ms\":{},\"governor_state\":\"{:?}\",\"throttle\":{:.2},\"cpu\":{:.3},\"ram\":{:.3},\"firing_hz\":{:.2},\"raw_inotify\":{},\"coalesced\":{},\"overflows\":{},\"action\":\"{:?}\",\"llm_summon_requests\":{},\"active_neurons\":{},\"mean_weight\":{:.3},\"mean_mu\":{:.3},\"llm_backoff_failures\":{},\"tool_calls\":{},\"dropped_control_reward\":{},\"dropped_telemetry\":{},\"gpu_free_mb\":",
                 now_us / 1_000,
                 governor.state,
                 throttle,
@@ -2032,7 +2050,9 @@ fn main() -> io::Result<()> {
                 mean_weight,
                 mean_alive_metaplasticity(&slabs),
                 llm_backoff.consecutive_failures,
-                tool_calls_acc
+                tool_calls_acc,
+                dropped_cr,
+                dropped_tel
             );
             match gpu_metrics {
                 Some(g) => {
