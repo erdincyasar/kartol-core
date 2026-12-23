@@ -20,7 +20,7 @@ All three respect the repo invariants: 100% zero-heap hot loop, zero external cr
 
 ### `AstrocyteGate`
 
-Zero-heap fixed array `state: [f32; 512]` (`MAX_ASTROCYTE_NEURONS = 512`; neurons beyond the bound are silently ignored).
+Pre-allocated once at construction (`state: Vec<f32>` of length `MAX_ASTROCYTE_NEURONS = NEURON_CAPACITY = 65_536`, 256 KiB total, zero heap allocation in hot loops; `decode_binary` also supports legacy 512-neuron `KRTLCHK3` payloads).
 
 | Item | Exact rule |
 |---|---|
@@ -33,10 +33,11 @@ Zero-heap fixed array `state: [f32; 512]` (`MAX_ASTROCYTE_NEURONS = 512`; neuron
 `ThreeFactorStdp` defaults: `eta = 0.01`, `beta = 0.3`, `w_max = 20.0`, `tau_mu_ms = 5_000.0`, `prediction_error_threshold = 0.5`, `contribution_threshold = 0.1`.
 
 ```text
-m_eff = dopamine - beta * noradrenaline
-raw   = eta * m_eff * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0)
-dw    = raw >= 0 ? raw * (1 - w/w_max).max(0) : raw * (w/w_max).max(0)
-w    += dw   (floored at 0.0)
+m_eff  = dopamine - beta * noradrenaline
+m_gate = if e_ij < 0.0 { m_eff.max(0.0) } else { m_eff }
+raw    = eta * m_gate * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0)
+dw     = raw >= 0 ? raw * (1 - w/w_max).max(0) : raw * (w/w_max).max(0)
+w      = (w + dw).clamp(0.0, w_max)
 ```
 
 Reinforced synapses (`|dw| > 0.002`) accumulate a durable metaplasticity lock **before** relaxation: `mu += 0.08` (cap `0.95`), then `mu *= exp(-dt_ms / tau_mu_ms)`. The lock feeds the neurogenesis gate via `mean_alive_metaplasticity` (mean `mu` over alive synapses, `0.0` when empty).

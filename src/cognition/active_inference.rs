@@ -65,8 +65,7 @@ pub fn evaluate_expected_free_energy(
         let mut total_branches = 0usize;
         let mut conf_sum = 0.0f32;
         let mut unverified = false;
-        for i in 0..rules.len {
-            let r = &rules.rules[i];
+        for r in &rules.rules[..rules.len] {
             if r.pre_feature != f0 || r.status == RuleStatus::Refuted {
                 continue;
             }
@@ -85,11 +84,10 @@ pub fn evaluate_expected_free_energy(
             // Pass 2: step one level deeper per branch (f1 -> f2) and count
             // how many branches already own a verified high-confidence chain.
             let mut second_step_unverified = 0usize;
-            for b in 0..n_branches {
+            for &f1 in &f1s[..n_branches] {
                 let mut chain_verified = false;
-                for i in 0..rules.len {
-                    let r = &rules.rules[i];
-                    if r.pre_feature != f1s[b] || r.status == RuleStatus::Refuted {
+                for r in &rules.rules[..rules.len] {
+                    if r.pre_feature != f1 || r.status == RuleStatus::Refuted {
                         continue;
                     }
                     if r.status == RuleStatus::Verified
@@ -129,10 +127,10 @@ pub fn evaluate_expected_free_energy(
     priors[3] = 0.22 * (h_2step - 0.55).max(0.0);
 
     let mut pragmatic_value = 0.0f32;
-    for i in 0..4 {
-        priors[i] += (capability.predict_success(i) - 0.5) * 0.20;
-        priors[i] = priors[i].clamp(-0.20, 0.30);
-        pragmatic_value += priors[i];
+    for (i, prior) in priors.iter_mut().enumerate() {
+        *prior += (capability.predict_success(i) - 0.5) * 0.20;
+        *prior = prior.clamp(-0.20, 0.30);
+        pragmatic_value += *prior;
     }
 
     EfeEvaluation {
@@ -248,11 +246,11 @@ mod tests {
 
         const N: usize = 1000;
         let mut durations_ns = [0u64; N]; // stack-only timing samples
-        for i in 0..N {
+        for (i, dur) in durations_ns.iter_mut().enumerate() {
             let feat = Some((i % 32) as u16);
             let t0 = std::time::Instant::now();
             let _ = evaluate_expected_free_energy(feat, &rules, &capability, 0.3, 0.2);
-            durations_ns[i] = t0.elapsed().as_nanos() as u64;
+            *dur = t0.elapsed().as_nanos() as u64;
         }
         durations_ns.sort_unstable();
         let p99_us = durations_ns[(N * 99) / 100] as f64 / 1000.0;

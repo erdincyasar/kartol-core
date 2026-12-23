@@ -558,6 +558,7 @@ pub fn load_checkpoint_v4(
 }
 
 /// Shared v1/v2/v3/v4 load path.
+#[allow(clippy::too_many_arguments)]
 fn load_v2_payload(
     data: &[u8],
     arena: &mut NeuronArena,
@@ -583,7 +584,7 @@ fn load_v2_payload(
     if magic == CHECKPOINT_MAGIC {
         // Legacy v1 file: restore core only, leave `cog` untouched.
         let (t_us, payload) =
-            verify_header_and_payload(&data, CHECKPOINT_MAGIC, CHECKPOINT_VERSION)?;
+            verify_header_and_payload(data, CHECKPOINT_MAGIC, CHECKPOINT_VERSION)?;
         let mut cur = Cursor::new(payload);
         load_core_payload(&mut cur, arena, slabs, bus, dmn)?;
         return Ok(t_us);
@@ -603,7 +604,7 @@ fn load_v2_payload(
     } else {
         (CHECKPOINT_MAGIC_V2, CHECKPOINT_VERSION_V2)
     };
-    let (t_us, payload) = verify_header_and_payload(&data, exp_magic, exp_version)?;
+    let (t_us, payload) = verify_header_and_payload(data, exp_magic, exp_version)?;
 
     // Pre-check capacities before touching any target struct.
     let words = NEURON_CAPACITY / 64;

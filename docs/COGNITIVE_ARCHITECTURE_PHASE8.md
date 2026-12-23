@@ -424,13 +424,12 @@ it to `N_CONSOLIDATE` — purely through the evidence vector.
 ## 6F. Active Inference multi-step Expected Free Energy rollout (Phase 14 Step 1A — complete)
 
 `src/cognition/active_inference.rs` gives the organism a **zero-heap heuristic
-Expected Free Energy (EFE) approximation** (not a full probabilistic POMDP)
-with signed `[-0.20, +0.30]` policy priors preserved in Basal Ganglia
-competition (`combine_bg_evidence` in `kartol-daemon.rs`).
-agency in Karl Friston's Active Inference sense: before every periodic
-cognitive cycle the daemon runs a zero-heap 2-step internal "what-if"
-rollout over its learned world model and turns the result into a bounded,
-continuous policy prior — never a decision.
+Expected Free Energy (EFE) approximation** (not a full probabilistic POMDP):
+before every periodic cognitive cycle the daemon runs a bounded 2-step internal
+"what-if" rollout over its learned world model and feeds the resulting signed
+`[-0.20, +0.30]` policy priors into Basal Ganglia competition
+(`combine_bg_evidence` in `kartol-daemon.rs`) — continuous terms only, never
+a decision.
 
 - **2-step generative rollout.** `evaluate_expected_free_energy(current_feat,
   rules, capability, over_tension, under_tension)` scans the `RuleTable`

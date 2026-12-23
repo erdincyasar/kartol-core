@@ -60,8 +60,10 @@ mod tests {
 
     #[test]
     fn dentate_gate_preserves_signed_inhibition_during_seizure_cutoff() {
-        let mut gate = DentateGate::default();
-        gate.gain = 0.0;
+        let gate = DentateGate {
+            gain: 0.0,
+            ..Default::default()
+        };
         assert_eq!(gate.filter(5.0), 0.0);
         assert_eq!(gate.filter(-3.5), -3.5);
         assert_eq!(gate.filter(-50.0), -12.0);

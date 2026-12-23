@@ -2122,7 +2122,7 @@ fn main() -> io::Result<()> {
                 urchin: seq_organ.as_ref(),
             },
         )
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     }
 
     let _ = out.flush();
