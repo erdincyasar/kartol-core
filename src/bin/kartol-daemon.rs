@@ -805,7 +805,10 @@ fn main() -> io::Result<()> {
         // STDP can genuinely sculpt the SNN's own motor preferences over its
         // lifetime (setup-time allocation only).
         for a in 0..32u32 {
-            let src = 80 + (a * 7) % 240;
+            let mut src = 80 + (a * 7) % 240;
+            if arena.is_inhibitory(src) {
+                src = 80 + ((src - 80 + 1) % 240);
+            }
             let _ = slabs.rewire_synapses(src, 352 + a, 1.8, 2_000);
             let _ = slabs.rewire_synapses(src, 320 + a, 1.5, 2_000);
         }

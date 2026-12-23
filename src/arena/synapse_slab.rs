@@ -111,7 +111,7 @@ impl SynapseSlabAllocator {
             let head = &mut self.first_out[from as usize];
             if *head == s {
                 *head = self.next_out[slot];
-            } else {
+            } else if *head != SYNAPSE_NONE {
                 let mut prev = *head;
                 let mut cur = self.next_out[prev as usize];
                 while cur != SYNAPSE_NONE && cur != s {
@@ -128,7 +128,7 @@ impl SynapseSlabAllocator {
             let head = &mut self.first_in[to as usize];
             if *head == s {
                 *head = self.next_in[slot];
-            } else {
+            } else if *head != SYNAPSE_NONE {
                 let mut prev = *head;
                 let mut cur = self.next_in[prev as usize];
                 while cur != SYNAPSE_NONE && cur != s {
@@ -464,5 +464,16 @@ mod tests {
         assert_eq!(chain_set(&slabs, slabs.first_in[10], &slabs.next_in), vec![s5]);
         let reused = slabs.add_synapse(9, 9, 0.3, 1_000).expect("freed slot must be reusable");
         assert_eq!(reused, s0, "slot must return to the free pool");
+    }
+
+    #[test]
+    fn unlink_and_double_remove_never_panic() {
+        let mut slabs = SynapseSlabAllocator::new(64);
+        let s = slabs.add_synapse(1, 2, 0.5, 1_000).unwrap() as usize;
+        slabs.remove_synapse(s);
+        assert_eq!(slabs.alive_count, 0);
+        // Second remove on an already-dead slot with SYNAPSE_NONE heads must not panic.
+        slabs.remove_synapse(s);
+        assert_eq!(slabs.alive_count, 0);
     }
 }

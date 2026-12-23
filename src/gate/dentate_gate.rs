@@ -46,6 +46,24 @@ impl DentateGate {
     /// Apply the gate to an inter-cluster transmission current.
     #[inline]
     pub fn filter(&self, current: f32) -> f32 {
-        current * self.gain
+        if current < 0.0 {
+            current.max(-12.0)
+        } else {
+            current * self.gain
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dentate_gate_preserves_signed_inhibition_during_seizure_cutoff() {
+        let mut gate = DentateGate::default();
+        gate.gain = 0.0;
+        assert_eq!(gate.filter(5.0), 0.0);
+        assert_eq!(gate.filter(-3.5), -3.5);
+        assert_eq!(gate.filter(-50.0), -12.0);
     }
 }

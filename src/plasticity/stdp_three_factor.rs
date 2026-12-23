@@ -19,7 +19,7 @@
 //! `eligibility`; at the end of the evaluation window it matures if the
 //! contribution threshold is exceeded, otherwise it is despawned.
 
-use crate::arena::neuron_arena::{NeuronArena, REGION_ASSOCIATIVE};
+use crate::arena::neuron_arena::{NeuronArena, NEURON_CAPACITY, REGION_ASSOCIATIVE};
 use crate::arena::synapse_slab::{SynapseSlabAllocator, SYNAPSE_NONE};
 use crate::neuron::ed_alif::EventDrivenAlif;
 
@@ -27,7 +27,8 @@ use crate::neuron::ed_alif::EventDrivenAlif;
 pub const MU_NEUROGENESIS_GATE: f32 = 0.75;
 
 /// Maximum number of neurons tracked by the astrocyte gate (zero-heap bound).
-pub const MAX_ASTROCYTE_NEURONS: usize = 512;
+pub const MAX_ASTROCYTE_NEURONS: usize = NEURON_CAPACITY;
+const LEGACY_ASTROCYTE_NEURONS: usize = 512;
 
 /// Zero-heap 4th-factor astrocyte gate (inspired by AGMP, Frontiers in
 /// Neuroscience 2026). Each neuron carries a slow astrocytic activity trace
@@ -37,7 +38,7 @@ pub const MAX_ASTROCYTE_NEURONS: usize = 512;
 /// catastrophic forgetting), while quiet/new neurons keep gate 1.0.
 pub struct AstrocyteGate {
     /// Slow astrocytic activity trace per neuron (saturating at 1.0).
-    state: [f32; MAX_ASTROCYTE_NEURONS],
+    state: Vec<f32>,
     /// Astrocytic decay time constant (ms).
     pub tau_astro_ms: f32,
 }
@@ -45,7 +46,7 @@ pub struct AstrocyteGate {
 impl Default for AstrocyteGate {
     fn default() -> Self {
         AstrocyteGate {
-            state: [0.0; MAX_ASTROCYTE_NEURONS],
+            state: vec![0.0; MAX_ASTROCYTE_NEURONS],
             tau_astro_ms: 30_000.0,
         }
     }
@@ -100,28 +101,50 @@ impl AstrocyteGate {
         }
     }
 
-    /// Phase 14 Step 1B: serialize `tau_astro_ms` and every astrocytic trace
-    /// in fixed little-endian layout (cold path only, `KRTLCHK3` checkpoint).
+    /// Phase 14 Step 1B / Phase 15 Step 1A: serialize `tau_astro_ms`,
+    /// `state.len()` (`u32`), and every astrocytic trace in little-endian
+    /// layout (cold path only, `KRTLCHK3` checkpoint).
     pub fn encode_binary(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.tau_astro_ms.to_le_bytes());
+        out.extend_from_slice(&(self.state.len() as u32).to_le_bytes());
         for &v in self.state.iter() {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
 
-    /// Phase 14 Step 1B: deserialize from `bytes` starting at `cursor`;
-    /// `Err("truncated")` on short buffers.
+    /// Phase 14 Step 1B / Phase 15 Step 1A: deserialize from `bytes` starting
+    /// at `cursor`; supports both 65,536-neuron and legacy 512-neuron v3
+    /// payloads. `Err("truncated")` on short buffers.
     pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
-        const LEN: usize = 4 + MAX_ASTROCYTE_NEURONS * 4;
-        if *cursor + LEN > bytes.len() {
+        if *cursor + 4 > bytes.len() {
             return Err("truncated");
         }
         let mut g = AstrocyteGate::new();
         g.tau_astro_ms = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
         *cursor += 4;
-        for s in g.state.iter_mut() {
-            *s = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+
+        let has_count_header = if *cursor + 4 <= bytes.len() {
+            let count = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            count == MAX_ASTROCYTE_NEURONS as u32
+                && *cursor + 4 + MAX_ASTROCYTE_NEURONS * 4 <= bytes.len()
+        } else {
+            false
+        };
+
+        if has_count_header {
             *cursor += 4;
+            for s in g.state.iter_mut() {
+                *s = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+                *cursor += 4;
+            }
+        } else {
+            if *cursor + LEGACY_ASTROCYTE_NEURONS * 4 > bytes.len() {
+                return Err("truncated");
+            }
+            for s in g.state[..LEGACY_ASTROCYTE_NEURONS].iter_mut() {
+                *s = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+                *cursor += 4;
+            }
         }
         Ok(g)
     }
@@ -169,15 +192,16 @@ impl ThreeFactorStdp {
     ) {
         let s = syn as usize;
         let m_eff = dopamine - self.beta * noradrenaline;
+        let m_gate = if e_ij < 0.0 { m_eff.max(0.0) } else { m_eff };
         let mu = slabs.metaplasticity[s];
         let w = slabs.weights[s];
-        let raw = self.eta * m_eff * e_ij * (1.0 - mu);
+        let raw = self.eta * m_gate * e_ij * (1.0 - mu);
         let dw = if raw >= 0.0 {
             raw * (1.0 - (w / self.w_max)).max(0.0)
         } else {
             raw * (w / self.w_max).max(0.0)
         };
-        slabs.weights[s] = (w + dw).max(0.0);
+        slabs.weights[s] = (w + dw).clamp(0.0, self.w_max);
         // Slow exponential unlock of the metaplasticity lock.
         slabs.metaplasticity[s] = mu * (-(dt_ms / self.tau_mu_ms)).exp();
     }
@@ -201,15 +225,16 @@ impl ThreeFactorStdp {
     ) {
         let s = syn as usize;
         let m_eff = dopamine - self.beta * noradrenaline;
+        let m_gate = if e_ij < 0.0 { m_eff.max(0.0) } else { m_eff };
         let mu = slabs.metaplasticity[s];
         let w = slabs.weights[s];
-        let raw = self.eta * m_eff * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0);
+        let raw = self.eta * m_gate * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0);
         let dw = if raw >= 0.0 {
             raw * (1.0 - (w / self.w_max)).max(0.0)
         } else {
             raw * (w / self.w_max).max(0.0)
         };
-        slabs.weights[s] = (w + dw).max(0.0);
+        slabs.weights[s] = (w + dw).clamp(0.0, self.w_max);
         // Meaningful reinforcement locks metaplasticity before relaxation.
         let mu = if dw.abs() > 0.002 {
             (mu + 0.08).min(0.95)
@@ -597,6 +622,42 @@ mod tests {
             slabs.weights[s_ba as usize] < 2.0,
             "anti-causal post-before-pre must depress (got {})",
             slabs.weights[s_ba as usize]
+        );
+    }
+
+    #[test]
+    fn astrocyte_gate_tracks_high_neuron_ids_above_512() {
+        let mut gate = AstrocyteGate::new();
+        for &id in &[512u32, 513, 4096, 65_535] {
+            assert_eq!(gate.astrocyte_trace(id), 0.0);
+            gate.on_spike(id);
+            assert!(gate.astrocyte_trace(id) > 0.0);
+            assert!(gate.plasticity_gate(id) < 1.0);
+        }
+    }
+
+    #[test]
+    fn anti_causal_ltd_never_potentiates_under_high_noradrenaline() {
+        let stdp = ThreeFactorStdp::default();
+        let mut slabs = SynapseSlabAllocator::new(64);
+        let s0 = slabs.add_synapse(0, 1, 2.0, 1_000).unwrap();
+        let s1 = slabs.add_synapse(2, 3, 2.0, 1_000).unwrap();
+        let w0_before = slabs.weights[s0 as usize];
+        let w1_before = slabs.weights[s1 as usize];
+
+        // dopamine = 0.2, noradrenaline = 1.0 => m_eff < 0.0; e_ij = -0.8 (anti-causal LTD).
+        stdp.apply(&mut slabs, s0, 10.0, 0.2, 1.0, -0.8);
+        stdp.apply_astrocyte_gated(&mut slabs, s1, 10.0, 0.2, 1.0, -0.8, 1.0);
+
+        assert!(
+            slabs.weights[s0 as usize] <= w0_before,
+            "apply: anti-causal LTD must never potentiate (before={w0_before}, after={})",
+            slabs.weights[s0 as usize]
+        );
+        assert!(
+            slabs.weights[s1 as usize] <= w1_before,
+            "apply_astrocyte_gated: anti-causal LTD must never potentiate (before={w1_before}, after={})",
+            slabs.weights[s1 as usize]
         );
     }
 }
