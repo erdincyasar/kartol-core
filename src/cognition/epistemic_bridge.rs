@@ -29,6 +29,13 @@ pub struct FeatureChunk {
 pub struct FeatureChunker {
     pub chunks: [FeatureChunk; MAX_FEATURES],
     pub len: usize,
+    /// Phase 16 Step 1B: per-slot generation counter for feature IDs. Bumped
+    /// whenever a slot is reused by eviction so stale `u16` IDs held by the
+    /// `RuleTable`, `EpisodicBuffer`, or daemon feature-chain variables can be
+    /// detected as aliases. `0` is reserved as invalid/unset.
+    pub generation: [u16; MAX_FEATURES],
+    /// Phase 16 Step 1B: total number of slot evictions (observability).
+    pub evicted_count: u64,
     last_neuron: Option<u32>,
     last_t_us: u64,
 }
@@ -44,6 +51,8 @@ impl FeatureChunker {
         FeatureChunker {
             chunks: [FeatureChunk::default(); MAX_FEATURES],
             len: 0,
+            generation: [1; MAX_FEATURES],
+            evicted_count: 0,
             last_neuron: None,
             last_t_us: 0,
         }
@@ -51,6 +60,8 @@ impl FeatureChunker {
 
     /// Observe a sensory spike; pairs occurring within `window_us` form/reinforce
     /// a `FeatureChunk`, returning `Some(id)` once `co_count >= promote_at`.
+    /// Thin wrapper over [`observe_spike_with_protection`](Self::observe_spike_with_protection)
+    /// with an empty protection mask (kept so zero existing callers break).
     pub fn observe_sensory_spike(
         &mut self,
         neuron: u32,
@@ -58,7 +69,34 @@ impl FeatureChunker {
         window_us: u64,
         promote_at: u32,
     ) -> Option<u16> {
+        self.observe_spike_with_protection(neuron, t_us, window_us, promote_at, 0)
+            .0
+            .map(|(id, _)| id)
+    }
+
+    /// Phase 16 Step 1B: generation-aware spike observation with eviction
+    /// protection. Returns `(promoted_id_and_generation, evicted_slot_id)`.
+    ///
+    /// Eviction priority when saturated:
+    /// 1. Weakest unpromoted slot (`!promoted`, lowest `co_count`).
+    /// 2. If all promoted: weakest promoted slot NOT set in `protected_mask`
+    ///    (bit `i` of the mask protects feature ID `i`).
+    /// 3. If all 128 slots are protected: weakest promoted slot overall, so
+    ///    the chunker never deadlocks.
+    ///
+    /// On eviction the victim slot's generation is bumped (`wrapping_add(1)`,
+    /// floored at `1`) and `evicted_count` incremented, so downstream holders
+    /// of the old `u16` ID can detect the aliasing.
+    pub fn observe_spike_with_protection(
+        &mut self,
+        neuron: u32,
+        t_us: u64,
+        window_us: u64,
+        promote_at: u32,
+        protected_mask: u128,
+    ) -> (Option<(u16, u16)>, Option<u16>) {
         let mut promoted_id = None;
+        let mut evicted_slot = None;
         if let Some(prev) = self.last_neuron {
             if prev != neuron && t_us.saturating_sub(self.last_t_us) <= window_us {
                 let mut found = None;
@@ -82,7 +120,7 @@ impl FeatureChunker {
                     self.len += 1;
                     i
                 } else {
-                    // Saturated: evict weakest unpromoted slot (or weakest overall).
+                    // Saturated: eviction priority 1 — weakest unpromoted slot.
                     let mut victim = usize::MAX;
                     let mut best = u32::MAX;
                     for i in 0..self.len {
@@ -92,13 +130,30 @@ impl FeatureChunker {
                         }
                     }
                     if victim == usize::MAX {
+                        // Priority 2 — weakest promoted slot NOT protected.
                         for i in 0..self.len {
-                            if self.chunks[i].co_count < best {
+                            let protected = (protected_mask >> i) & 1 != 0;
+                            if !protected && self.chunks[i].co_count < best {
                                 best = self.chunks[i].co_count;
                                 victim = i;
                             }
                         }
                     }
+                    if victim == usize::MAX {
+                        // Priority 3 — all protected: weakest promoted overall
+                        // so the chunker never deadlocks.
+                        for (i, ch) in self.chunks.iter().enumerate().take(self.len) {
+                            if ch.co_count < best {
+                                best = ch.co_count;
+                                victim = i;
+                            }
+                        }
+                    }
+                    // Generation integrity: bump the victim slot's generation
+                    // and count the eviction for observability.
+                    self.generation[victim] = self.generation[victim].wrapping_add(1).max(1);
+                    self.evicted_count = self.evicted_count.wrapping_add(1);
+                    evicted_slot = Some(victim as u16);
                     self.chunks[victim] = FeatureChunk {
                         id: victim as u16,
                         n_a: prev,
@@ -113,14 +168,26 @@ impl FeatureChunker {
                     c.co_count = c.co_count.saturating_add(1);
                     if c.co_count >= promote_at {
                         c.promoted = true;
-                        promoted_id = Some(c.id);
+                        let id = c.id;
+                        promoted_id = Some((id, self.generation[id as usize]));
                     }
                 }
             }
         }
         self.last_neuron = Some(neuron);
         self.last_t_us = t_us;
-        promoted_id
+        (promoted_id, evicted_slot)
+    }
+
+    /// Phase 16 Step 1B: current generation of feature slot `id`; returns `0`
+    /// (invalid/unset) if out of bounds.
+    #[inline]
+    pub fn generation_of(&self, id: u16) -> u16 {
+        if (id as usize) < MAX_FEATURES {
+            self.generation[id as usize]
+        } else {
+            0
+        }
     }
 
     #[inline]
@@ -366,6 +433,80 @@ impl RuleTable {
             return true;
         }
         false
+    }
+
+    /// Phase 16 Step 1B: bitmask of feature IDs (`< 128`) referenced as
+    /// `pre_feature` or `post_feature` by any `Verified` rule. Used to protect
+    /// verified-feature chunks from eviction in
+    /// [`FeatureChunker::observe_spike_with_protection`]. Zero heap.
+    pub fn verified_feature_mask(&self) -> u128 {
+        let mut mask = 0u128;
+        for r in self.rules[..self.len].iter() {
+            if r.status == RuleStatus::Verified {
+                if (r.pre_feature as usize) < MAX_FEATURES {
+                    mask |= 1u128 << r.pre_feature;
+                }
+                if (r.post_feature as usize) < MAX_FEATURES {
+                    mask |= 1u128 << r.post_feature;
+                }
+            }
+        }
+        mask
+    }
+
+    /// Phase 16 Step 1B: invalidate a feature ID by compact-removing (in
+    /// place, zero heap) every rule whose `pre_feature` or `post_feature`
+    /// equals `fid`; returns the number of rules removed. Guarantees a reused
+    /// chunker slot ID never matches old rule meaning.
+    pub fn invalidate_feature(&mut self, fid: u16) -> usize {
+        let mut removed = 0usize;
+        let mut w = 0usize;
+        for r in 0..self.len {
+            let rule = self.rules[r];
+            if rule.pre_feature == fid || rule.post_feature == fid {
+                removed += 1;
+            } else {
+                self.rules[w] = rule;
+                w += 1;
+            }
+        }
+        for slot in self.rules[w..self.len].iter_mut() {
+            *slot = TransitionRule::default();
+        }
+        self.len = w;
+        removed
+    }
+
+    /// Phase 16 Step 1B: serialize the `KRTLCHK5` provenance extension —
+    /// for every slot `0..MAX_RULES`: `replay_support: u16` (LE) +
+    /// `provenance: u8`. Fixed `MAX_RULES * 3` bytes; cold path only.
+    /// `encode_binary`/`decode_binary` stay byte-for-byte unchanged so
+    /// `KRTLCHK2`/`v3`/`v4` remain compatible.
+    pub fn encode_provenance_ext(&self, out: &mut Vec<u8>) {
+        for r in self.rules.iter() {
+            put_u16(out, r.replay_support);
+            put_u8(out, r.provenance as u8);
+        }
+    }
+
+    /// Phase 16 Step 1B: deserialize the `KRTLCHK5` provenance extension and
+    /// restore `replay_support` / `provenance` on `self.rules`.
+    pub fn decode_provenance_ext(
+        &mut self,
+        bytes: &[u8],
+        cursor: &mut usize,
+    ) -> Result<(), &'static str> {
+        for r in self.rules.iter_mut() {
+            r.replay_support = get_u16(bytes, cursor)?;
+            let tag = get_u8(bytes, cursor)?;
+            r.provenance = match tag {
+                0 => RuleProvenance::External,
+                1 => RuleProvenance::ReplayCandidate,
+                2 => RuleProvenance::Hybrid,
+                _ => return Err("invalid enum tag"),
+            };
+        }
+        Ok(())
     }
 }
 
@@ -970,5 +1111,128 @@ mod tests {
         }
         let mut cur = 0usize;
         assert!(SynapticTagRing::decode_binary(&buf[..buf.len() - 1], &mut cur).is_err());
+    }
+
+    #[test]
+    fn feature_chunker_all_promoted_eviction_bumps_generation_and_invalidates_rules() {
+        let mut fc = FeatureChunker::new();
+        // Fill all 128 slots as promoted: distinct neuron pairs, each pair
+        // observed twice within the window so co_count reaches promote_at.
+        let mut t = 1_000u64;
+        for k in 0..MAX_FEATURES as u32 {
+            fc.observe_sensory_spike(2 * k, t, 500, 2);
+            t += 10;
+            fc.observe_sensory_spike(2 * k + 1, t, 500, 2);
+            t += 10_000; // break the window so pairs never chain
+            fc.observe_sensory_spike(2 * k, t, 500, 2);
+            t += 10;
+            fc.observe_sensory_spike(2 * k + 1, t, 500, 2);
+            t += 10_000;
+        }
+        assert_eq!(fc.len, MAX_FEATURES);
+        assert!(fc.chunks.iter().all(|c| c.promoted));
+        assert_eq!(fc.evicted_count, 0);
+        assert!(fc.generation.iter().all(|&g| g == 1));
+
+        // A Verified rule protects feature IDs 5 and 6.
+        let mut rules = RuleTable::new();
+        rules.record_outcome(5, 6, true, 1);
+        rules.record_outcome(5, 6, true, 2);
+        rules.record_outcome(5, 6, true, 3);
+        rules.record_outcome(5, 6, true, 4);
+        rules.record_outcome(5, 6, true, 5);
+        rules.record_outcome(5, 6, true, 6);
+        assert_eq!(rules.rules[0].status, RuleStatus::Verified);
+        let mask = rules.verified_feature_mask();
+        assert_ne!(mask & (1 << 5), 0);
+        assert_ne!(mask & (1 << 6), 0);
+
+        // Force eviction with the verified mask: the weakest promoted slot is
+        // NOT protected, so it gets evicted (no deadlock) and its generation
+        // bumps from 1 to 2.
+        let weakest = fc.chunks[..fc.len]
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, c)| c.co_count)
+            .unwrap()
+            .0;
+        assert_eq!(mask >> weakest & 1, 0);
+        // Eviction requires an in-window pair: the loop ended 10_000us after
+        // the last spike, so step back inside the 500us window.
+        let t_in = t - 10_000 + 100;
+        let (_, evicted) = fc.observe_spike_with_protection(9_000, t_in, 500, 2, mask);
+        assert_eq!(evicted, Some(weakest as u16));
+        assert_eq!(fc.generation[weakest], 2);
+        assert_eq!(fc.evicted_count, 1);
+        // Reused slot no longer carries the old meaning.
+        assert!(!fc.chunks[weakest].promoted);
+
+        // Invalidating the evicted feature clears every old rule referencing
+        // it, so the reused ID never matches old meaning.
+        rules.record_outcome(weakest as u16, 7, true, 7);
+        let removed = rules.invalidate_feature(weakest as u16);
+        assert!(removed >= 1);
+        assert!(rules
+            .rules[..rules.len]
+            .iter()
+            .all(|r| r.pre_feature != weakest as u16 && r.post_feature != weakest as u16));
+
+        // All-protected mask: priority 3 kicks in (weakest promoted overall),
+        // still no deadlock.
+        let all: u128 = if MAX_FEATURES >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << MAX_FEATURES) - 1
+        };
+        let (_, evicted2) = fc.observe_spike_with_protection(9_500, t_in + 200, 500, 2, all);
+        assert!(evicted2.is_some());
+        assert_eq!(fc.evicted_count, 2);
+    }
+
+    #[test]
+    fn rule_table_provenance_ext_roundtrip_preserves_effective_confidence() {
+        let mut rules = RuleTable::new();
+        // External rule with evidence.
+        rules.record_outcome(1, 2, true, 10);
+        rules.record_outcome(1, 2, true, 20);
+        rules.record_outcome(1, 2, false, 30);
+        // ReplayCandidate rule via replay support.
+        assert!(rules.record_replay_support(3, 4, 40));
+        assert_eq!(rules.rules[1].provenance, RuleProvenance::ReplayCandidate);
+        // Hybrid rule: replay support then external confirmation.
+        assert!(rules.record_replay_support(5, 6, 50));
+        rules.record_outcome(5, 6, true, 60);
+        assert_eq!(rules.rules[2].provenance, RuleProvenance::Hybrid);
+
+        let mut buf = Vec::new();
+        rules.encode_binary(&mut buf);
+        let base_len = buf.len();
+        rules.encode_provenance_ext(&mut buf);
+        assert_eq!(buf.len() - base_len, MAX_RULES * 3);
+
+        let mut cur = 0usize;
+        let mut decoded = RuleTable::decode_binary(&buf, &mut cur).expect("decode binary");
+        decoded.decode_provenance_ext(&buf, &mut cur).expect("decode ext");
+        assert_eq!(cur, buf.len());
+
+        for i in 0..rules.len {
+            assert_eq!(decoded.rules[i].replay_support, rules.rules[i].replay_support);
+            assert_eq!(decoded.rules[i].provenance, rules.rules[i].provenance);
+            assert_eq!(
+                decoded.rules[i].effective_confidence().to_bits(),
+                rules.rules[i].effective_confidence().to_bits()
+            );
+        }
+        // Empty slots round-trip too.
+        for rule in decoded.rules.iter().skip(rules.len) {
+            assert_eq!(rule.replay_support, 0);
+            assert_eq!(rule.provenance, RuleProvenance::External);
+        }
+        // Truncated extension is rejected.
+        let mut cur = 0usize;
+        let mut tmp = RuleTable::decode_binary(&buf, &mut cur).expect("decode binary");
+        assert!(tmp
+            .decode_provenance_ext(&buf[..buf.len() - 1], &mut cur)
+            .is_err());
     }
 }

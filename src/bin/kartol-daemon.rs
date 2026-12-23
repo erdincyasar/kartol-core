@@ -42,9 +42,9 @@ use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
 use kartol_core::persistence::{
-    fnv1a_64, load_checkpoint_v4, save_checkpoint_v4_atomic, CognitiveStateMut,
+    fnv1a_64, load_checkpoint_v5, save_checkpoint_v5_atomic, CognitiveStateMut,
     CognitiveStateRef, ContinuityStateMut, ContinuityStateRef, DaemonContinuityState,
-    ExtendedCognitiveMut, ExtendedCognitiveRef,
+    ExtendedCognitiveMut, ExtendedCognitiveRef, V5ChainRefs, V5ResumeTargets,
 };
 use kartol_core::plasticity::btsp::BtspRule;
 use kartol_core::plasticity::stdp_three_factor::{
@@ -713,6 +713,10 @@ fn main() -> io::Result<()> {
     let total_neurons: u32 = 384;
     let mut t_offset_us = 0u64;
     let mut resumed = false;
+    // Phase 16 Step 1B: generation-validated chain references restored by a
+    // v5 resume, applied once `last_promoted_feat` / `prev2_promoted_feat`
+    // are declared below.
+    let mut resumed_v5_chain: Option<V5ChainRefs> = None;
 
     // Event-driven epistemic curiosity (Phase 6 / Faz 3B): zero wall-clock
     // `dt` growth — drive only rises from real prediction errors, omissions,
@@ -729,7 +733,10 @@ fn main() -> io::Result<()> {
     if cfg.resume {
         if let Some(ref chk_path) = cfg.checkpoint_path {
             if chk_path.exists() {
-                match load_checkpoint_v4(
+                // Phase 16 Step 1B: v5 resume also restores generation-validated
+                // feature-chain references and detects URCHIN model drift.
+                let mut v5_targets = V5ResumeTargets::default();
+                match load_checkpoint_v5(
                     chk_path,
                     &mut arena,
                     &mut slabs,
@@ -752,12 +759,23 @@ fn main() -> io::Result<()> {
                         continuity: &mut continuity,
                         urchin: seq_organ.as_mut(),
                     },
+                    &mut v5_targets,
                 ) {
                     Ok(saved_t_us) => {
                         t_offset_us = saved_t_us;
                         pm.advance(t_offset_us);
                         young_neurons = continuity.young_neurons;
                         young_count = (continuity.young_count as usize).min(young_neurons.len());
+                        resumed_v5_chain = Some((
+                            v5_targets.last_promoted_feat,
+                            v5_targets.prev2_promoted_feat,
+                        ));
+                        if v5_targets.urchin_fingerprint_mismatch {
+                            eprintln!(
+                                "warn: URCHIN model fingerprint mismatch — organ runtime state \
+                                 not resumed (fresh organ kept), cognitive state intact"
+                            );
+                        }
                         resumed = true;
                     }
                     Err(e) => {
@@ -829,6 +847,12 @@ fn main() -> io::Result<()> {
     let mut last_promoted_feat: Option<u16> = None;
     // Phase 10 Step 2B: causal feature-chain tracking for real episodic traces.
     let mut prev2_promoted_feat: Option<u16> = None;
+    // Phase 16 Step 1B: apply generation-validated chain references from a
+    // v5 resume (discarded references stay `None`).
+    if let Some((last_ref, prev2_ref)) = resumed_v5_chain {
+        last_promoted_feat = last_ref.map(|(id, _)| id);
+        prev2_promoted_feat = prev2_ref.map(|(id, _)| id);
+    }
     // Phase 10 Step 2B: zero-heap ring of recently active (spike-transmitting) synapses.
     let mut active_syns = ActiveSynapseRing::new();
     // Phase 10 Step 3A: deterministic rotation cursor for embodied N_EXPLORE targets.
@@ -1439,7 +1463,28 @@ fn main() -> io::Result<()> {
                         // anchor for any young neuron spawned by neurogenesis.
                         last_sensory_neuron = ev.neuron;
                     }
-                    if let Some(fid) = chunker.observe_sensory_spike(ev.neuron, ev.t_us, 500_000, 2)
+                    // Phase 16 Step 1B: promotion with RuleTable protection —
+                    // Verified rules' features are never evicted; when a slot
+                    // IS evicted for reuse, invalidate its rules and episodic
+                    // traces and drop any chain reference to the stale ID.
+                    let (promoted, evicted_fid) = chunker.observe_spike_with_protection(
+                        ev.neuron,
+                        ev.t_us,
+                        500_000,
+                        2,
+                        rules.verified_feature_mask(),
+                    );
+                    if let Some(old_fid) = evicted_fid {
+                        rules.invalidate_feature(old_fid);
+                        dmn.invalidate_feature_node(old_fid);
+                        if last_promoted_feat == Some(old_fid) {
+                            last_promoted_feat = None;
+                        }
+                        if prev2_promoted_feat == Some(old_fid) {
+                            prev2_promoted_feat = None;
+                        }
+                    }
+                    if let Some((fid, _gen)) = promoted
                     {
                         if let Some(prev_fid) = last_promoted_feat {
                             if prev_fid != fid {
@@ -2077,7 +2122,7 @@ fn main() -> io::Result<()> {
                 continuity.epistemic_bootstrapped = epistemic_bootstrapped;
                 continuity.last_endogenous_summon_us = last_endogenous_summon_us;
                 continuity.curiosity_evidence = curiosity_evidence;
-                if let Err(e) = save_checkpoint_v4_atomic(
+                if let Err(e) = save_checkpoint_v5_atomic(
                     chk_path,
                     now_us,
                     &arena,
@@ -2101,6 +2146,10 @@ fn main() -> io::Result<()> {
                         continuity: &continuity,
                         urchin: seq_organ.as_ref(),
                     },
+                    // Phase 16 Step 1B: persist the causal feature chain with
+                    // live generations so a resume can validate it.
+                    last_promoted_feat.map(|id| (id, chunker.generation_of(id))),
+                    prev2_promoted_feat.map(|id| (id, chunker.generation_of(id))),
                 ) {
                     eprintln!("warn: periodic checkpoint save failed: {}", e);
                 }
@@ -2117,7 +2166,7 @@ fn main() -> io::Result<()> {
         continuity.epistemic_bootstrapped = epistemic_bootstrapped;
         continuity.last_endogenous_summon_us = last_endogenous_summon_us;
         continuity.curiosity_evidence = curiosity_evidence;
-        save_checkpoint_v4_atomic(
+        save_checkpoint_v5_atomic(
             chk_path,
             final_t_us,
             &arena,
@@ -2141,6 +2190,10 @@ fn main() -> io::Result<()> {
                 continuity: &continuity,
                 urchin: seq_organ.as_ref(),
             },
+            // Phase 16 Step 1B: persist the causal feature chain with live
+            // generations so a resume can validate it.
+            last_promoted_feat.map(|id| (id, chunker.generation_of(id))),
+            prev2_promoted_feat.map(|id| (id, chunker.generation_of(id))),
         )
         .map_err(io::Error::other)?;
     }

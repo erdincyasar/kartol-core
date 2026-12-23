@@ -21,7 +21,7 @@ use crate::action::basal_ganglia::ActionSelection;
 use crate::arena::neuron_arena::{NeuronArena, NEURON_CAPACITY};
 use crate::arena::synapse_slab::SynapseSlabAllocator;
 use crate::cognition::contingency::{ContingencyTracker, SensoryLexicon};
-use crate::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagRing};
+use crate::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagRing, MAX_FEATURES, MAX_RULES};
 use crate::cognition::epistemic_prediction::EpistemicPredictionEngine;
 use crate::cognition::sequence_organ::SequencePredictionOrgan;
 use crate::cognition::metacognitive::MetacognitiveMonitor;
@@ -37,6 +37,55 @@ pub const CHECKPOINT_MAGIC_V3: [u8; 8] = *b"KRTLCHK3";
 pub const CHECKPOINT_VERSION_V3: u32 = 3;
 pub const CHECKPOINT_MAGIC_V4: [u8; 8] = *b"KRTLCHK4";
 pub const CHECKPOINT_VERSION_V4: u32 = 4;
+/// Phase 16 Step 1B — v5 adds a fixed-size integrity extension block after
+/// the full v4 payload: FeatureChunker generations + eviction counter,
+/// RuleTable provenance/replay-support extension, validated feature-chain
+/// references, and the URCHIN model fingerprint.
+pub const CHECKPOINT_MAGIC_V5: [u8; 8] = *b"KRTLCHK5";
+pub const CHECKPOINT_VERSION_V5: u32 = 5;
+
+/// FeatureChunker generation counter: one `u16` per feature slot.
+pub const V5_EXT_GENERATION_BYTES: usize = MAX_FEATURES * 2;
+/// FeatureChunker lifetime eviction counter (`u64`).
+pub const V5_EXT_EVICTED_COUNT_BYTES: usize = 8;
+/// RuleTable provenance extension: `replay_support` (`u16`) + `provenance`
+/// (`u8`) per rule slot.
+pub const V5_EXT_PROVENANCE_BYTES: usize = MAX_RULES * 3;
+/// One feature-chain reference: presence tag (`u8`) + id (`u16`) +
+/// generation (`u16`).
+pub const V5_EXT_CHAIN_REF_BYTES: usize = 5;
+/// URCHIN model fingerprint (`u64`); zero when no organ was attached.
+pub const V5_EXT_FINGERPRINT_BYTES: usize = 8;
+/// Total fixed size of the v5 extension block (666 bytes), computed from the
+/// component sizes so it can never drift from the layout.
+pub const V5_EXT_BYTES: usize = V5_EXT_GENERATION_BYTES
+    + V5_EXT_EVICTED_COUNT_BYTES
+    + V5_EXT_PROVENANCE_BYTES
+    + 2 * V5_EXT_CHAIN_REF_BYTES
+    + V5_EXT_FINGERPRINT_BYTES;
+
+/// Phase 16 Step 1B — generation-validated feature-chain references restored
+/// by a `KRTLCHK5` resume: `(last_promoted_feat, prev2_promoted_feat)`, each
+/// an `Option<(feature_id, generation)>`.
+pub type V5ChainRefs = (Option<(u16, u16)>, Option<(u16, u16)>);
+
+/// Phase 16 Step 1B — outputs of a `KRTLCHK5` resume that the daemon must
+/// wire back into its runtime state (the checkpoint payload itself only
+/// carries the data, not the live structures).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V5ResumeTargets {
+    /// `(feature_id, generation)` of `last_promoted_feat`, or `None` when the
+    /// saved reference was absent or failed generation validation.
+    pub last_promoted_feat: Option<(u16, u16)>,
+    /// `(feature_id, generation)` of `prev2_promoted_feat`, same validation.
+    pub prev2_promoted_feat: Option<(u16, u16)>,
+    /// Saved URCHIN fingerprint stored in the checkpoint (zero when none).
+    pub urchin_fingerprint: u64,
+    /// True when an organ was attached but its fingerprint did not match the
+    /// saved one: runtime state was NOT restored, the organ keeps its fresh
+    /// state while RuleTable / EpisodicBuffer stay intact.
+    pub urchin_fingerprint_mismatch: bool,
+}
 const HEADER_SIZE: usize = 8 + 4 + 8 + 8 + 8; // 36 bytes
 
 /// Binary checkpoint header (little-endian).
@@ -380,6 +429,97 @@ pub fn save_checkpoint_v4_atomic(
     Ok(())
 }
 
+/// Save core + v2 cognitive + v3 self-model + v4 continuity + Phase 16 v5
+/// integrity extension (`KRTLCHK5`) atomically. The extension block carries
+/// FeatureChunker generations/eviction count, RuleTable provenance, validated
+/// feature-chain references, and the URCHIN model fingerprint.
+#[allow(clippy::too_many_arguments)]
+pub fn save_checkpoint_v5_atomic(
+    path: &Path,
+    t_us: u64,
+    arena: &NeuronArena,
+    slabs: &SynapseSlabAllocator,
+    bus: &NeuromodulatorBus,
+    dmn: &EpisodicBuffer,
+    state: ContinuityStateRef<'_>,
+    last_promoted_feat: Option<(u16, u16)>,
+    prev2_promoted_feat: Option<(u16, u16)>,
+) -> Result<(), CheckpointError> {
+    let mut payload = Vec::with_capacity(4 * 1024 * 1024);
+    write_core_payload(
+        &CheckpointState {
+            t_us,
+            arena,
+            slabs,
+            bus,
+            dmn,
+        },
+        &mut payload,
+    );
+    state.ext.cog.contingency.encode_binary(&mut payload);
+    state.ext.cog.lexicon.encode_binary(&mut payload);
+    state.ext.cog.chunker.encode_binary(&mut payload);
+    state.ext.cog.rules.encode_binary(&mut payload);
+    state.ext.cog.tags.encode_binary(&mut payload);
+    state.ext.cog.action_selection.encode_binary(&mut payload);
+    state.ext.metacog.encode_binary(&mut payload);
+    state.ext.astro.encode_binary(&mut payload);
+    state.ext.epistemic_engine.encode_binary(&mut payload);
+    state.continuity.encode_binary(&mut payload);
+    match state.urchin {
+        Some(u) => {
+            payload.push(1);
+            u.encode_runtime_state(&mut payload);
+        }
+        None => {
+            payload.push(0);
+        }
+    }
+
+    // --- Phase 16 Step 1B: fixed-size integrity extension block ---
+    let ext_start = payload.len();
+    // (a) FeatureChunker generation counters + lifetime eviction count.
+    for &g in state.ext.cog.chunker.generation.iter() {
+        payload.extend_from_slice(&g.to_le_bytes());
+    }
+    write_u64(&mut payload, state.ext.cog.chunker.evicted_count);
+    // (b) RuleTable provenance / replay-support extension.
+    state.ext.cog.rules.encode_provenance_ext(&mut payload);
+    // (c) Feature-chain references (presence tag + id + generation). Every
+    // reference always occupies the full V5_EXT_CHAIN_REF_BYTES so the
+    // extension block stays fixed-size; an absent reference is stored as a
+    // zero tag with zero-padded id/generation.
+    for reference in [last_promoted_feat, prev2_promoted_feat] {
+        match reference {
+            Some((id, gen)) => {
+                payload.push(1);
+                payload.extend_from_slice(&id.to_le_bytes());
+                payload.extend_from_slice(&gen.to_le_bytes());
+            }
+            None => {
+                payload.push(0);
+                payload.extend_from_slice(&0u16.to_le_bytes());
+                payload.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
+    }
+    // (d) URCHIN model fingerprint (zero when no organ attached).
+    write_u64(
+        &mut payload,
+        state.urchin.map(|u| u.model_fingerprint()).unwrap_or(0),
+    );
+    debug_assert_eq!(payload.len() - ext_start, V5_EXT_BYTES);
+
+    write_file_atomic(
+        path,
+        CHECKPOINT_MAGIC_V5,
+        CHECKPOINT_VERSION_V5,
+        t_us,
+        &payload,
+    )?;
+    Ok(())
+}
+
 fn write_core_payload(state: &CheckpointState<'_>, payload: &mut Vec<u8>) {
     // 1) NeuronArena
     write_u64(payload, NEURON_CAPACITY as u64);
@@ -504,7 +644,7 @@ pub fn load_checkpoint_v2(
     cog: CognitiveStateMut<'_>,
 ) -> Result<u64, CheckpointError> {
     let data = fs::read(path)?;
-    load_v2_payload(&data, arena, slabs, bus, dmn, cog, None, None)
+    load_v2_payload(&data, arena, slabs, bus, dmn, cog, None, None, None)
 }
 
 /// Validate and restore a v3 (`KRTLCHK3`) checkpoint into pre-allocated core
@@ -527,6 +667,7 @@ pub fn load_checkpoint_v3(
         dmn,
         ext.cog,
         Some((ext.metacog, ext.astro, ext.epistemic_engine)),
+        None,
         None,
     )
 }
@@ -554,10 +695,67 @@ pub fn load_checkpoint_v4(
             state.ext.epistemic_engine,
         )),
         Some((state.continuity, state.urchin)),
+        None,
     )
 }
 
-/// Shared v1/v2/v3/v4 load path.
+/// Validate and restore a v5 (`KRTLCHK5`) checkpoint (or any legacy
+/// v1/v2/v3/v4 file). Beyond the full v4 restore, the fixed-size extension
+/// block is decoded into `targets`: FeatureChunker generations and the
+/// eviction counter are applied to the restored chunker, RuleTable
+/// provenance/replay-support to the restored rule table, and the feature
+/// chain references are generation-validated (a reference whose generation
+/// does not match the restored chunker is discarded as `None`). The saved
+/// URCHIN fingerprint is compared against the attached organ: on mismatch
+/// the runtime state is NOT decoded (the organ keeps its fresh state) and
+/// `targets.urchin_fingerprint_mismatch` is set.
+pub fn load_checkpoint_v5(
+    path: &Path,
+    arena: &mut NeuronArena,
+    slabs: &mut SynapseSlabAllocator,
+    bus: &mut NeuromodulatorBus,
+    dmn: &mut EpisodicBuffer,
+    mut state: ContinuityStateMut<'_>,
+    targets: &mut V5ResumeTargets,
+) -> Result<u64, CheckpointError> {
+    let data = fs::read(path)?;
+
+    // Pre-scan the trailing extension block (only present in v5 files) so a
+    // fingerprint mismatch can suppress the URCHIN runtime decode below.
+    if data.len() >= HEADER_SIZE + V5_EXT_BYTES && data.starts_with(&CHECKPOINT_MAGIC_V5) {
+        let payload = &data[HEADER_SIZE..];
+        let ext = &payload[payload.len() - V5_EXT_BYTES..];
+        let saved_fp = u64::from_le_bytes(
+            ext[V5_EXT_BYTES - V5_EXT_FINGERPRINT_BYTES..]
+                .try_into()
+                .unwrap(),
+        );
+        if let Some(u) = state.urchin.as_ref() {
+            if saved_fp != 0 && saved_fp != u.model_fingerprint() {
+                targets.urchin_fingerprint_mismatch = true;
+                state.urchin = None; // keep the organ's fresh state
+            }
+        }
+    }
+
+    load_v2_payload(
+        &data,
+        arena,
+        slabs,
+        bus,
+        dmn,
+        state.ext.cog,
+        Some((
+            state.ext.metacog,
+            state.ext.astro,
+            state.ext.epistemic_engine,
+        )),
+        Some((state.continuity, state.urchin)),
+        Some(targets),
+    )
+}
+
+/// Shared v1/v2/v3/v4/v5 load path.
 #[allow(clippy::too_many_arguments)]
 fn load_v2_payload(
     data: &[u8],
@@ -575,6 +773,7 @@ fn load_v2_payload(
         &mut DaemonContinuityState,
         Option<&mut SequencePredictionOrgan>,
     )>,
+    v5_ext: Option<&mut V5ResumeTargets>,
 ) -> Result<u64, CheckpointError> {
     if data.len() < HEADER_SIZE {
         return Err(CheckpointError::Truncated);
@@ -592,12 +791,16 @@ fn load_v2_payload(
     if magic != CHECKPOINT_MAGIC_V2
         && magic != CHECKPOINT_MAGIC_V3
         && magic != CHECKPOINT_MAGIC_V4
+        && magic != CHECKPOINT_MAGIC_V5
     {
         return Err(CheckpointError::InvalidMagic);
     }
-    let is_v3_or_v4 = magic == CHECKPOINT_MAGIC_V3 || magic == CHECKPOINT_MAGIC_V4;
-    let is_v4 = magic == CHECKPOINT_MAGIC_V4;
-    let (exp_magic, exp_version) = if is_v4 {
+    let is_v5 = magic == CHECKPOINT_MAGIC_V5;
+    let is_v4 = magic == CHECKPOINT_MAGIC_V4 || is_v5;
+    let is_v3_or_v4 = magic == CHECKPOINT_MAGIC_V3 || is_v4;
+    let (exp_magic, exp_version) = if is_v5 {
+        (CHECKPOINT_MAGIC_V5, CHECKPOINT_VERSION_V5)
+    } else if magic == CHECKPOINT_MAGIC_V4 {
         (CHECKPOINT_MAGIC_V4, CHECKPOINT_VERSION_V4)
     } else if magic == CHECKPOINT_MAGIC_V3 {
         (CHECKPOINT_MAGIC_V3, CHECKPOINT_VERSION_V3)
@@ -652,9 +855,9 @@ fn load_v2_payload(
         ContingencyTracker::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
     let lexicon =
         SensoryLexicon::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
-    let chunker =
+    let mut chunker =
         FeatureChunker::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
-    let rules = RuleTable::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
+    let mut rules = RuleTable::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
     let tags =
         SynapticTagRing::decode_binary(cog_bytes, &mut cur).map_err(|_| CheckpointError::Truncated)?;
     let action_selection =
@@ -700,8 +903,77 @@ fn load_v2_payload(
             cur += SequencePredictionOrgan::RUNTIME_STATE_BYTES;
         }
     }
-    if cur != cog_bytes.len() {
+    if cur != cog_bytes.len() && !is_v5 {
         return Err(CheckpointError::Truncated);
+    }
+
+    // Phase 16 Step 1B: v5 files carry the fixed-size integrity extension
+    // block after the v4 payload. Decode it into the restored chunker/rules
+    // temporaries and generation-validate the chain references BEFORE the
+    // commit below, so a corrupt extension leaves targets untouched.
+    if is_v5 {
+        if let Some(targets) = v5_ext {
+            let ext = &cog_bytes[cur..];
+            if ext.len() != V5_EXT_BYTES {
+                return Err(CheckpointError::Truncated);
+            }
+            let mut cur_ext = 0usize;
+            // (a) generation counters + eviction counter.
+            for slot in chunker.generation.iter_mut() {
+                *slot = u16::from_le_bytes(
+                    ext[cur_ext..cur_ext + 2]
+                        .try_into()
+                        .map_err(|_| CheckpointError::Truncated)?,
+                );
+                cur_ext += 2;
+            }
+            chunker.evicted_count = u64::from_le_bytes(
+                ext[cur_ext..cur_ext + V5_EXT_EVICTED_COUNT_BYTES]
+                    .try_into()
+                    .map_err(|_| CheckpointError::Truncated)?,
+            );
+            cur_ext += V5_EXT_EVICTED_COUNT_BYTES;
+            // (b) RuleTable provenance / replay-support extension.
+            rules
+                .decode_provenance_ext(ext, &mut cur_ext)
+                .map_err(|_| CheckpointError::Truncated)?;
+            // (c) feature-chain references, validated against the restored
+            // generations: a reference is kept only when its generation is
+            // non-zero and still matches the chunker slot.
+            for out in [
+                &mut targets.last_promoted_feat,
+                &mut targets.prev2_promoted_feat,
+            ] {
+                // Every reference slot always occupies V5_EXT_CHAIN_REF_BYTES
+                // (tag + id + generation), even when absent, so the cursor
+                // lands exactly on the fingerprint.
+                let tag = ext[cur_ext];
+                cur_ext += 1;
+                let id = u16::from_le_bytes(
+                    ext[cur_ext..cur_ext + 2]
+                        .try_into()
+                        .map_err(|_| CheckpointError::Truncated)?,
+                );
+                cur_ext += 2;
+                let gen = u16::from_le_bytes(
+                    ext[cur_ext..cur_ext + 2]
+                        .try_into()
+                        .map_err(|_| CheckpointError::Truncated)?,
+                );
+                cur_ext += 2;
+                *out = if tag == 1 && gen != 0 && chunker.generation_of(id) == gen {
+                    Some((id, gen))
+                } else {
+                    None
+                };
+            }
+            // (d) URCHIN model fingerprint.
+            targets.urchin_fingerprint = u64::from_le_bytes(
+                ext[cur_ext..cur_ext + V5_EXT_FINGERPRINT_BYTES]
+                    .try_into()
+                    .map_err(|_| CheckpointError::Truncated)?,
+            );
+        }
     }
 
     // Everything decoded cleanly: restore the core, then commit cognitive state.
@@ -1507,5 +1779,460 @@ mod tests {
         let _ = fs::remove_file(&p_v1);
         let _ = fs::remove_file(&p_v2);
         let _ = fs::remove_file(&p_v3);
+    }
+
+    /// Phase 16 Step 1B: KRTLCHK5 round-trips the FeatureChunker generation
+    /// array + eviction counter, the RuleTable provenance extension,
+    /// generation-validated feature-chain references, and detects URCHIN
+    /// model drift via the fingerprint. Legacy files stay loadable through
+    /// the v5 loader and v2/v3/v4 loaders keep accepting v5 files.
+    #[test]
+    fn krtlchk5_persists_generations_provenance_feature_chain_and_urchin_fingerprint() {
+        use crate::cognition::epistemic_bridge::{RuleProvenance, RuleStatus};
+
+        // Fresh, independent target set for each load scenario.
+        macro_rules! fresh_state {
+            () => {
+                (
+                    NeuronArena::new(512),
+                    SynapseSlabAllocator::new(16_384),
+                    NeuromodulatorBus::default(),
+                    EpisodicBuffer::new(EpisodicTrace::new(0, 0.0)),
+                    ContingencyTracker::new(),
+                    SensoryLexicon::new(),
+                    FeatureChunker::new(),
+                    RuleTable::new(),
+                    SynapticTagRing::new(),
+                    ActionSelection::default(),
+                    MetacognitiveMonitor::new(),
+                    AstrocyteGate::new(),
+                    EpistemicPredictionEngine::new(0),
+                    DaemonContinuityState::default(),
+                )
+            };
+        }
+
+        let mut arena = NeuronArena::new(512);
+        let slabs = SynapseSlabAllocator::new(16_384);
+        let bus = NeuromodulatorBus::default();
+        let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let contingency = ContingencyTracker::new();
+        let lexicon = SensoryLexicon::new();
+        let mut chunker = FeatureChunker::new();
+        let mut rules = RuleTable::new();
+        let tags = SynapticTagRing::new();
+        let action_selection = ActionSelection::default();
+        let metacog = MetacognitiveMonitor::new();
+        let astro = AstrocyteGate::new();
+        let epistemic = EpistemicPredictionEngine::new(2_000_000);
+
+        let t_us = 50_000_000u64;
+        let _ = arena.spawn_neuron(100, true, false).unwrap();
+
+        // Promote feature slot 0 (neuron pair 1->2 observed twice in-window).
+        let t0 = 1_000_000u64;
+        for (i, (n, dt)) in [(1u32, 0u64), (2, 1_000), (1, 2_000), (2, 3_000)]
+            .iter()
+            .enumerate()
+        {
+            let (promoted, evicted) =
+                chunker.observe_spike_with_protection(*n, t0 + *dt, 500_000, 2, 0);
+            assert!(evicted.is_none());
+            if i == 3 {
+                let (fid, gen) = promoted.expect("pair must promote at co_count >= 2");
+                assert_eq!(fid, 0);
+                assert_eq!(gen, 1);
+            } else {
+                assert!(promoted.is_none());
+            }
+        }
+
+        // Saturate the remaining 127 slots (one eviction of slot 1 happens
+        // inside the loop: the recreated slot is still the weakest unpromoted
+        // one), then evict slot 1 again so its generation bumps to 3.
+        for n in 3..=129u32 {
+            let (_, _) = chunker.observe_spike_with_protection(
+                n,
+                t0 + 10_000 + n as u64 * 10,
+                500_000,
+                2,
+                0,
+            );
+        }
+        let (promoted, evicted) =
+            chunker.observe_spike_with_protection(130, t0 + 200_000, 500_000, 2, 0);
+        assert!(promoted.is_none());
+        assert_eq!(evicted, Some(1), "weakest unpromoted slot must be evicted first");
+        assert_eq!(chunker.generation_of(1), 3);
+        assert_eq!(chunker.evicted_count, 2);
+        // Invalidation on eviction: the reused slot 1 no longer means the old
+        // pair (2, 1), so any rule referencing it must be cleared.
+        rules.record_outcome(1, 7, true, t_us);
+        let removed = rules.invalidate_feature(1);
+        assert!(removed >= 1);
+        dmn.invalidate_feature_node(1);
+        assert!(rules
+            .rules[..rules.len]
+            .iter()
+            .all(|r| r.pre_feature != 1 && r.post_feature != 1));
+
+        // Verified rule (protects feature bits 0 and 5) + replay-augmented rules.
+        for _ in 0..6 {
+            rules.record_outcome(0, 5, true, t_us);
+        }
+        assert_eq!(rules.rules[0].status, RuleStatus::Verified);
+        assert!(rules.record_replay_support(0, 5, t_us)); // -> Hybrid, support = 1
+        assert!(rules.record_replay_support(9, 10, t_us)); // -> fresh ReplayCandidate
+        assert_eq!(rules.rules[0].provenance, RuleProvenance::Hybrid);
+        assert_eq!(rules.rules[1].provenance, RuleProvenance::ReplayCandidate);
+        let mask = rules.verified_feature_mask();
+        assert_eq!(mask & 1, 1);
+        assert_eq!((mask >> 5) & 1, 1);
+
+        // Episodic trace referencing the promoted feature 0.
+        let mut tr = EpisodicTrace::new(t_us - 1_000, 0.4);
+        tr.push_node(0);
+        dmn.push(tr);
+
+        let mut urchin = SequencePredictionOrgan::new_small_deterministic(32, 0xCAFE);
+        for tok in [1u32, 2, 3, 4] {
+            let _ = urchin.step_token(tok);
+        }
+
+        let path = std::env::temp_dir().join("krtlchk5_roundtrip.chk");
+        save_checkpoint_v5_atomic(
+            &path,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_selection,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &DaemonContinuityState::default(),
+                urchin: Some(&urchin),
+            },
+            Some((0, 1)), // generation-validated chain reference
+            None,
+        )
+        .expect("save v5");
+
+        // Header must carry the v5 magic.
+        let head = fs::read(&path).expect("read v5 file");
+        assert_eq!(&head[0..8], b"KRTLCHK5");
+
+        // --- Matching resume: extensions + runtime restored exactly. ---
+        let (mut arena2, mut slabs2, mut bus2, mut dmn2, mut c2, mut l2, mut ch2, mut r2, mut t2, mut a2, mut m2, mut as2, mut ep2, mut cont2) =
+            fresh_state!();
+        let mut urchin2 = SequencePredictionOrgan::new_small_deterministic(32, 0xCAFE);
+        let mut targets = V5ResumeTargets::default();
+        let loaded_t = load_checkpoint_v5(
+            &path,
+            &mut arena2,
+            &mut slabs2,
+            &mut bus2,
+            &mut dmn2,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c2,
+                        lexicon: &mut l2,
+                        chunker: &mut ch2,
+                        rules: &mut r2,
+                        tags: &mut t2,
+                        action_selection: &mut a2,
+                    },
+                    metacog: &mut m2,
+                    astro: &mut as2,
+                    epistemic_engine: &mut ep2,
+                },
+                continuity: &mut cont2,
+                urchin: Some(&mut urchin2),
+            },
+            &mut targets,
+        )
+        .expect("load v5");
+        assert_eq!(loaded_t, t_us);
+        assert!(!targets.urchin_fingerprint_mismatch);
+        assert_eq!(targets.last_promoted_feat, Some((0, 1)));
+        assert_eq!(targets.prev2_promoted_feat, None);
+
+        // Generation array + eviction counter restored.
+        assert_eq!(ch2.generation_of(0), 1);
+        assert_eq!(ch2.generation_of(1), 3);
+        assert_eq!(ch2.evicted_count, 2);
+
+        // Provenance extension restored: exact effective confidence per rule.
+        assert_eq!(r2.len, rules.len);
+        for i in 0..rules.len {
+            assert_eq!(r2.rules[i].replay_support, rules.rules[i].replay_support);
+            assert_eq!(
+                r2.rules[i].provenance as u8,
+                rules.rules[i].provenance as u8
+            );
+            assert_eq!(
+                r2.rules[i].effective_confidence().to_bits(),
+                rules.rules[i].effective_confidence().to_bits()
+            );
+        }
+
+        // URCHIN runtime parity (fingerprint matches -> runtime decoded).
+        let pa = urchin.step_token(5);
+        let pb = urchin2.step_token(5);
+        assert_eq!(pa.predicted_token, pb.predicted_token);
+        assert_eq!(pa.confidence.to_bits(), pb.confidence.to_bits());
+
+        // --- Stale generation chain reference must be discarded on load. ---
+        let path_stale = std::env::temp_dir().join("krtlchk5_stale_chain.chk");
+        save_checkpoint_v5_atomic(
+            &path_stale,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_selection,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &DaemonContinuityState::default(),
+                urchin: Some(&urchin),
+            },
+            Some((0, 999)), // generation does not match the saved chunker
+            None,
+        )
+        .expect("save stale v5");
+        let (mut arena_s, mut slabs_s, mut bus_s, mut dmn_s, mut c_s, mut l_s, mut ch_s, mut r_s, mut t_s, mut a_s, mut m_s, mut as_s, mut ep_s, mut cont_s) =
+            fresh_state!();
+        let mut targets_s = V5ResumeTargets::default();
+        load_checkpoint_v5(
+            &path_stale,
+            &mut arena_s,
+            &mut slabs_s,
+            &mut bus_s,
+            &mut dmn_s,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c_s,
+                        lexicon: &mut l_s,
+                        chunker: &mut ch_s,
+                        rules: &mut r_s,
+                        tags: &mut t_s,
+                        action_selection: &mut a_s,
+                    },
+                    metacog: &mut m_s,
+                    astro: &mut as_s,
+                    epistemic_engine: &mut ep_s,
+                },
+                continuity: &mut cont_s,
+                urchin: None,
+            },
+            &mut targets_s,
+        )
+        .expect("load stale v5");
+        assert_eq!(
+            targets_s.last_promoted_feat, None,
+            "stale generation must discard the chain reference"
+        );
+
+        // --- URCHIN fingerprint mismatch: runtime NOT decoded, organ stays fresh. ---
+        let (mut arena3, mut slabs3, mut bus3, mut dmn3, mut c3, mut l3, mut ch3, mut r3, mut t3, mut a3, mut m3, mut as3, mut ep3, mut cont3) =
+            fresh_state!();
+        let mut urchin3 = SequencePredictionOrgan::new_small_deterministic(32, 0xBEEF);
+        let mut targets3 = V5ResumeTargets::default();
+        load_checkpoint_v5(
+            &path,
+            &mut arena3,
+            &mut slabs3,
+            &mut bus3,
+            &mut dmn3,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c3,
+                        lexicon: &mut l3,
+                        chunker: &mut ch3,
+                        rules: &mut r3,
+                        tags: &mut t3,
+                        action_selection: &mut a3,
+                    },
+                    metacog: &mut m3,
+                    astro: &mut as3,
+                    epistemic_engine: &mut ep3,
+                },
+                continuity: &mut cont3,
+                urchin: Some(&mut urchin3),
+            },
+            &mut targets3,
+        )
+        .expect("load v5 with mismatched organ");
+        assert!(targets3.urchin_fingerprint_mismatch);
+        // Cognitive state stays intact despite the mismatch.
+        assert_eq!(r3.len, rules.len);
+        // Organ runtime was not resumed: behaves exactly like a fresh organ.
+        let mut urchin_fresh = SequencePredictionOrgan::new_small_deterministic(32, 0xBEEF);
+        let pc = urchin3.step_token(5);
+        let pd = urchin_fresh.step_token(5);
+        assert_eq!(pc.predicted_token, pd.predicted_token);
+        assert_eq!(pc.confidence.to_bits(), pd.confidence.to_bits());
+
+        // --- v2/v3/v4 loaders keep accepting KRTLCHK5 (extension ignored). ---
+        let (mut arena4, mut slabs4, mut bus4, mut dmn4, mut c4, mut l4, mut ch4, mut r4, mut t4, mut a4, mut m4, mut as4, mut ep4, mut cont4) =
+            fresh_state!();
+        assert_eq!(
+            load_checkpoint_v2(
+                &path,
+                &mut arena4,
+                &mut slabs4,
+                &mut bus4,
+                &mut dmn4,
+                CognitiveStateMut {
+                    contingency: &mut c4,
+                    lexicon: &mut l4,
+                    chunker: &mut ch4,
+                    rules: &mut r4,
+                    tags: &mut t4,
+                    action_selection: &mut a4,
+                },
+            )
+            .expect("v2 loader must accept v5"),
+            t_us
+        );
+        assert_eq!(
+            load_checkpoint_v3(
+                &path,
+                &mut arena4,
+                &mut slabs4,
+                &mut bus4,
+                &mut dmn4,
+                ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c4,
+                        lexicon: &mut l4,
+                        chunker: &mut ch4,
+                        rules: &mut r4,
+                        tags: &mut t4,
+                        action_selection: &mut a4,
+                    },
+                    metacog: &mut m4,
+                    astro: &mut as4,
+                    epistemic_engine: &mut ep4,
+                },
+            )
+            .expect("v3 loader must accept v5"),
+            t_us
+        );
+        assert_eq!(
+            load_checkpoint_v4(
+                &path,
+                &mut arena4,
+                &mut slabs4,
+                &mut bus4,
+                &mut dmn4,
+                ContinuityStateMut {
+                    ext: ExtendedCognitiveMut {
+                        cog: CognitiveStateMut {
+                            contingency: &mut c4,
+                            lexicon: &mut l4,
+                            chunker: &mut ch4,
+                            rules: &mut r4,
+                            tags: &mut t4,
+                            action_selection: &mut a4,
+                        },
+                        metacog: &mut m4,
+                        astro: &mut as4,
+                        epistemic_engine: &mut ep4,
+                    },
+                    continuity: &mut cont4,
+                    urchin: None,
+                },
+            )
+            .expect("v4 loader must accept v5"),
+            t_us
+        );
+
+        // --- v5 loader accepts legacy v2 files (no extension -> defaults). ---
+        let p_v2 = std::env::temp_dir().join("krtlchk5_legacy_v2.chk");
+        save_checkpoint_v2_atomic(
+            &p_v2,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            CognitiveStateRef {
+                contingency: &contingency,
+                lexicon: &lexicon,
+                chunker: &chunker,
+                rules: &rules,
+                tags: &tags,
+                action_selection: &action_selection,
+            },
+        )
+        .expect("save legacy v2");
+        let (mut arena5, mut slabs5, mut bus5, mut dmn5, mut c5, mut l5, mut ch5, mut r5, mut t5b, mut a5, mut m5, mut as5, mut ep5, mut cont5) =
+            fresh_state!();
+        let mut urchin5 = SequencePredictionOrgan::new_small_deterministic(32, 0xCAFE);
+        let mut targets5 = V5ResumeTargets::default();
+        assert_eq!(
+            load_checkpoint_v5(
+                &p_v2,
+                &mut arena5,
+                &mut slabs5,
+                &mut bus5,
+                &mut dmn5,
+                ContinuityStateMut {
+                    ext: ExtendedCognitiveMut {
+                        cog: CognitiveStateMut {
+                            contingency: &mut c5,
+                            lexicon: &mut l5,
+                            chunker: &mut ch5,
+                            rules: &mut r5,
+                            tags: &mut t5b,
+                            action_selection: &mut a5,
+                        },
+                        metacog: &mut m5,
+                        astro: &mut as5,
+                        epistemic_engine: &mut ep5,
+                    },
+                    continuity: &mut cont5,
+                    urchin: Some(&mut urchin5),
+                },
+                &mut targets5,
+            )
+            .expect("v5 loader must accept legacy v2"),
+            t_us
+        );
+        assert_eq!(targets5.last_promoted_feat, None);
+        assert_eq!(targets5.prev2_promoted_feat, None);
+        assert_eq!(targets5.urchin_fingerprint, 0);
+        assert!(!targets5.urchin_fingerprint_mismatch);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path_stale);
+        let _ = fs::remove_file(&p_v2);
     }
 }

@@ -333,6 +333,38 @@ impl SequencePredictionOrgan {
         }
     }
 
+    /// Phase 16 Step 1B — FNV-1a fingerprint of the full model surface
+    /// (dimensions, hyperparameters, and every weight). Cold path only:
+    /// the heap buffer here is fine because it runs at checkpoint save/load
+    /// time, never inside `step_token`. A checkpoint whose stored fingerprint
+    /// differs from a freshly loaded organ's fingerprint must not resume the
+    /// runtime state — the organ has changed shape or meaning.
+    pub fn model_fingerprint(&self) -> u64 {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&URCN1_MAGIC);
+        buf.extend_from_slice(&1u32.to_le_bytes()); // fingerprint version
+        buf.extend_from_slice(&(self.vocab_size as u32).to_le_bytes());
+        buf.extend_from_slice(&(URCHIN_NEURONS as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.settle_steps as u32).to_le_bytes());
+        buf.extend_from_slice(&self.alpha_exc.to_le_bytes());
+        buf.extend_from_slice(&self.alpha_ref.to_le_bytes());
+        buf.extend_from_slice(&self.v_th.to_le_bytes());
+        buf.extend_from_slice(&self.w_reset.to_le_bytes());
+        for x in self.embed.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in self.w_lat.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in self.w_dec.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in self.b_dec.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        crate::persistence::fnv1a_64(&buf)
+    }
+
     /// Write the organ weights to `path` in the little-endian `URCN1` format.
     pub fn save_urcn1(&self, path: &Path) -> io::Result<()> {
         let mut file = OpenOptions::new()

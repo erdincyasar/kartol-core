@@ -143,6 +143,24 @@ impl<T: Copy, const N: usize> RingBuffer<T, N> {
     }
 }
 
+impl RingBuffer<EpisodicTrace, 4096> {
+    /// Phase 16 Step 1B — when a feature slot is evicted and reused for a
+    /// different feature, the node ID stops meaning the same thing. Clear
+    /// every buffered trace that references `fid` as a node so replay never
+    /// stitches together episodes from two different features.
+    pub fn invalidate_feature_node(&mut self, fid: u16) {
+        let target = fid as u32;
+        for i in 0..self.len {
+            if let Some(tr) = self.get_mut(i) {
+                if tr.nodes[..tr.n_nodes as usize].contains(&target) {
+                    tr.nodes = [0; TRACE_NODES];
+                    tr.n_nodes = 0;
+                }
+            }
+        }
+    }
+}
+
 /// DMN ring buffer over episodic traces (spec capacity: 4096).
 pub type EpisodicBuffer = RingBuffer<EpisodicTrace, 4096>;
 

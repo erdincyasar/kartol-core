@@ -47,9 +47,9 @@ use kartol_core::pacemaker::endogenous::SEED_COUNT;
 #[cfg(test)]
 use kartol_core::persistence::load_checkpoint_v2;
 use kartol_core::persistence::{
-    load_checkpoint_v4, save_checkpoint_v4_atomic, CognitiveStateMut, CognitiveStateRef,
+    load_checkpoint_v5, save_checkpoint_v5_atomic, CognitiveStateMut, CognitiveStateRef,
     ContinuityStateMut, ContinuityStateRef, DaemonContinuityState, ExtendedCognitiveMut,
-    ExtendedCognitiveRef,
+    ExtendedCognitiveRef, V5ChainRefs, V5ResumeTargets,
 };
 use kartol_core::plasticity::btsp::BtspRule;
 use kartol_core::plasticity::stdp_three_factor::{AstrocyteGate, ThreeFactorStdp};
@@ -491,9 +491,17 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
     let mut resumed = false;
     let mut metacog = MetacognitiveMonitor::new();
     let mut continuity = DaemonContinuityState::default();
+    // Phase 16 Step 1B: generation-validated chain references restored by a
+    // v5 resume, applied once `last_promoted_feat` / `prev2_promoted_feat`
+    // are declared below.
+    let mut resumed_v5_chain: Option<V5ChainRefs> = None;
     if let Some(p) = &args.resume {
         if p.exists() {
-            let loaded = load_checkpoint_v4(
+            // Phase 16 Step 1B: v5 resume also restores generation-validated
+            // feature-chain references (train has no URCHIN organ, so the
+            // fingerprint check is skipped by the loader).
+            let mut v5_targets = V5ResumeTargets::default();
+            let loaded = load_checkpoint_v5(
                 p,
                 &mut arena,
                 &mut slabs,
@@ -516,8 +524,10 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                     continuity: &mut continuity,
                     urchin: None,
                 },
+                &mut v5_targets,
             )
-            .map_err(|e| format!("load_checkpoint_v4({}) failed: {e}", p.display()))?;
+            .map_err(|e| format!("load_checkpoint_v5({}) failed: {e}", p.display()))?;
+            resumed_v5_chain = Some((v5_targets.last_promoted_feat, v5_targets.prev2_promoted_feat));
             t_us = loaded;
             resumed = true;
         } else {
@@ -591,6 +601,12 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
     let mut last_promoted_feat: Option<u16> = None;
     // Phase 10 Step 2B: causal feature-chain tracking for real episodic traces.
     let mut prev2_promoted_feat: Option<u16> = None;
+    // Phase 16 Step 1B: apply generation-validated chain references from a
+    // v5 resume (discarded references stay `None`).
+    if let Some((last_ref, prev2_ref)) = resumed_v5_chain {
+        last_promoted_feat = last_ref.map(|(id, _)| id);
+        prev2_promoted_feat = prev2_ref.map(|(id, _)| id);
+    }
     let mut replay_consolidated = 0usize;
     let mut items_done = 0usize;
 
@@ -646,12 +662,29 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                         bus.dopamine = (bus.dopamine + 0.08).min(1.0);
                     }
                     if ev.source == EventSource::External && ev.neuron < 64 {
-                        if let Some(fid) = chunker.observe_sensory_spike(
+                        // Phase 16 Step 1B: promotion with RuleTable protection —
+                        // Verified rules' features are never evicted; when a slot
+                        // IS evicted for reuse, invalidate its rules and episodic
+                        // traces and drop any chain reference to the stale ID.
+                        let (promoted, evicted_fid) = chunker.observe_spike_with_protection(
                             ev.neuron,
                             ev.t_us,
                             FEATURE_WINDOW_US,
                             MIN_FEATURE_SPIKES,
-                        ) {
+                            rules.verified_feature_mask(),
+                        );
+                        if let Some(old_fid) = evicted_fid {
+                            rules.invalidate_feature(old_fid);
+                            dmn.invalidate_feature_node(old_fid);
+                            if last_promoted_feat == Some(old_fid) {
+                                last_promoted_feat = None;
+                            }
+                            if prev2_promoted_feat == Some(old_fid) {
+                                prev2_promoted_feat = None;
+                            }
+                        }
+                        if let Some((fid, _gen)) = promoted
+                        {
                             if let Some(prev_fid) = last_promoted_feat {
                                 if prev_fid != fid {
                                     let sig = epe.observe_transition(
@@ -808,8 +841,10 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
         events_processed as f64
     };
 
-    // Atomically persist the KRTLCHK4 checkpoint.
-    save_checkpoint_v4_atomic(
+    // Atomically persist the KRTLCHK5 checkpoint (Phase 16 Step 1B: adds
+    // generation/provenance extension block and generation-validated chain
+    // references; train has no URCHIN organ so the fingerprint is zero).
+    save_checkpoint_v5_atomic(
         &args.out,
         t_us,
         &arena,
@@ -833,8 +868,10 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
             continuity: &continuity,
             urchin: None,
         },
+        last_promoted_feat.map(|id| (id, chunker.generation_of(id))),
+        prev2_promoted_feat.map(|id| (id, chunker.generation_of(id))),
     )
-    .map_err(|e| format!("save_checkpoint_v4_atomic failed: {e}"))?;
+    .map_err(|e| format!("save_checkpoint_v5_atomic failed: {e}"))?;
 
     Ok(TrainMetrics {
         events_processed,
