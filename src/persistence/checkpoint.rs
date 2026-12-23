@@ -23,6 +23,7 @@ use crate::arena::synapse_slab::SynapseSlabAllocator;
 use crate::cognition::contingency::{ContingencyTracker, SensoryLexicon};
 use crate::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagRing};
 use crate::cognition::epistemic_prediction::EpistemicPredictionEngine;
+use crate::cognition::sequence_organ::SequencePredictionOrgan;
 use crate::cognition::metacognitive::MetacognitiveMonitor;
 use crate::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace, TRACE_NODES};
 use crate::modulator::NeuromodulatorBus;
@@ -34,6 +35,8 @@ pub const CHECKPOINT_MAGIC_V2: [u8; 8] = *b"KRTLCHK2";
 pub const CHECKPOINT_VERSION_V2: u32 = 2;
 pub const CHECKPOINT_MAGIC_V3: [u8; 8] = *b"KRTLCHK3";
 pub const CHECKPOINT_VERSION_V3: u32 = 3;
+pub const CHECKPOINT_MAGIC_V4: [u8; 8] = *b"KRTLCHK4";
+pub const CHECKPOINT_VERSION_V4: u32 = 4;
 const HEADER_SIZE: usize = 8 + 4 + 8 + 8 + 8; // 36 bytes
 
 /// Binary checkpoint header (little-endian).
@@ -93,6 +96,83 @@ pub struct ExtendedCognitiveMut<'a> {
     pub metacog: &'a mut MetacognitiveMonitor,
     pub astro: &'a mut AstrocyteGate,
     pub epistemic_engine: &'a mut EpistemicPredictionEngine,
+}
+
+/// Phase 15 Step 2A: daemon organismic continuity state persisted in
+/// `KRTLCHK4` checkpoints (neurogenesis evaluation queue, one-time curiosity
+/// awakening flag, endogenous summon cooldown timestamp, and curiosity drive).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DaemonContinuityState {
+    pub young_neurons: [(u32, u64); 8],
+    pub young_count: u8,
+    pub epistemic_bootstrapped: bool,
+    pub last_endogenous_summon_us: Option<u64>,
+    pub curiosity_evidence: f32,
+}
+
+impl DaemonContinuityState {
+    pub const BINARY_BYTES: usize = 8 * (4 + 8) + 1 + 1 + 1 + 8 + 4;
+
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        for &(nid, deadline) in &self.young_neurons {
+            out.extend_from_slice(&nid.to_le_bytes());
+            out.extend_from_slice(&deadline.to_le_bytes());
+        }
+        out.push(self.young_count);
+        out.push(u8::from(self.epistemic_bootstrapped));
+        match self.last_endogenous_summon_us {
+            Some(t) => {
+                out.push(1);
+                out.extend_from_slice(&t.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u64.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&self.curiosity_evidence.to_le_bytes());
+    }
+
+    pub fn decode_binary(bytes: &[u8], cursor: &mut usize) -> Result<Self, &'static str> {
+        if *cursor + Self::BINARY_BYTES > bytes.len() {
+            return Err("truncated");
+        }
+        let mut s = Self::default();
+        for slot in &mut s.young_neurons {
+            let nid = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+            let deadline = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
+            *cursor += 8;
+            *slot = (nid, deadline);
+        }
+        s.young_count = bytes[*cursor].min(8);
+        *cursor += 1;
+        s.epistemic_bootstrapped = bytes[*cursor] != 0;
+        *cursor += 1;
+        let has_summon = bytes[*cursor] != 0;
+        *cursor += 1;
+        let summon_t = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
+        *cursor += 8;
+        s.last_endogenous_summon_us = if has_summon { Some(summon_t) } else { None };
+        s.curiosity_evidence = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        Ok(s)
+    }
+}
+
+/// Borrowed view of the full Phase 15 continuity state serialized by `KRTLCHK4`.
+pub struct ContinuityStateRef<'a> {
+    pub ext: ExtendedCognitiveRef<'a>,
+    pub continuity: &'a DaemonContinuityState,
+    pub urchin: Option<&'a SequencePredictionOrgan>,
+}
+
+/// Mutably borrowable view of the full Phase 15 continuity state restored by
+/// [`load_checkpoint_v4`].
+pub struct ContinuityStateMut<'a> {
+    pub ext: ExtendedCognitiveMut<'a>,
+    pub continuity: &'a mut DaemonContinuityState,
+    pub urchin: Option<&'a mut SequencePredictionOrgan>,
 }
 
 /// Errors returned by [`load_checkpoint`].
@@ -249,6 +329,57 @@ pub fn save_checkpoint_v3_atomic(
     Ok(())
 }
 
+/// Save core + v2 cognitive + v3 self-model + v4 continuity (`KRTLCHK4`)
+/// atomically.
+pub fn save_checkpoint_v4_atomic(
+    path: &Path,
+    t_us: u64,
+    arena: &NeuronArena,
+    slabs: &SynapseSlabAllocator,
+    bus: &NeuromodulatorBus,
+    dmn: &EpisodicBuffer,
+    state: ContinuityStateRef<'_>,
+) -> Result<(), CheckpointError> {
+    let mut payload = Vec::with_capacity(4 * 1024 * 1024);
+    write_core_payload(
+        &CheckpointState {
+            t_us,
+            arena,
+            slabs,
+            bus,
+            dmn,
+        },
+        &mut payload,
+    );
+    state.ext.cog.contingency.encode_binary(&mut payload);
+    state.ext.cog.lexicon.encode_binary(&mut payload);
+    state.ext.cog.chunker.encode_binary(&mut payload);
+    state.ext.cog.rules.encode_binary(&mut payload);
+    state.ext.cog.tags.encode_binary(&mut payload);
+    state.ext.cog.action_selection.encode_binary(&mut payload);
+    state.ext.metacog.encode_binary(&mut payload);
+    state.ext.astro.encode_binary(&mut payload);
+    state.ext.epistemic_engine.encode_binary(&mut payload);
+    state.continuity.encode_binary(&mut payload);
+    match state.urchin {
+        Some(u) => {
+            payload.push(1);
+            u.encode_runtime_state(&mut payload);
+        }
+        None => {
+            payload.push(0);
+        }
+    }
+    write_file_atomic(
+        path,
+        CHECKPOINT_MAGIC_V4,
+        CHECKPOINT_VERSION_V4,
+        t_us,
+        &payload,
+    )?;
+    Ok(())
+}
+
 fn write_core_payload(state: &CheckpointState<'_>, payload: &mut Vec<u8>) {
     // 1) NeuronArena
     write_u64(payload, NEURON_CAPACITY as u64);
@@ -373,14 +504,12 @@ pub fn load_checkpoint_v2(
     cog: CognitiveStateMut<'_>,
 ) -> Result<u64, CheckpointError> {
     let data = fs::read(path)?;
-    load_v2_payload(&data, arena, slabs, bus, dmn, cog, None)
+    load_v2_payload(&data, arena, slabs, bus, dmn, cog, None, None)
 }
 
 /// Validate and restore a v3 (`KRTLCHK3`) checkpoint into pre-allocated core
 /// structs plus the Phase 14 self-model extensions. Legacy v1 (`KRTLCHK1`)
-/// and v2 (`KRTLCHK2`) files load cleanly with the core (and, for v2, the six
-/// cognitive structures) restored while `ext` is left at its defaults. On any
-/// validation error, target structs are left completely untouched.
+/// and v2 (`KRTLCHK2`) files (as well as `KRTLCHK4` files) load cleanly.
 pub fn load_checkpoint_v3(
     path: &Path,
     arena: &mut NeuronArena,
@@ -398,12 +527,37 @@ pub fn load_checkpoint_v3(
         dmn,
         ext.cog,
         Some((ext.metacog, ext.astro, ext.epistemic_engine)),
+        None,
     )
 }
 
-/// Shared v1/v2/v3 load path. `ext` is `None` for [`load_checkpoint_v2`]
-/// (v3 extension bytes are skipped after checksum validation) and `Some`
-/// for [`load_checkpoint_v3`].
+/// Validate and restore a v4 (`KRTLCHK4`) checkpoint (or legacy v1/v2/v3).
+pub fn load_checkpoint_v4(
+    path: &Path,
+    arena: &mut NeuronArena,
+    slabs: &mut SynapseSlabAllocator,
+    bus: &mut NeuromodulatorBus,
+    dmn: &mut EpisodicBuffer,
+    state: ContinuityStateMut<'_>,
+) -> Result<u64, CheckpointError> {
+    let data = fs::read(path)?;
+    load_v2_payload(
+        &data,
+        arena,
+        slabs,
+        bus,
+        dmn,
+        state.ext.cog,
+        Some((
+            state.ext.metacog,
+            state.ext.astro,
+            state.ext.epistemic_engine,
+        )),
+        Some((state.continuity, state.urchin)),
+    )
+}
+
+/// Shared v1/v2/v3/v4 load path.
 fn load_v2_payload(
     data: &[u8],
     arena: &mut NeuronArena,
@@ -415,6 +569,10 @@ fn load_v2_payload(
         &mut MetacognitiveMonitor,
         &mut AstrocyteGate,
         &mut EpistemicPredictionEngine,
+    )>,
+    v4_ext: Option<(
+        &mut DaemonContinuityState,
+        Option<&mut SequencePredictionOrgan>,
     )>,
 ) -> Result<u64, CheckpointError> {
     if data.len() < HEADER_SIZE {
@@ -430,11 +588,17 @@ fn load_v2_payload(
         load_core_payload(&mut cur, arena, slabs, bus, dmn)?;
         return Ok(t_us);
     }
-    if magic != CHECKPOINT_MAGIC_V2 && magic != CHECKPOINT_MAGIC_V3 {
+    if magic != CHECKPOINT_MAGIC_V2
+        && magic != CHECKPOINT_MAGIC_V3
+        && magic != CHECKPOINT_MAGIC_V4
+    {
         return Err(CheckpointError::InvalidMagic);
     }
-    let is_v3 = magic == CHECKPOINT_MAGIC_V3;
-    let (exp_magic, exp_version) = if is_v3 {
+    let is_v3_or_v4 = magic == CHECKPOINT_MAGIC_V3 || magic == CHECKPOINT_MAGIC_V4;
+    let is_v4 = magic == CHECKPOINT_MAGIC_V4;
+    let (exp_magic, exp_version) = if is_v4 {
+        (CHECKPOINT_MAGIC_V4, CHECKPOINT_VERSION_V4)
+    } else if magic == CHECKPOINT_MAGIC_V3 {
         (CHECKPOINT_MAGIC_V3, CHECKPOINT_VERSION_V3)
     } else {
         (CHECKPOINT_MAGIC_V2, CHECKPOINT_VERSION_V2)
@@ -500,7 +664,7 @@ fn load_v2_payload(
     let mut metacog_dec = None;
     let mut astro_dec = None;
     let mut epistemic_dec = None;
-    if is_v3 {
+    if is_v3_or_v4 {
         metacog_dec = Some(
             MetacognitiveMonitor::decode_binary(cog_bytes, &mut cur)
                 .map_err(|_| CheckpointError::Truncated)?,
@@ -513,6 +677,27 @@ fn load_v2_payload(
             EpistemicPredictionEngine::decode_binary(cog_bytes, &mut cur)
                 .map_err(|_| CheckpointError::Truncated)?,
         );
+    }
+    let mut continuity_dec = None;
+    let mut has_urchin_state = false;
+    let mut urchin_start = 0usize;
+    if is_v4 {
+        continuity_dec = Some(
+            DaemonContinuityState::decode_binary(cog_bytes, &mut cur)
+                .map_err(|_| CheckpointError::Truncated)?,
+        );
+        if cur >= cog_bytes.len() {
+            return Err(CheckpointError::Truncated);
+        }
+        has_urchin_state = cog_bytes[cur] != 0;
+        cur += 1;
+        if has_urchin_state {
+            if cur + SequencePredictionOrgan::RUNTIME_STATE_BYTES > cog_bytes.len() {
+                return Err(CheckpointError::Truncated);
+            }
+            urchin_start = cur;
+            cur += SequencePredictionOrgan::RUNTIME_STATE_BYTES;
+        }
     }
     if cur != cog_bytes.len() {
         return Err(CheckpointError::Truncated);
@@ -532,6 +717,18 @@ fn load_v2_payload(
             *mt = m;
             *at = a;
             *et = e;
+        }
+    }
+    if let Some((out_cont, out_urchin)) = v4_ext {
+        if let Some(c) = continuity_dec {
+            *out_cont = c;
+        }
+        if has_urchin_state {
+            if let Some(u) = out_urchin {
+                let mut u_cur = urchin_start;
+                u.decode_runtime_state(cog_bytes, &mut u_cur)
+                    .map_err(|_| CheckpointError::Truncated)?;
+            }
         }
     }
     Ok(t_us)
@@ -1013,5 +1210,162 @@ mod tests {
         let _ = fs::remove_file(&base);
         let _ = fs::remove_file(&legacy_v2);
         let _ = fs::remove_file(&legacy_v1);
+    }
+
+    #[test]
+    fn krtlchk4_persists_neurogenesis_queue_curiosity_cooldown_and_urchin_state() {
+        let mut arena = NeuronArena::new(512);
+        let slabs = SynapseSlabAllocator::new(16_384);
+        let bus = NeuromodulatorBus::default();
+        let dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let contingency = ContingencyTracker::new();
+        let lexicon = SensoryLexicon::new();
+        let chunker = FeatureChunker::new();
+        let rules = RuleTable::new();
+        let tags = SynapticTagRing::new();
+        let action_selection = ActionSelection::default();
+        let metacog = MetacognitiveMonitor::new();
+        let astro = AstrocyteGate::new();
+        let epistemic = EpistemicPredictionEngine::new(2_000_000);
+
+        let t_us = 20_000_000u64;
+        let new_id = arena.spawn_neuron(100, false, false).unwrap();
+        let mut continuity = DaemonContinuityState::default();
+        continuity.young_neurons[0] = (new_id, t_us + 10_000_000);
+        continuity.young_count = 1;
+        continuity.epistemic_bootstrapped = true;
+        continuity.last_endogenous_summon_us = Some(t_us - 10_000_000);
+        continuity.curiosity_evidence = 0.72;
+
+        let mut urchin = SequencePredictionOrgan::new_small_deterministic(32, 0xCAFE);
+        for tok in [1u32, 2, 3, 4] {
+            let _ = urchin.step_token(tok);
+        }
+
+        let path = std::env::temp_dir().join("krtlchk4_roundtrip.chk");
+        save_checkpoint_v4_atomic(
+            &path,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_selection,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &continuity,
+                urchin: Some(&urchin),
+            },
+        )
+        .expect("save v4");
+
+        // Reload into fresh structs via load_checkpoint_v4.
+        let mut arena2 = NeuronArena::new(512);
+        let mut slabs2 = SynapseSlabAllocator::new(16_384);
+        let mut bus2 = NeuromodulatorBus::default();
+        let mut dmn2 = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let mut c2 = ContingencyTracker::new();
+        let mut l2 = SensoryLexicon::new();
+        let mut ch2 = FeatureChunker::new();
+        let mut r2 = RuleTable::new();
+        let mut t2 = SynapticTagRing::new();
+        let mut a2 = ActionSelection::default();
+        let mut m2 = MetacognitiveMonitor::new();
+        let mut as2 = AstrocyteGate::new();
+        let mut ep2 = EpistemicPredictionEngine::new(0);
+        let mut cont2 = DaemonContinuityState::default();
+        let mut urchin2 = SequencePredictionOrgan::new_small_deterministic(32, 0xCAFE);
+
+        let loaded_t = load_checkpoint_v4(
+            &path,
+            &mut arena2,
+            &mut slabs2,
+            &mut bus2,
+            &mut dmn2,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c2,
+                        lexicon: &mut l2,
+                        chunker: &mut ch2,
+                        rules: &mut r2,
+                        tags: &mut t2,
+                        action_selection: &mut a2,
+                    },
+                    metacog: &mut m2,
+                    astro: &mut as2,
+                    epistemic_engine: &mut ep2,
+                },
+                continuity: &mut cont2,
+                urchin: Some(&mut urchin2),
+            },
+        )
+        .expect("load v4");
+        assert_eq!(loaded_t, t_us);
+        assert_eq!(cont2, continuity);
+
+        // URCHIN next-token prediction parity.
+        let pa = urchin.step_token(5);
+        let pb = urchin2.step_token(5);
+        assert_eq!(pa.predicted_token, pb.predicted_token);
+        assert_eq!(pa.confidence.to_bits(), pb.confidence.to_bits());
+
+        // load_checkpoint_v2 and load_checkpoint_v3 both accept KRTLCHK4 cleanly.
+        assert_eq!(
+            load_checkpoint_v2(
+                &path,
+                &mut arena2,
+                &mut slabs2,
+                &mut bus2,
+                &mut dmn2,
+                CognitiveStateMut {
+                    contingency: &mut c2,
+                    lexicon: &mut l2,
+                    chunker: &mut ch2,
+                    rules: &mut r2,
+                    tags: &mut t2,
+                    action_selection: &mut a2,
+                },
+            )
+            .expect("v2 loader must accept v4"),
+            t_us
+        );
+        assert_eq!(
+            load_checkpoint_v3(
+                &path,
+                &mut arena2,
+                &mut slabs2,
+                &mut bus2,
+                &mut dmn2,
+                ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c2,
+                        lexicon: &mut l2,
+                        chunker: &mut ch2,
+                        rules: &mut r2,
+                        tags: &mut t2,
+                        action_selection: &mut a2,
+                    },
+                    metacog: &mut m2,
+                    astro: &mut as2,
+                    epistemic_engine: &mut ep2,
+                },
+            )
+            .expect("v3 loader must accept v4"),
+            t_us
+        );
+
+        let _ = fs::remove_file(&path);
     }
 }

@@ -446,6 +446,83 @@ impl SequencePredictionOrgan {
             prev_sum_exp: 0.0,
         })
     }
+
+    /// Fixed byte size of [`Self::encode_runtime_state`] output (~1.7 KiB).
+    pub const RUNTIME_STATE_BYTES: usize =
+        URCHIN_NEURONS * 4 // v_exc
+        + URCHIN_NEURONS * 4 // v_res
+        + URCHIN_NEURONS // spikes
+        + 1 + 4 // last_predicted (tag + u32)
+        + URCHIN_NEURONS * 4 // prev_v_exc
+        + 1 // has_prev
+        + 4 // prev_max_logit
+        + 4; // prev_sum_exp
+
+    /// Cold-path serialization of runtime membrane/softmax state for `KRTLCHK4`
+    /// checkpoints (strictly separate from `URCN1` weight files).
+    pub fn encode_runtime_state(&self, out: &mut Vec<u8>) {
+        for &v in self.v_exc.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in self.v_res.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.spikes);
+        match self.last_predicted {
+            Some(t) => {
+                out.push(1);
+                out.extend_from_slice(&t.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        for &v in self.prev_v_exc.iter() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(u8::from(self.has_prev));
+        out.extend_from_slice(&self.prev_max_logit.to_le_bytes());
+        out.extend_from_slice(&self.prev_sum_exp.to_le_bytes());
+    }
+
+    /// Cold-path deserialization of runtime membrane/softmax state from `bytes`
+    /// starting at `cursor`.
+    pub fn decode_runtime_state(
+        &mut self,
+        bytes: &[u8],
+        cursor: &mut usize,
+    ) -> Result<(), &'static str> {
+        if *cursor + Self::RUNTIME_STATE_BYTES > bytes.len() {
+            return Err("truncated");
+        }
+        for v in self.v_exc.iter_mut() {
+            *v = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        for v in self.v_res.iter_mut() {
+            *v = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        self.spikes.copy_from_slice(&bytes[*cursor..*cursor + URCHIN_NEURONS]);
+        *cursor += URCHIN_NEURONS;
+        let tag = bytes[*cursor];
+        *cursor += 1;
+        let val = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        self.last_predicted = if tag != 0 { Some(val) } else { None };
+        for v in self.prev_v_exc.iter_mut() {
+            *v = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+            *cursor += 4;
+        }
+        self.has_prev = bytes[*cursor] != 0;
+        *cursor += 1;
+        self.prev_max_logit = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        self.prev_sum_exp = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
+        *cursor += 4;
+        Ok(())
+    }
 }
 
 /// Expected `URCN1` file size for a given vocabulary.
@@ -624,5 +701,30 @@ mod tests {
         assert!(softplus_centered(1e30).is_finite());
         assert!(softplus_centered(-1e30).is_finite());
         assert_eq!(softplus_centered(0.0), 0.0);
+    }
+
+    #[test]
+    fn urchin_runtime_state_roundtrip_preserves_sequence_predictions() {
+        let mut a = SequencePredictionOrgan::new_small_deterministic(32, 0xBEEF);
+        let mut b = SequencePredictionOrgan::new_small_deterministic(32, 0xBEEF);
+        for tok in [1u32, 2, 3, 4, 5] {
+            let _ = a.step_token(tok);
+        }
+        let mut buf = Vec::new();
+        a.encode_runtime_state(&mut buf);
+        assert_eq!(buf.len(), SequencePredictionOrgan::RUNTIME_STATE_BYTES);
+
+        let mut cursor = 0usize;
+        b.decode_runtime_state(&buf, &mut cursor).unwrap();
+        assert_eq!(cursor, buf.len());
+
+        for tok in [6u32, 7, 8, 9, 10] {
+            let pa = a.step_token(tok);
+            let pb = b.step_token(tok);
+            assert_eq!(pa.predicted_token, pb.predicted_token);
+            assert_eq!(pa.confidence.to_bits(), pb.confidence.to_bits());
+            assert_eq!(pa.prediction_error.to_bits(), pb.prediction_error.to_bits());
+            assert_eq!(pa.spike_count, pb.spike_count);
+        }
     }
 }

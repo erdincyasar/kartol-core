@@ -42,8 +42,9 @@ use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
 use kartol_core::persistence::{
-    fnv1a_64, load_checkpoint_v3, save_checkpoint_v3_atomic, CognitiveStateMut,
-    CognitiveStateRef, ExtendedCognitiveMut, ExtendedCognitiveRef,
+    fnv1a_64, load_checkpoint_v4, save_checkpoint_v4_atomic, CognitiveStateMut,
+    CognitiveStateRef, ContinuityStateMut, ContinuityStateRef, DaemonContinuityState,
+    ExtendedCognitiveMut, ExtendedCognitiveRef,
 };
 use kartol_core::plasticity::btsp::BtspRule;
 use kartol_core::plasticity::stdp_three_factor::{
@@ -723,33 +724,40 @@ fn main() -> io::Result<()> {
     // `apply_metacognitive_precision` (Boundary 1 cognitive driver) plus the
     // KRTLCHK3 self-model checkpoint.
     let mut metacog = MetacognitiveMonitor::new();
+    let mut continuity = DaemonContinuityState::default();
 
     if cfg.resume {
         if let Some(ref chk_path) = cfg.checkpoint_path {
             if chk_path.exists() {
-                match load_checkpoint_v3(
+                match load_checkpoint_v4(
                     chk_path,
                     &mut arena,
                     &mut slabs,
                     &mut bus,
                     &mut dmn,
-                    ExtendedCognitiveMut {
-                        cog: CognitiveStateMut {
-                            contingency: &mut contingency,
-                            lexicon: &mut lexicon,
-                            chunker: &mut chunker,
-                            rules: &mut rules,
-                            tags: &mut stc,
-                            action_selection: &mut action_sel,
+                    ContinuityStateMut {
+                        ext: ExtendedCognitiveMut {
+                            cog: CognitiveStateMut {
+                                contingency: &mut contingency,
+                                lexicon: &mut lexicon,
+                                chunker: &mut chunker,
+                                rules: &mut rules,
+                                tags: &mut stc,
+                                action_selection: &mut action_sel,
+                            },
+                            metacog: &mut metacog,
+                            astro: &mut astro,
+                            epistemic_engine: &mut epistemic_engine,
                         },
-                        metacog: &mut metacog,
-                        astro: &mut astro,
-                        epistemic_engine: &mut epistemic_engine,
+                        continuity: &mut continuity,
+                        urchin: seq_organ.as_mut(),
                     },
                 ) {
                     Ok(saved_t_us) => {
                         t_offset_us = saved_t_us;
                         pm.advance(t_offset_us);
+                        young_neurons = continuity.young_neurons;
+                        young_count = (continuity.young_count as usize).min(young_neurons.len());
                         resumed = true;
                     }
                     Err(e) => {
@@ -938,7 +946,7 @@ fn main() -> io::Result<()> {
     // Refractory cooldown for endogenous (curiosity-driven) LLM summons:
     // stack-only tracking (zero heap). `None` until the first endogenous
     // summon; human-initiated summons never stamp it.
-    let mut last_endogenous_summon_us: Option<u64> = None;
+    let mut last_endogenous_summon_us: Option<u64> = continuity.last_endogenous_summon_us;
     let curiosity_cooldown_us = cfg.curiosity_cooldown_secs.saturating_mul(1_000_000);
 
     let start = Instant::now();
@@ -991,8 +999,8 @@ fn main() -> io::Result<()> {
     // snapshot (kept across cycles for the JSONL heartbeat cold path).
     let mut workspace = SpikingGlobalWorkspace::new();
     let mut last_ws_focus = WorkspaceFocus::default();
-    let mut curiosity_evidence = 0.0f32;
-    let mut epistemic_bootstrapped = false;
+    let mut curiosity_evidence = continuity.curiosity_evidence;
+    let mut epistemic_bootstrapped = continuity.epistemic_bootstrapped;
     let pop_encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
 
     // -------------------- HOT EVENT LOOP (ZERO HEAP) --------------------
@@ -2044,25 +2052,34 @@ fn main() -> io::Result<()> {
         // 7) Periodic atomic checkpoint (cold path, outside hot micro-ticks).
         if let Some(ref chk_path) = cfg.checkpoint_path {
             if now_us >= next_checkpoint_us {
-                if let Err(e) = save_checkpoint_v3_atomic(
+                continuity.young_neurons = young_neurons;
+                continuity.young_count = young_count as u8;
+                continuity.epistemic_bootstrapped = epistemic_bootstrapped;
+                continuity.last_endogenous_summon_us = last_endogenous_summon_us;
+                continuity.curiosity_evidence = curiosity_evidence;
+                if let Err(e) = save_checkpoint_v4_atomic(
                     chk_path,
                     now_us,
                     &arena,
                     &slabs,
                     &bus,
                     &dmn,
-                    ExtendedCognitiveRef {
-                        cog: CognitiveStateRef {
-                            contingency: &contingency,
-                            lexicon: &lexicon,
-                            chunker: &chunker,
-                            rules: &rules,
-                            tags: &stc,
-                            action_selection: &action_sel,
+                    ContinuityStateRef {
+                        ext: ExtendedCognitiveRef {
+                            cog: CognitiveStateRef {
+                                contingency: &contingency,
+                                lexicon: &lexicon,
+                                chunker: &chunker,
+                                rules: &rules,
+                                tags: &stc,
+                                action_selection: &action_sel,
+                            },
+                            metacog: &metacog,
+                            astro: &astro,
+                            epistemic_engine: &epistemic_engine,
                         },
-                        metacog: &metacog,
-                        astro: &astro,
-                        epistemic_engine: &epistemic_engine,
+                        continuity: &continuity,
+                        urchin: seq_organ.as_ref(),
                     },
                 ) {
                     eprintln!("warn: periodic checkpoint save failed: {}", e);
@@ -2075,25 +2092,34 @@ fn main() -> io::Result<()> {
     // Final atomic checkpoint on graceful shutdown (SIGINT/SIGTERM or duration).
     if let Some(ref chk_path) = cfg.checkpoint_path {
         let final_t_us = t_offset_us + start.elapsed().as_micros() as u64;
-        save_checkpoint_v3_atomic(
+        continuity.young_neurons = young_neurons;
+        continuity.young_count = young_count as u8;
+        continuity.epistemic_bootstrapped = epistemic_bootstrapped;
+        continuity.last_endogenous_summon_us = last_endogenous_summon_us;
+        continuity.curiosity_evidence = curiosity_evidence;
+        save_checkpoint_v4_atomic(
             chk_path,
             final_t_us,
             &arena,
             &slabs,
             &bus,
             &dmn,
-            ExtendedCognitiveRef {
-                cog: CognitiveStateRef {
-                    contingency: &contingency,
-                    lexicon: &lexicon,
-                    chunker: &chunker,
-                    rules: &rules,
-                    tags: &stc,
-                    action_selection: &action_sel,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &stc,
+                        action_selection: &action_sel,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic_engine,
                 },
-                metacog: &metacog,
-                astro: &astro,
-                epistemic_engine: &epistemic_engine,
+                continuity: &continuity,
+                urchin: seq_organ.as_ref(),
             },
         )
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;

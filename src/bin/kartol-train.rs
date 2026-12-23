@@ -41,10 +41,13 @@ use kartol_core::dmn::episodic_replay::{
 };
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::modulator::NeuromodulatorBus;
+use kartol_core::cognition::metacognitive::MetacognitiveMonitor;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::SEED_COUNT;
 use kartol_core::persistence::{
-    load_checkpoint_v2, save_checkpoint_v2_atomic, CognitiveStateMut, CognitiveStateRef,
+    load_checkpoint_v4, save_checkpoint_v4_atomic, CognitiveStateMut, CognitiveStateRef,
+    ContinuityStateMut, ContinuityStateRef, DaemonContinuityState, ExtendedCognitiveMut,
+    ExtendedCognitiveRef,
 };
 use kartol_core::plasticity::btsp::BtspRule;
 use kartol_core::plasticity::stdp_three_factor::{AstrocyteGate, ThreeFactorStdp};
@@ -484,24 +487,36 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
     // have weights to move.
     let mut t_us: u64 = 0;
     let mut resumed = false;
+    let mut metacog = MetacognitiveMonitor::new();
+    let mut epistemic_engine = EpistemicPredictionEngine::new(EPISTEMIC_EVENT_WINDOW_US);
+    let mut continuity = DaemonContinuityState::default();
     if let Some(p) = &args.resume {
         if p.exists() {
-            let loaded = load_checkpoint_v2(
+            let loaded = load_checkpoint_v4(
                 p,
                 &mut arena,
                 &mut slabs,
                 &mut bus,
                 &mut dmn,
-                CognitiveStateMut {
-                    contingency: &mut contingency,
-                    lexicon: &mut lexicon,
-                    chunker: &mut chunker,
-                    rules: &mut rules,
-                    tags: &mut tags,
-                    action_selection: &mut action_sel,
+                ContinuityStateMut {
+                    ext: ExtendedCognitiveMut {
+                        cog: CognitiveStateMut {
+                            contingency: &mut contingency,
+                            lexicon: &mut lexicon,
+                            chunker: &mut chunker,
+                            rules: &mut rules,
+                            tags: &mut tags,
+                            action_selection: &mut action_sel,
+                        },
+                        metacog: &mut metacog,
+                        astro: &mut astro,
+                        epistemic_engine: &mut epistemic_engine,
+                    },
+                    continuity: &mut continuity,
+                    urchin: None,
                 },
             )
-            .map_err(|e| format!("load_checkpoint_v2({}) failed: {e}", p.display()))?;
+            .map_err(|e| format!("load_checkpoint_v4({}) failed: {e}", p.display()))?;
             t_us = loaded;
             resumed = true;
         } else {
@@ -792,24 +807,33 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
         events_processed as f64
     };
 
-    // Atomically persist the KRTLCHK2 checkpoint.
-    save_checkpoint_v2_atomic(
+    // Atomically persist the KRTLCHK4 checkpoint.
+    save_checkpoint_v4_atomic(
         &args.out,
         t_us,
         &arena,
         &slabs,
         &bus,
         &dmn,
-        CognitiveStateRef {
-            contingency: &contingency,
-            lexicon: &lexicon,
-            chunker: &chunker,
-            rules: &rules,
-            tags: &tags,
-            action_selection: &action_sel,
+        ContinuityStateRef {
+            ext: ExtendedCognitiveRef {
+                cog: CognitiveStateRef {
+                    contingency: &contingency,
+                    lexicon: &lexicon,
+                    chunker: &chunker,
+                    rules: &rules,
+                    tags: &tags,
+                    action_selection: &action_sel,
+                },
+                metacog: &metacog,
+                astro: &astro,
+                epistemic_engine: &epistemic_engine,
+            },
+            continuity: &continuity,
+            urchin: None,
         },
     )
-    .map_err(|e| format!("save_checkpoint_v2_atomic failed: {e}"))?;
+    .map_err(|e| format!("save_checkpoint_v4_atomic failed: {e}"))?;
 
     Ok(TrainMetrics {
         events_processed,
