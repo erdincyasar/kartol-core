@@ -715,29 +715,10 @@ pub fn load_checkpoint_v5(
     slabs: &mut SynapseSlabAllocator,
     bus: &mut NeuromodulatorBus,
     dmn: &mut EpisodicBuffer,
-    mut state: ContinuityStateMut<'_>,
+    state: ContinuityStateMut<'_>,
     targets: &mut V5ResumeTargets,
 ) -> Result<u64, CheckpointError> {
     let data = fs::read(path)?;
-
-    // Pre-scan the trailing extension block (only present in v5 files) so a
-    // fingerprint mismatch can suppress the URCHIN runtime decode below.
-    if data.len() >= HEADER_SIZE + V5_EXT_BYTES && data.starts_with(&CHECKPOINT_MAGIC_V5) {
-        let payload = &data[HEADER_SIZE..];
-        let ext = &payload[payload.len() - V5_EXT_BYTES..];
-        let saved_fp = u64::from_le_bytes(
-            ext[V5_EXT_BYTES - V5_EXT_FINGERPRINT_BYTES..]
-                .try_into()
-                .unwrap(),
-        );
-        if let Some(u) = state.urchin.as_ref() {
-            if saved_fp != 0 && saved_fp != u.model_fingerprint() {
-                targets.urchin_fingerprint_mismatch = true;
-                state.urchin = None; // keep the organ's fresh state
-            }
-        }
-    }
-
     load_v2_payload(
         &data,
         arena,
@@ -908,15 +889,17 @@ fn load_v2_payload(
     }
 
     // Phase 16 Step 1B: v5 files carry the fixed-size integrity extension
-    // block after the v4 payload. Decode it into the restored chunker/rules
-    // temporaries and generation-validate the chain references BEFORE the
-    // commit below, so a corrupt extension leaves targets untouched.
+    // block after the v4 payload. Always validate its exact byte length
+    // (even for legacy v2/v3/v4 loaders) and decode into a local temporary
+    // BEFORE committing any target struct so errors leave caller state untouched.
+    let mut v5_dec: Option<V5ResumeTargets> = None;
     if is_v5 {
-        if let Some(targets) = v5_ext {
-            let ext = &cog_bytes[cur..];
-            if ext.len() != V5_EXT_BYTES {
-                return Err(CheckpointError::Truncated);
-            }
+        let ext = &cog_bytes[cur..];
+        if ext.len() != V5_EXT_BYTES {
+            return Err(CheckpointError::Truncated);
+        }
+        if v5_ext.is_some() {
+            let mut decoded = V5ResumeTargets::default();
             let mut cur_ext = 0usize;
             // (a) generation counters + eviction counter.
             for slot in chunker.generation.iter_mut() {
@@ -941,12 +924,9 @@ fn load_v2_payload(
             // generations: a reference is kept only when its generation is
             // non-zero and still matches the chunker slot.
             for out in [
-                &mut targets.last_promoted_feat,
-                &mut targets.prev2_promoted_feat,
+                &mut decoded.last_promoted_feat,
+                &mut decoded.prev2_promoted_feat,
             ] {
-                // Every reference slot always occupies V5_EXT_CHAIN_REF_BYTES
-                // (tag + id + generation), even when absent, so the cursor
-                // lands exactly on the fingerprint.
                 let tag = ext[cur_ext];
                 cur_ext += 1;
                 let id = u16::from_le_bytes(
@@ -968,11 +948,12 @@ fn load_v2_payload(
                 };
             }
             // (d) URCHIN model fingerprint.
-            targets.urchin_fingerprint = u64::from_le_bytes(
+            decoded.urchin_fingerprint = u64::from_le_bytes(
                 ext[cur_ext..cur_ext + V5_EXT_FINGERPRINT_BYTES]
                     .try_into()
                     .map_err(|_| CheckpointError::Truncated)?,
             );
+            v5_dec = Some(decoded);
         }
     }
 
@@ -998,11 +979,23 @@ fn load_v2_payload(
         }
         if has_urchin_state {
             if let Some(u) = out_urchin {
-                let mut u_cur = urchin_start;
-                u.decode_runtime_state(cog_bytes, &mut u_cur)
-                    .map_err(|_| CheckpointError::Truncated)?;
+                let fp_mismatch = v5_dec
+                    .as_ref()
+                    .is_some_and(|d| d.urchin_fingerprint != 0 && d.urchin_fingerprint != u.model_fingerprint());
+                if fp_mismatch {
+                    if let Some(ref mut d) = v5_dec {
+                        d.urchin_fingerprint_mismatch = true;
+                    }
+                } else {
+                    let mut u_cur = urchin_start;
+                    u.decode_runtime_state(cog_bytes, &mut u_cur)
+                        .map_err(|_| CheckpointError::Truncated)?;
+                }
             }
         }
+    }
+    if let (Some(targets), Some(decoded)) = (v5_ext, v5_dec) {
+        *targets = decoded;
     }
     Ok(t_us)
 }
