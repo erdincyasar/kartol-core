@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kartol_core::action::{ActionCore, ActionSelection};
 use kartol_core::arena::neuron_arena::{
@@ -88,6 +88,9 @@ struct Config {
     llm_api_key: Option<String>,
     social_timeout_ms: u64,
     curiosity_cooldown_secs: u64,
+    /// Phase 16 Step 2B: active-chat quiet window (seconds). While a human
+    /// has spoken within this window, endogenous LLM summons are suppressed.
+    social_quiet_secs: u64,
     sandbox_readonly: bool,
     no_desktop_sensory: bool,
     policy_path: Option<PathBuf>,
@@ -111,6 +114,7 @@ fn parse_args() -> Config {
         llm_api_key: None,
         social_timeout_ms: 15_000,
         curiosity_cooldown_secs: 45,
+        social_quiet_secs: 120,
         sandbox_readonly: false,
         no_desktop_sensory: false,
         policy_path: None,
@@ -203,6 +207,13 @@ fn parse_args() -> Config {
                     }
                 }
             }
+            "--social-quiet-secs" => {
+                if let Some(v) = args.next() {
+                    if let Ok(s) = v.parse::<u64>() {
+                        cfg.social_quiet_secs = s;
+                    }
+                }
+            }
             "--no-desktop-sensory" => {
                 cfg.no_desktop_sensory = true;
             }
@@ -247,6 +258,7 @@ fn print_usage() {
     println!("                          anahtar değeri hiçbir log/JSONL çıktısına yazılmaz.");
     println!("  --social-timeout-ms <N> Oda sosyal zaman aşımı (varsayılan: 15000)");
     println!("  --curiosity-cooldown-secs <N> İçsel merak çağrısı refrakter bekleme (varsayılan: 45; 0 = kapalı)");
+    println!("  --social-quiet-secs <N> Aktif sohbet sessiz penceresi: insan mesajından N sn önceki içsel LLM çağrıları bastırılır (varsayılan: 120; 0 = kapalı)");
     println!("  --no-desktop-sensory    X11 pasif masaüstü duyusunu kapat");
     println!("  --sandbox-readonly      LLM araç politikasını salt-okunur yap");
     println!("  --policy <PATH>         policy.conf dosya yolu (varsayılan: ~/.config/kartol/policy.conf)");
@@ -289,6 +301,25 @@ fn endogenous_curiosity_ready(last_endogenous_us: Option<u64>, now_us: u64, cool
 /// `action_sel.select_contextual(...)`.
 fn endogenous_summon_allowed(cooldown_ready: bool, peer_just_entered: bool) -> bool {
     cooldown_ready || peer_just_entered
+}
+
+/// Phase 16 Step 2B: pure predicate for the active-chat quiet window.
+/// Endogenous (curiosity-driven) LLM summons are suppressed while the human
+/// has spoken within the last `quiet_us` microseconds, so autonomous
+/// curiosity never interrupts an active human chat. Human messages bypass
+/// this gate entirely — they never route through the summon gate. `None`
+/// (no human message observed yet in this session) always allows
+/// endogenous activity; `quiet_us == 0` disables the window. Cold-path
+/// predicate only: zero heap, no side effects.
+fn social_quiet_allows_endogenous(
+    last_human_msg_us: Option<u64>,
+    now_us: u64,
+    quiet_us: u64,
+) -> bool {
+    match last_human_msg_us {
+        None => true,
+        Some(last) => now_us.saturating_sub(last) >= quiet_us,
+    }
 }
 
 /// Phase 16 Step 2A: zero-heap pending-action state for CAUSAL action-outcome
@@ -1036,6 +1067,22 @@ fn main() -> io::Result<()> {
         lcfg.policy_config = effective_policy;
         LlmWorkerHandle::spawn(lcfg, cfg.watch_paths[0].clone())
     });
+    // Phase 16 Step 2B: autobiographical memory sidecar (COLD PATH ONLY).
+    // Sits next to the checkpoint as `<checkpoint_path>.memory`; it is never
+    // part of the KRTLCHK5 binary format. A missing or corrupt sidecar
+    // degrades to empty history with a warning — never a crash.
+    let memory_sidecar_path = cfg.checkpoint_path.as_ref().map(|p| {
+        let mut os = p.as_os_str().to_os_string();
+        os.push(".memory");
+        PathBuf::from(os)
+    });
+    if cfg.resume {
+        if let (Some(worker), Some(path)) = (llm_worker.as_ref(), memory_sidecar_path.as_ref()) {
+            if !worker.try_load_memory(path.clone()) {
+                eprintln!("warn: LLM worker queue busy; autobiographical sidecar not loaded");
+            }
+        }
+    }
     let mut room_events_buf: Vec<RoomInbound> = Vec::with_capacity(16);
     // Exponential backoff for Regime B LLM submits (2 s base, 60 s ceiling).
     let mut llm_backoff = LlmBackoff::new(2_000_000, 60_000_000);
@@ -1058,6 +1105,13 @@ fn main() -> io::Result<()> {
     // summon; human-initiated summons never stamp it.
     let mut last_endogenous_summon_us: Option<u64> = continuity.last_endogenous_summon_us;
     let curiosity_cooldown_us = cfg.curiosity_cooldown_secs.saturating_mul(1_000_000);
+    // Phase 16 Step 2B: active-chat quiet window (stack-only, cold path).
+    // Stamped on every human utterance; endogenous LLM summons are suppressed
+    // while `now_us - last < social_quiet_us`. Deliberately NOT persisted in
+    // the checkpoint (KRTLCHK5 format is fixed): a resumed session simply
+    // starts with `None` — quiet window inactive until the next human msg.
+    let mut last_human_msg_us: Option<u64> = None;
+    let social_quiet_us = cfg.social_quiet_secs.saturating_mul(1_000_000);
 
     let start = Instant::now();
     let duration_us = cfg.duration_secs.map(|s| s.saturating_mul(1_000_000));
@@ -1303,6 +1357,9 @@ fn main() -> io::Result<()> {
                             }
                         }
                         pending_human_msg = Some(text);
+                        // Phase 16 Step 2B: stamp the active-chat quiet window
+                        // so endogenous summons stay muted while the human chats.
+                        last_human_msg_us = Some(now_us);
                     }
                 }
             }
@@ -1988,10 +2045,19 @@ fn main() -> io::Result<()> {
             // Phase 13 Step 1A: the exact social/backoff gate boolean, hoisted
             // so the N_SUMMON_LLM motor-population vote can be gated by it —
             // motor spikes never bypass LLM backoff, cooldown, or GovernorBraked.
-            let summon_gate_open = can_summon && endogenous_summon_allowed(
-                endogenous_curiosity_ready(last_endogenous_summon_us, now_us, curiosity_cooldown_us),
-                peer_just_entered,
-            );
+            // Phase 16 Step 2B: the active-chat quiet window ANDs into the
+            // whole endogenous predicate (including the peer-entry override):
+            // while a human is actively chatting, no autonomous summon fires.
+            let summon_gate_open = can_summon
+                && social_quiet_allows_endogenous(last_human_msg_us, now_us, social_quiet_us)
+                && endogenous_summon_allowed(
+                    endogenous_curiosity_ready(
+                        last_endogenous_summon_us,
+                        now_us,
+                        curiosity_cooldown_us,
+                    ),
+                    peer_just_entered,
+                );
             let intrinsic_summon = if summon_gate_open {
                 intrinsic_curiosity_drive(curiosity_evidence)
             } else {
@@ -2394,6 +2460,16 @@ fn main() -> io::Result<()> {
                 ) {
                     eprintln!("warn: periodic checkpoint save failed: {}", e);
                 }
+                // Phase 16 Step 2B: fire-and-forget autobiographical sidecar
+                // save (cold path). A busy worker or IO failure only warns;
+                // the KRTLCHK5 checkpoint itself already succeeded above.
+                if let (Some(worker), Some(path)) =
+                    (llm_worker.as_ref(), memory_sidecar_path.as_ref())
+                {
+                    if !worker.try_save_memory(path.clone()) {
+                        eprintln!("warn: LLM worker queue busy; memory sidecar save deferred");
+                    }
+                }
                 next_checkpoint_us = now_us + checkpoint_period_us;
             }
         }
@@ -2437,6 +2513,15 @@ fn main() -> io::Result<()> {
             prev2_promoted_feat.map(|id| (id, chunker.generation_of(id))),
         )
         .map_err(io::Error::other)?;
+        // Phase 16 Step 2B: bounded-ack final sidecar save so the last
+        // session's room turns and inner thoughts survive shutdown. Worst
+        // case: wait 2 s for the worker ack, then warn — shutdown is never
+        // blocked indefinitely and a failed sidecar save never fails the run.
+        if let (Some(worker), Some(path)) = (llm_worker.as_ref(), memory_sidecar_path.as_ref()) {
+            if !worker.save_memory_sync(path, Duration::from_secs(2)) {
+                eprintln!("warn: final memory sidecar save did not ack within 2 s");
+            }
+        }
     }
 
     let _ = out.flush();
@@ -2496,8 +2581,9 @@ mod tests {
         apply_metacognitive_precision, endogenous_curiosity_ready, endogenous_summon_allowed, feed_urchin_utf8_bytes,
         intrinsic_curiosity_drive, peer_entered_curiosity_evidence, pick_exploration_target,
         preserve_curiosity_while_busy,
-        reclaim_neuron_synapses, serotonin_exploration_noise, should_arm_social_credit_timer,
-        social_timeout_expired, update_cognitive_modulators, ActiveSynapseRing, AstrocyteGate,
+        reclaim_neuron_synapses, serotonin_exploration_noise,
+        should_arm_social_credit_timer, social_quiet_allows_endogenous, social_timeout_expired,
+        update_cognitive_modulators, ActiveSynapseRing, AstrocyteGate,
         mean_alive_metaplasticity, ActionCore, ActionSelection, FeatureChunker, RuleTable,
         CURIOSITY_DECAY_IDLE, DEFAULT_SYNAPSE_CAPACITY, DMN_REPLAY_CURIOSITY_GAIN,
         EPISTEMIC_TRANSITION_GAIN, NeuronArena, SequencePredictionOrgan, SynapseSlabAllocator,
@@ -2696,6 +2782,32 @@ mod tests {
         // refractory cooldown is active (natural social initiative, no scripted
         // greeting — the action still goes through select_contextual).
         assert!(endogenous_summon_allowed(false, true));
+    }
+
+    #[test]
+    fn social_quiet_allows_endogenous_none_and_quiet_zero() {
+        // No human message observed yet -> endogenous activity always allowed.
+        assert!(social_quiet_allows_endogenous(None, 1_000_000, 120_000_000));
+        // quiet_us == 0 disables the window entirely.
+        assert!(social_quiet_allows_endogenous(Some(999_999), 1_000_000, 0));
+    }
+
+    #[test]
+    fn social_quiet_suppresses_within_window_and_releases_at_boundary() {
+        let quiet = 120_000_000u64; // 120 s
+        let last = 1_000_000u64;
+        // Strictly inside the window -> suppressed.
+        assert!(!social_quiet_allows_endogenous(
+            Some(last), last + quiet - 1, quiet
+        ));
+        // Exactly at the boundary (elapsed == quiet) -> allowed again.
+        assert!(social_quiet_allows_endogenous(
+            Some(last), last + quiet, quiet
+        ));
+        // Well past the window -> allowed.
+        assert!(social_quiet_allows_endogenous(
+            Some(last), last + quiet * 3, quiet
+        ));
     }
 
     #[test]

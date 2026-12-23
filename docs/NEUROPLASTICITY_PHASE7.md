@@ -187,3 +187,14 @@ cargo test --bin kartol-daemon        # includes the daemon neurogenesis lifecyc
 
 > [!NOTE]
 > `tests/regime_phase3.rs` is intentionally **not** part of this suite: it requires a GPU without shared VRAM and fails while a live `llama-server` holds VRAM.
+## Phase 16 Step 2B — Train–Live Representation Parity Note
+
+The Phase 16 Step 2B parity suite (`tests/phase16_train_live_parity.rs`) complements
+these plasticity proofs at the representation level: it demonstrates that the training
+batch feed and the live daemon event-queue feed produce bit-identical sensory IDs,
+`FeatureChunker` generations, and `RuleTable` transitions from identical text, so
+plasticity learned offline transfers exactly to the live organism.
+
+```bash
+cargo test --release --test phase16_train_live_parity
+```

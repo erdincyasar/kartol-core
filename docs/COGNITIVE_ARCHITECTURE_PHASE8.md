@@ -577,3 +577,17 @@ Run the full Phase 8 gate:
 cargo test --bin kartol-daemon \
   && cargo test --test phase8_baseline --test phase8_workspace --test phase8_replay_ablation --test phase8_metacognition --test sensory_phase2 --test persistence_phase3
 ```
+## Phase 16 Step 2B — Train–Live Representation Parity (complete)
+
+[`tests/phase16_train_live_parity.rs`](../tests/phase16_train_live_parity.rs) drives a
+deterministic Turkish + ASCII fixture through the exact shared pipeline used by both
+`kartol-train` and `kartol-daemon` (`PopulationEncoder::encode_ngram_flyhash` →
+`project_to_snn_top_k` → `% 62` clamp → `FeatureChunker::observe_spike_with_protection`
+with a 500 ms window and min 2 co-spikes → `EpistemicPredictionEngine::observe_transition`)
+in two feed shapes — train-style batch loop vs live-style event-queue drain — and asserts
+bit-identical top-K sensory IDs (all `< 62`), promoted `(feature_id, generation)`
+sequences, chunker generation state, and `RuleTable` transitions.
+
+> Channel caveat: parity covers the **lexical representation channel only**. The 384D
+> semantic embedding channel (`SemanticProjector`) is train-only today; the live daemon
+> does not embed text, so no embedding parity is claimed.

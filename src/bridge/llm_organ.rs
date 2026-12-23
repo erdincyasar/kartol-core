@@ -8,9 +8,10 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -133,6 +134,50 @@ const RECENT_TURNS_CAP: usize = 6;
 /// (`INNER_THOUGHT_HISTORY` section, cold path only).
 const INNER_THOUGHTS_CAP: usize = 6;
 
+/// Phase 16 Step 2B: escape one sidecar field so `\`, `\n`, `\r`, `\t`
+/// survive the line/tab-delimited format. Pure; allocates only on the cold path.
+fn escape_sidecar_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Phase 16 Step 2B: inverse of [`escape_sidecar_field`]. Unknown escape
+/// sequences are kept verbatim so a future format change never loses data.
+fn unescape_sidecar_field(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Blocking 2-stage specialist session state (runs inside `LlmWorkerHandle` thread).
 pub struct LlmOrgan {
     pub config: LlmConfig,
@@ -216,6 +261,107 @@ impl LlmOrgan {
         while self.inner_thoughts.len() > INNER_THOUGHTS_CAP {
             self.inner_thoughts.pop_front();
         }
+    }
+
+    /// Phase 16 Step 2B: read-only view of the bounded room-history ring
+    /// buffer (oldest first). Cold path only — used by sidecar tests and
+    /// diagnostics; never in the hot loop.
+    pub fn recent_turns_snapshot(&self) -> Vec<(String, String)> {
+        self.recent_turns.iter().cloned().collect()
+    }
+
+    /// Phase 16 Step 2B: read-only view of the bounded inner-thought ring
+    /// buffer (oldest first). Cold path only — used by sidecar tests and
+    /// diagnostics; never in the hot loop.
+    pub fn inner_thoughts_snapshot(&self) -> Vec<String> {
+        self.inner_thoughts.iter().cloned().collect()
+    }
+
+    /// Phase 16 Step 2B: persist the autobiographical memory (`recent_turns` +
+    /// `inner_thoughts`) into a simple line-delimited UTF-8 sidecar file.
+    ///
+    /// COLD PATH ONLY — called exclusively from the daemon's periodic
+    /// checkpoint save and graceful-shutdown paths via `LlmWorkerHandle`;
+    /// never inside the SNN hot loop. Format (one record per line, tab
+    /// separated, `\\`, `\n`, `\r`, `\t` escaped):
+    ///
+    /// ```text
+    /// T\t<role>\t<text>      // a recent room turn (role: user|kartol)
+    /// I\t<thought>           // an inner observation/hypothesis
+    /// ```
+    ///
+    /// The write is atomic: content goes to `<path>.tmp`, is flushed with
+    /// `sync_all`, then renamed over the target, so a crash never leaves a
+    /// half-written sidecar.
+    pub fn save_memory_sidecar(&self, path: &Path) -> io::Result<()> {
+        let mut buf = String::new();
+        for (role, text) in &self.recent_turns {
+            let _ = writeln!(
+                buf,
+                "T\t{}\t{}",
+                escape_sidecar_field(role),
+                escape_sidecar_field(text)
+            );
+        }
+        for thought in &self.inner_thoughts {
+            let _ = writeln!(buf, "I\t{}", escape_sidecar_field(thought));
+        }
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        {
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(buf.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)
+    }
+
+    /// Phase 16 Step 2B: restore the autobiographical memory from a sidecar
+    /// file written by [`save_memory_sidecar`](Self::save_memory_sidecar).
+    ///
+    /// COLD PATH ONLY (`--resume` startup). A missing file is not an error —
+    /// the organ simply keeps its empty history. A corrupt/unreadable file
+    /// clears any partial history and returns `Err` so the caller can warn
+    /// and continue cleanly; startup never crashes on a bad sidecar.
+    /// Malformed individual lines are skipped (forward compatibility).
+    pub fn load_memory_sidecar(&mut self, path: &Path) -> io::Result<()> {
+        let content = match fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                // Corrupt/unreadable sidecar: continue with EMPTY history.
+                self.recent_turns.clear();
+                self.inner_thoughts.clear();
+                return Err(e);
+            }
+        };
+        self.recent_turns.clear();
+        self.inner_thoughts.clear();
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("T\t") {
+                if let Some(pos) = rest.find('\t') {
+                    let role = unescape_sidecar_field(&rest[..pos]);
+                    let text = unescape_sidecar_field(&rest[pos + 1..]);
+                    if role == "user" || role == "kartol" {
+                        self.recent_turns.push_back((role, text));
+                    }
+                }
+            } else if let Some(thought) = line.strip_prefix("I\t") {
+                let t = unescape_sidecar_field(thought);
+                if !t.trim().is_empty() {
+                    self.inner_thoughts.push_back(t);
+                }
+            }
+            // Unknown or malformed lines are skipped (forward compatibility).
+        }
+        while self.recent_turns.len() > RECENT_TURNS_CAP {
+            self.recent_turns.pop_front();
+        }
+        while self.inner_thoughts.len() > INNER_THOUGHTS_CAP {
+            self.inner_thoughts.pop_front();
+        }
+        Ok(())
     }
 
     /// Execute one bounded 2-stage session (`Stage A` tools -> `Stage B` json_schema).
@@ -447,23 +593,64 @@ pub struct LlmResponse {
     pub outcome: LlmOutcome,
 }
 
+/// Phase 16 Step 2B: cold-path worker commands. `Run` is the regular LLM
+/// session request; the two sidecar variants persist/restore the organ's
+/// autobiographical memory (`recent_turns` + `inner_thoughts`) ONLY on the
+/// cold checkpoint/shutdown/resume paths — never inside the SNN hot loop.
+/// The request channel is FIFO, so a `LoadMemorySidecar` enqueued right after
+/// `spawn` is guaranteed to run before the first `Run` session.
+pub enum LlmWorkerCommand {
+    Run(LlmRequest),
+    LoadMemorySidecar { path: PathBuf },
+    SaveMemorySidecar { path: PathBuf, ack: Option<SyncSender<()>> },
+}
+
 /// Non-blocking handle running `LlmOrgan` on a dedicated background thread so
 /// the SNN `libc::poll` loop never stalls waiting on HTTP/LLM inference.
 pub struct LlmWorkerHandle {
-    tx_req: SyncSender<LlmRequest>,
+    tx_req: SyncSender<LlmWorkerCommand>,
     rx_resp: Receiver<LlmResponse>,
 }
 
 impl LlmWorkerHandle {
     pub fn spawn(config: LlmConfig, root_dir: PathBuf) -> Self {
-        let (tx_req, rx_req) = mpsc::sync_channel::<LlmRequest>(1);
+        let (tx_req, rx_req) = mpsc::sync_channel::<LlmWorkerCommand>(1);
         let (tx_resp, rx_resp) = mpsc::sync_channel::<LlmResponse>(4);
 
         thread::spawn(move || {
             let policy = config.tool_policy;
             let policy_config = config.policy_config.clone();
             let mut organ = LlmOrgan::new(config);
-            while let Ok(req) = rx_req.recv() {
+            while let Ok(cmd) = rx_req.recv() {
+                let req = match cmd {
+                    LlmWorkerCommand::Run(req) => req,
+                    // Phase 16 Step 2B: cold-path sidecar load (FIFO ordering
+                    // guarantees this runs before the first `Run` session).
+                    LlmWorkerCommand::LoadMemorySidecar { path } => {
+                        if let Err(e) = organ.load_memory_sidecar(&path) {
+                            eprintln!(
+                                "warn: memory sidecar load failed ({}): {}; continuing with empty history",
+                                path.display(),
+                                e
+                            );
+                        }
+                        continue;
+                    }
+                    // Phase 16 Step 2B: cold-path sidecar save (periodic or shutdown).
+                    LlmWorkerCommand::SaveMemorySidecar { path, ack } => {
+                        if let Err(e) = organ.save_memory_sidecar(&path) {
+                            eprintln!(
+                                "warn: memory sidecar save failed ({}): {}",
+                                path.display(),
+                                e
+                            );
+                        }
+                        if let Some(a) = ack {
+                            let _ = a.send(());
+                        }
+                        continue;
+                    }
+                };
                 // Extract room context for this turn BEFORE the telemetry
                 // summary is moved into the per-request broker (cold path).
                 let peer_present =
@@ -509,7 +696,43 @@ impl LlmWorkerHandle {
 
     #[inline]
     pub fn try_submit(&self, req: LlmRequest) -> bool {
-        self.tx_req.try_send(req).is_ok()
+        self.tx_req.try_send(LlmWorkerCommand::Run(req)).is_ok()
+    }
+
+    /// Phase 16 Step 2B: request a cold-path autobiographical sidecar load
+    /// (fire-and-forget; FIFO guarantees it precedes any queued session).
+    pub fn try_load_memory(&self, path: PathBuf) -> bool {
+        self.tx_req
+            .try_send(LlmWorkerCommand::LoadMemorySidecar { path })
+            .is_ok()
+    }
+
+    /// Phase 16 Step 2B: request a cold-path autobiographical sidecar save
+    /// (fire-and-forget; never blocks the caller — used on periodic
+    /// checkpoint saves).
+    pub fn try_save_memory(&self, path: PathBuf) -> bool {
+        self.tx_req
+            .try_send(LlmWorkerCommand::SaveMemorySidecar { path, ack: None })
+            .is_ok()
+    }
+
+    /// Phase 16 Step 2B: request a cold-path sidecar save and wait (bounded)
+    /// for the worker to confirm the atomic rename completed. Used ONLY on
+    /// graceful shutdown; returns `false` when the channel is busy or the
+    /// worker does not confirm within `timeout`.
+    pub fn save_memory_sync(&self, path: &Path, timeout: Duration) -> bool {
+        let (tx_ack, rx_ack) = mpsc::sync_channel::<()>(0);
+        if self
+            .tx_req
+            .try_send(LlmWorkerCommand::SaveMemorySidecar {
+                path: path.to_path_buf(),
+                ack: Some(tx_ack),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx_ack.recv_timeout(timeout).is_ok()
     }
 
     #[inline]
@@ -659,11 +882,100 @@ fn is_degenerate_text(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_stage_a_body, build_stage_b_body, post_chat_completions,
-        sanitize_room_utterance, system_prompt_for, INNER_THOUGHTS_CAP, LlmConfig, LlmOrgan,
+        build_stage_a_body, build_stage_b_body, escape_sidecar_field,
+        post_chat_completions, sanitize_room_utterance, system_prompt_for,
+        unescape_sidecar_field, INNER_THOUGHTS_CAP, LlmConfig, LlmOrgan,
     };
     use crate::bridge::tool_broker::ToolPolicy;
     use std::time::Duration;
+
+    fn temp_sidecar_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "kartol-llm-sidecar-test-{}-{}-{}.sidecar",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        p
+    }
+
+    #[test]
+    fn sidecar_field_escape_roundtrip_preserves_separators() {
+        let nasty = "satır bir\nsatır iki\tsekme\rson\\arkadaş";
+        let esc = escape_sidecar_field(nasty);
+        assert!(!esc.contains('\n') && !esc.contains('\t') && !esc.contains('\r'));
+        assert_eq!(unescape_sidecar_field(&esc), nasty);
+    }
+
+    #[test]
+    fn sidecar_roundtrip_reloads_turns_and_thoughts() {
+        let path = temp_sidecar_path("roundtrip");
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        organ.record_recent_turn(Some("günaydın kartol"), "yolda bir\tsekme ve bir\nsatır");
+        organ.record_inner_thought("iç ses: \"tırnaklar\" ve \\ eğik çizgi");
+        assert!(organ.save_memory_sidecar(&path).is_ok());
+
+        let mut fresh = LlmOrgan::new(LlmConfig::default());
+        assert!(fresh.load_memory_sidecar(&path).is_ok());
+        let turns = fresh.recent_turns_snapshot();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].0, "user");
+        assert_eq!(turns[0].1, "günaydın kartol");
+        assert_eq!(turns[1].0, "kartol");
+        assert_eq!(turns[1].1, "yolda bir\tsekme ve bir\nsatır");
+        let thoughts = fresh.inner_thoughts_snapshot();
+        assert_eq!(thoughts.len(), 1);
+        assert_eq!(thoughts[0], "iç ses: \"tırnaklar\" ve \\ eğik çizgi");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sidecar_missing_file_loads_empty_history_without_error() {
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        let missing = temp_sidecar_path("missing");
+        let result = organ.load_memory_sidecar(&missing);
+        assert!(result.is_ok());
+        assert!(organ.recent_turns_snapshot().is_empty());
+        assert!(organ.inner_thoughts_snapshot().is_empty());
+    }
+
+    #[test]
+    fn sidecar_corrupt_bytes_warn_and_reset_instead_of_panicking() {
+        let path = temp_sidecar_path("corrupt");
+        std::fs::write(&path, b"\xff\xfe garbage \x00 not utf8").unwrap();
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        // Invalid UTF-8 must surface as Err (caller warns + continues empty),
+        // never as a panic, and must never leave a half-loaded state.
+        let result = organ.load_memory_sidecar(&path);
+        assert!(result.is_err());
+        assert!(organ.recent_turns_snapshot().is_empty());
+        assert!(organ.inner_thoughts_snapshot().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sidecar_skips_malformed_and_unknown_lines() {
+        let path = temp_sidecar_path("malformed");
+        std::fs::write(
+            &path,
+            b"T\tuser\tvalid satir\\nsatir\nX\tbilinmeyen etiket\nT\tkartol\tikinci gecerli\nbozuk satir",
+        )
+        .unwrap();
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        assert!(organ.load_memory_sidecar(&path).is_ok());
+        let turns = organ.recent_turns_snapshot();
+        // The unknown-tag line and the tag-less line are skipped; both valid T
+        // lines survive verbatim (the escaped backslash-n decodes to newline).
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].0, "user");
+        assert_eq!(turns[0].1, "valid satir\nsatir");
+        assert_eq!(turns[1].0, "kartol");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn keeps_normal_turkish_utterance() {
