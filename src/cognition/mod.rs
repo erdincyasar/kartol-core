@@ -24,8 +24,8 @@ pub use epistemic_prediction::{
     MAX_PENDING_EXPECTATIONS,
 };
 pub use global_workspace::{
-    AgentCapabilityModel, InternalStateSummary, SpikingGlobalWorkspace, WorkspaceChannel,
-    WorkspaceFocus,
+    AgentCapabilityModel, InternalStateSummary, SpikingGlobalWorkspace, WorkspaceBroadcast,
+    WorkspaceChannel, WorkspaceFocus,
 };
 pub use metacognitive::{CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS};
 pub use population_encoder::{

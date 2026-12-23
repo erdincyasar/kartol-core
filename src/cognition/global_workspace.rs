@@ -43,6 +43,47 @@ pub struct WorkspaceFocus {
     pub active: bool,
 }
 
+/// Phase 16 Step 2A: zero-heap content-carrying broadcast derived from the
+/// WTA focus. Unlike the channel-only [`WorkspaceFocus`], a broadcast also
+/// carries WHICH feature the winning channel is about (id + generation for
+/// staleness validation), the epistemic prediction error behind it, and a
+/// small TTL (in cognitive cycles) so top-down feedback decays instead of
+/// sticking. `Copy` + fixed-size: safe for the daemon hot loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WorkspaceBroadcast {
+    /// Winning channel of the source competition.
+    pub active: bool,
+    /// Winning channel (same semantics as [`WorkspaceFocus::winner`]).
+    pub channel: WorkspaceChannel,
+    /// Salience of the winning slot at ignition time.
+    pub salience: f32,
+    /// Feature the broadcast is about, when the winning channel names one.
+    pub feature_id: Option<u16>,
+    /// `FeatureChunker` generation of `feature_id` at broadcast time; a
+    /// mismatch against `generation_of(fid)` means the feature was reset
+    /// and the content pointer must NOT be trusted.
+    pub feature_gen: u16,
+    /// Epistemic prediction error carried with the broadcast content.
+    pub prediction_error: f32,
+    /// Remaining lifetime in cognitive cycles (saturating; 0 = expired).
+    pub ttl_cycles: u8,
+}
+
+impl WorkspaceBroadcast {
+    /// `true` while the broadcast still carries live content.
+    pub fn is_live(&self) -> bool {
+        self.active && self.ttl_cycles > 0
+    }
+
+    /// Saturating TTL decrement per cognitive cycle; expires at zero.
+    pub fn tick_ttl(&mut self) {
+        self.ttl_cycles = self.ttl_cycles.saturating_sub(1);
+        if self.ttl_cycles == 0 {
+            self.active = false;
+        }
+    }
+}
+
 /// Fixed 4-slot Winner-Take-All competitive global access layer.
 ///
 /// Each cognitive channel submits salience; [`SpikingGlobalWorkspace::compete_and_broadcast`]
@@ -125,6 +166,29 @@ impl SpikingGlobalWorkspace {
         self.last_focus
     }
 
+    /// Phase 16 Step 2A: derive a content-carrying [`WorkspaceBroadcast`]
+    /// from the current WTA focus. O(1), zero-heap: the caller supplies the
+    /// feature pointer / prediction error; the channel, salience and
+    /// ignition flag come from `last_focus` (set by the most recent
+    /// [`SpikingGlobalWorkspace::compete_and_broadcast`]).
+    pub fn broadcast(
+        &self,
+        feature_id: Option<u16>,
+        feature_gen: u16,
+        prediction_error: f32,
+        ttl_cycles: u8,
+    ) -> WorkspaceBroadcast {
+        WorkspaceBroadcast {
+            active: self.last_focus.active,
+            channel: self.last_focus.winner,
+            salience: self.last_focus.salience,
+            feature_id,
+            feature_gen,
+            prediction_error,
+            ttl_cycles,
+        }
+    }
+
     pub fn slots(&self) -> [f32; 4] {
         self.slots
     }
@@ -190,6 +254,11 @@ pub struct AgentCapabilityModel {
     alpha: f32,
     /// EMA of absolute action-outcome error.
     mean_error: f32,
+    /// Phase 16 Step 2A: number of ambiguous/unattributed cycles where an
+    /// action-outcome update was intentionally suppressed (causal attribution
+    /// returned `None`). Deliberately NOT part of the `KRTLCHK3` binary
+    /// layout: it is a runtime honesty counter, not persisted model state.
+    pub suppressed_updates: u64,
 }
 
 impl Default for AgentCapabilityModel {
@@ -205,6 +274,7 @@ impl AgentCapabilityModel {
             counts: [0; 4],
             alpha: 0.2,
             mean_error: 0.0,
+            suppressed_updates: 0,
         }
     }
 
@@ -267,6 +337,13 @@ impl AgentCapabilityModel {
     /// EMA of absolute action-outcome error across all trials.
     pub fn mean_error(&self) -> f32 {
         self.mean_error
+    }
+
+    /// Phase 16 Step 2A: record one intentionally suppressed action-outcome
+    /// update (quiet cycle, ambiguous tension delta, ...). Never fakes a
+    /// `1.0`; purely a counter of skipped causal attributions.
+    pub fn record_suppressed(&mut self) {
+        self.suppressed_updates = self.suppressed_updates.saturating_add(1);
     }
 }
 
@@ -336,5 +413,41 @@ mod tests {
         // Predicted success moved toward the stationary outcome.
         assert!(model.predict_success(2) > 0.5);
         assert!(model.predict_success(2) < actual);
+    }
+
+    #[test]
+    fn workspace_broadcast_carries_feature_generation_and_expires_after_ttl() {
+        let mut ws = SpikingGlobalWorkspace::new();
+        ws.submit(WorkspaceChannel::EpistemicTransition, 0.9);
+        let focus = ws.compete_and_broadcast();
+        assert!(focus.active);
+
+        // Content pointer: feature id + generation + prediction error all ride
+        // along with the channel and salience; TTL of 3 starts live.
+        let mut bc = ws.broadcast(Some(7), 4, 0.25, 3);
+        assert!(bc.is_live());
+        assert_eq!(bc.channel, WorkspaceChannel::EpistemicTransition);
+        assert!((bc.salience - 0.9).abs() < 1e-6);
+        assert_eq!(bc.feature_id, Some(7));
+        assert_eq!(bc.feature_gen, 4);
+        assert!((bc.prediction_error - 0.25).abs() < 1e-6);
+
+        // Live for exactly ttl_cycles ticks, then expires (active = false).
+        bc.tick_ttl();
+        assert!(bc.is_live());
+        assert_eq!(bc.ttl_cycles, 2);
+        bc.tick_ttl();
+        assert!(bc.is_live());
+        assert_eq!(bc.ttl_cycles, 1);
+        bc.tick_ttl();
+        assert!(!bc.is_live());
+        assert_eq!(bc.ttl_cycles, 0);
+        // Further ticks saturate at zero and never resurrect the broadcast.
+        bc.tick_ttl();
+        assert!(!bc.is_live());
+        assert_eq!(bc.ttl_cycles, 0);
+
+        // A default (never-ignited) broadcast is not live either.
+        assert!(!WorkspaceBroadcast::default().is_live());
     }
 }

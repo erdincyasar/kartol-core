@@ -57,7 +57,7 @@ pub use cognition::{
     FeatureChunker, InternalStateSummary, PopulationEncoder, Sdr2048, SpikingGlobalWorkspace,
     DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
     RuleProvenance, RuleStatus, RuleTable, SensoryLexicon, SynapticTag, SynapticTagRing,
-    TransitionRule, WorkspaceChannel, WorkspaceFocus,
+    TransitionRule, WorkspaceBroadcast, WorkspaceChannel, WorkspaceFocus,
     CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS,
     SemanticProjector, EMBEDDING_DIM,
     SequencePrediction, SequencePredictionOrgan, URCHIN_NEURONS,

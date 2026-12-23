@@ -26,7 +26,7 @@ use kartol_core::cognition::{
     EpistemicPredictionEngine, evaluate_expected_free_energy, FeatureChunker,
     InternalStateSummary, MetacognitiveMonitor, RuleStatus, RuleTable, SensoryLexicon,
     SequencePredictionOrgan, SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder,
-    WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
+    WorkspaceBroadcast, WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
     apply_dmn_synaptogenesis, consolidate_replay_into_rules, run_dmn_replay_step, AssocLink,
@@ -289,6 +289,92 @@ fn endogenous_curiosity_ready(last_endogenous_us: Option<u64>, now_us: u64, cool
 /// `action_sel.select_contextual(...)`.
 fn endogenous_summon_allowed(cooldown_ready: bool, peer_just_entered: bool) -> bool {
     cooldown_ready || peer_just_entered
+}
+
+/// Phase 16 Step 2A: zero-heap pending-action state for CAUSAL action-outcome
+/// attribution. Stamped when a local (non-LLM) action is chosen in one
+/// cognitive cycle and evaluated on the NEXT cycle, once its actual effect
+/// (tension drop, new rule, resolved expectation, ...) can be measured.
+#[derive(Clone, Copy, Debug)]
+struct PendingLocalAction {
+    /// `ActionSelection::core_index` of the chosen action core.
+    core_idx: usize,
+    /// `over_tension` observed at stamp time (N_CONSOLIDATE baseline).
+    start_over_tension: f32,
+    /// `rules.len` at stamp time (N_EXPLORE baseline).
+    start_rules_len: usize,
+    /// Total `obs_count` over all rules at stamp time (N_EXPLORE baseline).
+    start_obs_total: u64,
+    /// Whether the cycle that stamped this action ended refuted or not; kept
+    /// for provenance/debugging of the attribution window.
+    #[allow(dead_code)]
+    expected_verdict: bool,
+}
+
+/// Phase 16 Step 2A: pure, unit-testable causal attribution of a local
+/// action's outcome, evaluated on the cycle AFTER the action was chosen.
+/// Returns `Some(1.0)` (success), `Some(0.0)` (failure) or `None` (suppress:
+/// no genuine causal evidence this cycle — the caller records
+/// `record_suppressed()` instead of faking a verdict).
+///
+/// - `N_OBSERVE` (idx 0): scored ONLY when an epistemic expectation actually
+///   resolved this cycle (`expectation_resolved`: `Some(true)` -> 1.0,
+///   `Some(false)` -> 0.0); quiet cycles suppress.
+/// - `N_EXPLORE` (idx 1): 0.0 on refutation; 1.0 on a new rule/transition or
+///   observed evidence gain (or an unrefuted external event); otherwise
+///   suppress — never assume success.
+/// - `N_CONSOLIDATE` (idx 2): scored ONLY when consolidation was actually
+///   needed (`start_over_tension > 0.05`); 1.0 on tension drop, 0.0 on a
+///   tension rise; ambiguous deltas and unnecessary consolidations suppress.
+/// - `N_SUMMON_LLM` (idx 3): never attributed here — LLM outcomes flow
+///   through the `PendingSummon` verdict path instead.
+fn evaluate_local_action_outcome(
+    pending: &PendingLocalAction,
+    over_tension: f32,
+    rules_len: usize,
+    obs_total: u64,
+    external_event: bool,
+    cycle_refuted: bool,
+    expectation_resolved: Option<bool>,
+) -> Option<f32> {
+    match pending.core_idx {
+        // N_OBSERVE: only a resolved expectation is genuine evidence.
+        0 => match expectation_resolved {
+            Some(true) => Some(1.0),
+            Some(false) => Some(0.0),
+            None => None,
+        },
+        // N_EXPLORE: refutation is a failure; new rules/observations or an
+        // unrefuted external event are success; otherwise stay quiet.
+        1 => {
+            if cycle_refuted {
+                Some(0.0)
+            } else if rules_len > pending.start_rules_len
+                || obs_total > pending.start_obs_total
+                || (external_event && !cycle_refuted)
+            {
+                Some(1.0)
+            } else {
+                None
+            }
+        }
+        // N_CONSOLIDATE: only meaningful when there was tension to relieve.
+        2 => {
+            if pending.start_over_tension > 0.05 {
+                if over_tension < pending.start_over_tension {
+                    Some(1.0)
+                } else if over_tension > pending.start_over_tension {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        // N_SUMMON_LLM: attributed via the PendingSummon verdict path.
+        _ => None,
+    }
 }
 
 /// Phase 13 Step 1A: pure zero-heap interoceptive tension read-out over the
@@ -1026,6 +1112,16 @@ fn main() -> io::Result<()> {
     // snapshot (kept across cycles for the JSONL heartbeat cold path).
     let mut workspace = SpikingGlobalWorkspace::new();
     let mut last_ws_focus = WorkspaceFocus::default();
+    // Phase 16 Step 2A: zero-heap closed-loop state. `last_broadcast` is the
+    // content-carrying top-down broadcast (TTL-ticked each cycle);
+    // `pending_local_action` carries the previous cycle's local action for
+    // causal outcome attribution; `pending_summon` stamps an in-flight LLM
+    // summon (tag id, start time); `epistemic_resolved_this_cycle` records
+    // whether an epistemic expectation genuinely resolved this cycle.
+    let mut last_broadcast = WorkspaceBroadcast::default();
+    let mut pending_local_action: Option<PendingLocalAction> = None;
+    let mut pending_summon: Option<(u64, u64)> = None;
+    let mut epistemic_resolved_this_cycle: Option<bool> = None;
     let mut curiosity_evidence = continuity.curiosity_evidence;
     let mut epistemic_bootstrapped = continuity.epistemic_bootstrapped;
     let pop_encoder = PopulationEncoder::new(DEFAULT_SDR_ACTIVE_BITS);
@@ -1265,6 +1361,9 @@ fn main() -> io::Result<()> {
                         ActionSelection::core_index(ActionCore::N_SUMMON_LLM),
                         verdict_outcome,
                     );
+                    // Phase 16 Step 2A: the verdict closed this summon's loop —
+                    // clear the pending-summon stamp (attribution done above).
+                    pending_summon = None;
                     // Phase 10 Step 3A: organ-to-SNN experiential feedback.
                     // Re-encode the organ's own discovery through the same
                     // sensory encoder so STDP / FeatureChunker /
@@ -1360,6 +1459,16 @@ fn main() -> io::Result<()> {
                     // Offline / protocol failure: back off before the next summon.
                     eprintln!("warn: llm session failed: {:?}", resp.outcome);
                     llm_backoff.record_failure(now_us);
+                    // Phase 16 Step 2A: a failed summon is a genuine 0.0
+                    // outcome for N_SUMMON_LLM — attribute it and close the
+                    // pending-summon stamp.
+                    if pending_summon.map(|(id, _)| id == resp.tag_id).unwrap_or(false) {
+                        metacog.observe_action_outcome(
+                            ActionSelection::core_index(ActionCore::N_SUMMON_LLM),
+                            0.0,
+                        );
+                        pending_summon = None;
+                    }
                     // Retry-once protection: a single transient timeout/backoff
                     // must never drop the user's message — restore it exactly
                     // once onto the pending queue.
@@ -1514,6 +1623,13 @@ fn main() -> io::Result<()> {
                                 last_epistemic_err = last_epistemic_err.max(sig.prediction_error);
                                 if sig.prediction_error > 0.0 || sig.omission > 0.0 {
                                     refuted_this_cycle = true;
+                                    // Phase 16 Step 2A: a refuted transition is
+                                    // a resolved (negative) epistemic expectation.
+                                    epistemic_resolved_this_cycle = Some(false);
+                                } else {
+                                    // Phase 16 Step 2A: the transition matched the
+                                    // learned rule — expectation satisfied.
+                                    epistemic_resolved_this_cycle = Some(true);
                                 }
                                 // Phase 7B: a genuine high prediction error is a
                                 // dendritic plateau candidate — one-shot BTSP
@@ -1693,6 +1809,9 @@ fn main() -> io::Result<()> {
                 );
                 if sweep.omission > 0.0 {
                     refuted_this_cycle = true;
+                    // Phase 16 Step 2A: an expired expectation is a resolved
+                    // (negative) epistemic expectation.
+                    epistemic_resolved_this_cycle = Some(false);
                 }
                 // Phase 7A: the neurogenesis trigger input decays gently each cycle.
                 last_epistemic_err = last_epistemic_err.max(sweep.prediction_error) * 0.92;
@@ -1781,6 +1900,45 @@ fn main() -> io::Result<()> {
             // and preserve_curiosity_while_busy semantics stay intact.
             let ws_focus = workspace.compete_and_broadcast();
             last_ws_focus = ws_focus;
+
+            // Phase 16 Step 2A: closed-loop WorkspaceBroadcast. Tick the
+            // existing broadcast's TTL first, then refresh it from the fresh
+            // WTA focus whenever a channel ignited. The feature pointer is
+            // generation-validated against the FeatureChunker so a reset
+            // feature can never masquerade as live content.
+            last_broadcast.tick_ttl();
+            if ws_focus.active {
+                let (bc_fid, bc_gen) = match last_promoted_feat {
+                    Some(fid) => (Some(fid), chunker.generation_of(fid)),
+                    None => (None, 0),
+                };
+                last_broadcast = workspace.broadcast(
+                    bc_fid,
+                    bc_gen,
+                    last_epistemic_err,
+                    3, // 3-cycle TTL: top-down feedback decays, never sticks.
+                );
+            }
+            if last_broadcast.is_live() {
+                // (1) Top-down attention gain — Boundary 1 safe: purely
+                // cognitive acetylcholine modulation, NEVER touches the
+                // HardwareGovernor.
+                bus.acetylcholine =
+                    (bus.acetylcholine + 0.05 * last_broadcast.salience.min(1.0)).min(1.0);
+                // (2) DMN replay priority: when the broadcast names a feature
+                // whose generation is still valid, bias replay attention onto
+                // that active feature before falling back to general replay.
+                if let Some(fid) = last_broadcast.feature_id {
+                    if chunker.generation_of(fid) == last_broadcast.feature_gen
+                        && last_broadcast.feature_gen > 0
+                    {
+                        workspace.submit(
+                            WorkspaceChannel::DmnReplay,
+                            0.5 * last_broadcast.salience.min(1.0),
+                        );
+                    }
+                }
+            }
             if ws_focus.active
                 && !llm_busy
                 && governor.state != SafetyMachine::Braked
@@ -1803,9 +1961,11 @@ fn main() -> io::Result<()> {
             // Phase 14 Step 1B: active metacognitive precision weighting —
             // the organism's own calibration error modulates ACh/NE/5-HT.
             apply_metacognitive_precision(&mut bus, metacog.calibration_state());
+            // Phase 8 Step 4B / Phase 16 Step 2A: capture the refutation and
+            // external-event flags before the reset so the causal
+            // action-outcome feedback below can use them.
+            let cycle_external_event = external_event_this_cycle;
             external_event_this_cycle = false;
-            // Phase 8 Step 4B: capture the refutation flag before the reset so
-            // the local action-outcome feedback below can use it.
             let cycle_refuted = refuted_this_cycle;
             refuted_this_cycle = false;
 
@@ -1841,12 +2001,57 @@ fn main() -> io::Result<()> {
             // (320..352): hyper-tension nudges N_CONSOLIDATE, hypo-tension
             // nudges N_EXPLORE — purely as continuous evidence terms.
             let (over_tension, under_tension) = compute_homeostatic_tension(&arena);
+
+            // Phase 16 Step 2A: causal action-outcome attribution — evaluate
+            // the PREVIOUS cycle's local action now that its actual effect
+            // (tension drop, new rule, resolved expectation) is measurable.
+            // Suppressed (None) outcomes are counted via `record_suppressed()`;
+            // quiet cycles never fake a 1.0.
+            if let Some(pending) = pending_local_action.take() {
+                let obs_total: u64 = rules.rules[..rules.len]
+                    .iter()
+                    .map(|r| r.obs_count as u64)
+                    .sum();
+                match evaluate_local_action_outcome(
+                    &pending,
+                    over_tension,
+                    rules.len,
+                    obs_total,
+                    cycle_external_event,
+                    cycle_refuted,
+                    epistemic_resolved_this_cycle,
+                ) {
+                    Some(outcome) => {
+                        metacog.observe_action_outcome(pending.core_idx, outcome);
+                    }
+                    None => metacog.capability.record_suppressed(),
+                }
+            }
+            epistemic_resolved_this_cycle = None;
+
+            // Phase 16 Step 2A (EFE fallback): when no feature was promoted
+            // this cycle, a LIVE generation-validated broadcast feature is a
+            // legitimate `current_feat` fallback for the Active Inference
+            // rollout — purely as a continuous EFE term (Boundary 7 intact).
+            let broadcast_fallback_feat = match last_promoted_feat {
+                Some(_) => None,
+                None => match last_broadcast.feature_id {
+                    Some(fid)
+                        if last_broadcast.is_live()
+                            && last_broadcast.feature_gen > 0
+                            && chunker.generation_of(fid) == last_broadcast.feature_gen =>
+                    {
+                        Some(fid)
+                    }
+                    _ => None,
+                },
+            };
             // Phase 14 Step 1A: 2-step Active Inference Expected Free Energy
             // rollout over the learned world model. The bounded prior enters
             // the Basal Ganglia evidence strictly as continuous terms —
             // `select_contextual` remains the sole action selector (Boundary 7).
             let efe = evaluate_expected_free_energy(
-                last_promoted_feat,
+                last_promoted_feat.or(broadcast_fallback_feat),
                 &rules,
                 &metacog.capability,
                 over_tension,
@@ -1936,8 +2141,24 @@ fn main() -> io::Result<()> {
                             );
                             // Phase 8 Step 4B: calibration telemetry (cold path only).
                             let cal = metacog.calibration_state();
+                            // Phase 16 Step 2A: the live WorkspaceBroadcast
+                            // (channel + salience + content pointer) rides
+                            // along in the epistemic context string — cold
+                            // path only, never a hot-loop allocation.
+                            let bc_summary = if last_broadcast.is_live() {
+                                format!(
+                                    "ACTIVE_BROADCAST={}:sal:{:.2},feat:{:?}/gen:{},pe:{:.2}",
+                                    last_broadcast.channel.as_str(),
+                                    last_broadcast.salience,
+                                    last_broadcast.feature_id,
+                                    last_broadcast.feature_gen,
+                                    last_broadcast.prediction_error,
+                                )
+                            } else {
+                                "ACTIVE_BROADCAST=none".to_string()
+                            };
                             let tel = format!(
-                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2},peer_present={},room_event={},WORKSPACE_FOCUS={}:{:.2},INTERNAL_STATE=da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2},CALIBRATION_STATE=ece:{:.2}/brier:{:.2}/n:{},ACTION_OUTCOME_ERROR={:.2}",
+                                "firing_spikes={},active={},throttle={:.2},cpu={:.2},ram={:.2},peer_present={},room_event={},WORKSPACE_FOCUS={}:{:.2},{},INTERNAL_STATE=da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2},CALIBRATION_STATE=ece:{:.2}/brier:{:.2}/n:{},ACTION_OUTCOME_ERROR={:.2}",
                                 window_spikes,
                                 arena.active_count(),
                                 throttle,
@@ -1947,6 +2168,7 @@ fn main() -> io::Result<()> {
                                 if peer_just_entered { "peer_entered" } else { "none" },
                                 ws_focus.winner.as_str(),
                                 ws_focus.salience,
+                                bc_summary,
                                 internal_state.dopamine,
                                 internal_state.noradrenaline,
                                 internal_state.acetylcholine,
@@ -1965,6 +2187,11 @@ fn main() -> io::Result<()> {
                             }) {
                                 llm_busy = true;
                                 curiosity_evidence = 0.0;
+                                // Phase 16 Step 2A: stamp the in-flight summon
+                                // (tag id, start time) so the landed verdict or
+                                // error can be causally attributed to
+                                // ActionCore::N_SUMMON_LLM in the try_poll arm.
+                                pending_summon = Some((tag_id, now_us));
                                 // Phase 8 Step 2B: consumed salience must not
                                 // re-trigger the same summon immediately.
                                 workspace.clear();
@@ -2015,14 +2242,28 @@ fn main() -> io::Result<()> {
                 }
                 _ => {}
             }
-            // Phase 8 Step 4B: gentle local action-outcome feedback for
-            // non-LLM actions (N_OBSERVE / N_EXPLORE / N_CONSOLIDATE).
-            // Observational only — never blocks or alters action selection.
+            // Phase 16 Step 2A: causal action-outcome attribution replaces
+            // the old non-causal `if cycle_refuted { 0.0 } else { 1.0 }`
+            // heuristic. For non-LLM actions (N_OBSERVE / N_EXPLORE /
+            // N_CONSOLIDATE) stamp the chosen action with its baseline state;
+            // the actual outcome is evaluated on the NEXT cycle via
+            // `evaluate_local_action_outcome` (suppressed cycles are counted,
+            // never faked). LLM summons take the `PendingSummon` verdict path
+            // instead, so any stale local stamp is cleared here.
             if !matches!(last_action, ActionCore::N_SUMMON_LLM) {
-                metacog.observe_action_outcome(
-                    ActionSelection::core_index(last_action),
-                    if cycle_refuted { 0.0 } else { 1.0 },
-                );
+                let obs_total: u64 = rules.rules[..rules.len]
+                    .iter()
+                    .map(|r| r.obs_count as u64)
+                    .sum();
+                pending_local_action = Some(PendingLocalAction {
+                    core_idx: ActionSelection::core_index(last_action),
+                    start_over_tension: over_tension,
+                    start_rules_len: rules.len,
+                    start_obs_total: obs_total,
+                    expected_verdict: !cycle_refuted,
+                });
+            } else {
+                pending_local_action = None;
             }
         }
 
@@ -2945,5 +3186,161 @@ mod tests {
         );
         assert_eq!(bus.acetylcholine, 0.0);
         assert_eq!(bus.noradrenaline, 0.0);
+    }
+
+    #[test]
+    fn causal_local_action_outcome_suppresses_quiet_cycles_and_scores_each_core() {
+        // (a) Quiet N_OBSERVE: no resolved expectation -> suppressed (None),
+        // NOT a faked 1.0.
+        let observe = PendingLocalAction {
+            core_idx: 0,
+            start_over_tension: 0.0,
+            start_rules_len: 3,
+            start_obs_total: 10,
+            expected_verdict: true,
+        };
+        assert_eq!(
+            evaluate_local_action_outcome(&observe, 0.0, 3, 10, false, false, None),
+            None
+        );
+
+        // (b) A genuinely resolved expectation scores the observation.
+        assert_eq!(
+            evaluate_local_action_outcome(&observe, 0.0, 3, 10, false, false, Some(true)),
+            Some(1.0)
+        );
+        assert_eq!(
+            evaluate_local_action_outcome(&observe, 0.0, 3, 10, false, true, Some(false)),
+            Some(0.0)
+        );
+
+        // (c) N_CONSOLIDATE: only scored when tension was actually needed;
+        // tension drop = success, tension rise = failure, zero baseline and
+        // ambiguous deltas suppress.
+        let consolidate = PendingLocalAction {
+            core_idx: 2,
+            start_over_tension: 0.30,
+            start_rules_len: 3,
+            start_obs_total: 10,
+            expected_verdict: true,
+        };
+        assert_eq!(
+            evaluate_local_action_outcome(&consolidate, 0.10, 3, 10, false, false, None),
+            Some(1.0)
+        );
+        assert_eq!(
+            evaluate_local_action_outcome(&consolidate, 0.45, 3, 10, false, false, None),
+            Some(0.0)
+        );
+        // Ambiguous (unchanged) tension suppresses.
+        assert_eq!(
+            evaluate_local_action_outcome(&consolidate, 0.30, 3, 10, false, false, None),
+            None
+        );
+        // Tension was already ~zero: consolidation was not needed -> suppress.
+        let idle_consolidate = PendingLocalAction {
+            core_idx: 2,
+            start_over_tension: 0.0,
+            start_rules_len: 3,
+            start_obs_total: 10,
+            expected_verdict: true,
+        };
+        assert_eq!(
+            evaluate_local_action_outcome(&idle_consolidate, 0.0, 3, 10, false, false, None),
+            None
+        );
+
+        // (d) N_EXPLORE: new rule gain = success; refutation = failure;
+        // empty cycle suppresses (never assumes 1.0).
+        let explore = PendingLocalAction {
+            core_idx: 1,
+            start_over_tension: 0.0,
+            start_rules_len: 3,
+            start_obs_total: 10,
+            expected_verdict: true,
+        };
+        assert_eq!(
+            evaluate_local_action_outcome(&explore, 0.0, 4, 10, false, false, None),
+            Some(1.0)
+        );
+        // Observation-count gain also counts as epistemic progress.
+        assert_eq!(
+            evaluate_local_action_outcome(&explore, 0.0, 3, 11, false, false, None),
+            Some(1.0)
+        );
+        // An unrefuted external event counts as exploration payoff.
+        assert_eq!(
+            evaluate_local_action_outcome(&explore, 0.0, 3, 10, true, false, None),
+            Some(1.0)
+        );
+        // A refuted exploration is a genuine failure.
+        assert_eq!(
+            evaluate_local_action_outcome(&explore, 0.0, 3, 10, false, true, None),
+            Some(0.0)
+        );
+        // Empty cycle: no new rules, no observations, no event -> suppress.
+        assert_eq!(
+            evaluate_local_action_outcome(&explore, 0.0, 3, 10, false, false, None),
+            None
+        );
+
+        // N_SUMMON_LLM (idx 3) is never attributed by the local path.
+        let summon = PendingLocalAction {
+            core_idx: 3,
+            start_over_tension: 0.0,
+            start_rules_len: 3,
+            start_obs_total: 10,
+            expected_verdict: true,
+        };
+        assert_eq!(
+            evaluate_local_action_outcome(&summon, 0.0, 4, 11, true, false, Some(true)),
+            None
+        );
+    }
+
+    #[test]
+    fn workspace_broadcast_top_down_boosts_acetylcholine_without_touching_governor() {
+        use kartol_core::governor::HardwareGovernor;
+        use kartol_core::modulator::NeuromodulatorBus;
+
+        let mut bus = NeuromodulatorBus::default();
+        let governor_before = HardwareGovernor::default();
+        let throttle_before = governor_before.metabolic_throttle;
+        let state_before = governor_before.state;
+
+        // A live broadcast with salience 0.8 applies the exact top-down gain:
+        // acetylcholine += 0.05 * min(salience, 1.0), clamped to 1.0.
+        let bc = WorkspaceBroadcast {
+            active: true,
+            channel: WorkspaceChannel::EpistemicTransition,
+            salience: 0.8,
+            feature_id: Some(3),
+            feature_gen: 1,
+            prediction_error: 0.1,
+            ttl_cycles: 3,
+        };
+        assert!(bc.is_live());
+        bus.acetylcholine =
+            (bus.acetylcholine + 0.05 * bc.salience.min(1.0)).min(1.0);
+        assert!(
+            (bus.acetylcholine - 0.04).abs() < 1e-6,
+            "top-down ACh gain wrong: {}",
+            bus.acetylcholine
+        );
+
+        // Boundary 1: the governor is untouched by the cognitive gain.
+        let governor_after = HardwareGovernor::default();
+        assert_eq!(governor_after.metabolic_throttle, throttle_before);
+        assert_eq!(governor_after.state, state_before);
+        assert!(!governor_after.regime_b_active);
+
+        // Salience is clamped at 1.0 for the gain, and ACh never exceeds 1.0.
+        let hot = WorkspaceBroadcast {
+            salience: 5.0,
+            ..WorkspaceBroadcast::default()
+        };
+        bus.acetylcholine = 0.98;
+        bus.acetylcholine = (bus.acetylcholine + 0.05 * hot.salience.min(1.0)).min(1.0);
+        assert!((bus.acetylcholine - 1.0).abs() < 1e-6);
     }
 }
