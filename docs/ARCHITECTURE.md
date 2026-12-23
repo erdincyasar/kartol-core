@@ -72,20 +72,20 @@ src/
 ├── gate/
 │   └── dentate_gate.rs           # DentateGate feed-forward seizure barrier (decoupled from 5-HT)
 ├── pacemaker/
-│   └── endogenous.rs             # EndogenousPacemaker (SO 1.5 Hz + Spindle 12 Hz, SEED_COUNT=16)
+│   └── endogenous.rs             # EndogenousPacemaker (SO 1.5 Hz + Spindle 12 Hz, SEED_COUNT=16, O(1) advance)
 ├── plasticity/
 │   ├── btsp.rs                   # BtspRule — behavioral-timescale eligibility trace + one-shot plateau remodeling (Phase 7B)
 │   └── stdp_three_factor.rs      # ThreeFactorStdp, AstrocyteGate (4th factor), metaplasticity relaxation, silent neurogenesis
 ├── modulator/
-│   └── bus.rs                    # NeuromodulatorBus (DA/NA/ACh/5-HT, O(1) Hawkes, Welford surprise, decoupled per-channel decay — Phase 8)
+│   └── bus.rs                    # NeuromodulatorBus (DA/NA/ACh/5-HT, O(1) Hawkes, adaptive capped Welford surprise, decoupled per-channel decay — Phase 8/16)
 ├── governor/
-│   └── mod.rs                    # HardwareGovernor & SafetyMachine (Healthy/Warning/Braked/Recovering)
+│   └── mod.rs                    # HardwareGovernor & SafetyMachine (Healthy/Warning/Braked/Recovering + GPU thermal hysteresis — Phase 16)
 ├── dmn/
-│   └── episodic_replay.rs        # EpisodicBuffer (RingBuffer<EpisodicTrace, 4096>), run_dmn_replay_step
+│   └── episodic_replay.rs        # EpisodicBuffer (RingBuffer<EpisodicTrace, 4096>, invalidate_feature_node), run_dmn_replay_step
 ├── action/
 │   └── basal_ganglia.rs          # ActionSelection & ActionCore (D1/D2 + plastic contextual [context][core])
 └── runtime/
-    ├── event_queue.rs            # 3-class EventQueue (4-ary Min-Heap, 50 ms telemetry coalescing)
+    ├── event_queue.rs            # 3-class EventQueue (4-ary Min-Heap, bounds-checked, 90% Telemetry / 10% Control-Reward headroom, observable drop counters)
     ├── developmental_sim.rs      # Phase 6 Faz 4: deterministic offline developmental simulator (virtual t_sim_us clock) + A/B ablation control
     └── mod.rs                    # GpuWorkerController trait, GpuJob, GpuStatus (Phase 3/4 boundary)
 └── sensory/                      # Phase 2–3 (Implemented): Linux OS sensory, /proc & dynamic NVML
@@ -94,13 +94,13 @@ src/
     ├── nvml_observer.rs          # Dynamic dlopen NVML GPU VRAM/temp -> HardwareGovernor (zero-alloc sample)
     └── desktop_sensory.rs        # Phase 6: crash-isolated dlopen X11 active-window/idle transducer (no keys/pointer/pixels)
 └── persistence/                  # Phase 3.1 / Phase 5 (Implemented): Atomic binary checkpoint & crash recovery
-    └── checkpoint.rs             # KRTLCHK1 / KRTLCHK2 / KRTLCHK3 / KRTLCHK4 little-endian format, FNV-1a checksum, .tmp + sync_all + rename (v3 adds metacognition + 65,536-neuron astrocyte gate + epistemic engine; v4 adds neurogenesis queue, curiosity/cooldown & optional URCHIN runtime state; v1-v4 backward compatible)
+    └── checkpoint.rs             # KRTLCHK1..KRTLCHK5 little-endian format, FNV-1a checksum, .tmp + sync_all + rename (v3: self-model + 65K astrocyte; v4: continuity + URCHIN runtime; v5: 666-byte integrity ext — generations, provenance, chain refs, URCHIN fingerprint; v1-v5 compatible, error-atomic)
 └── regime/                       # Phase 3.2 (Implemented): Regime A <-> B child-process VRAM isolation
     └── mod.rs                    # RegimeManager, RegimeState, RegimeError (SIGTERM + wait + VRAM gate)
 └── cognition/                    # Phase 4.1 (Implemented): Inside-Out Contingency & Epistemic Bridge
     ├── active_inference.rs       # Phase 14/15: zero-heap heuristic Expected Free Energy rollout over RuleTable (confidence- & branching-aware H_2step, signed policy priors clamped [-0.20, +0.30], continuous BG evidence terms only)
     ├── contingency.rs            # Corollary discharge ContingencyTracker (Self/Object/Social-Other) + SensoryLexicon
-    ├── epistemic_bridge.rs       # BECCA FeatureChunker (saturation eviction), CLARION RuleTable, STC SynapticTagRing, JSON briefing
+    ├── epistemic_bridge.rs       # BECCA FeatureChunker (generation counters + verified-rule eviction protection), CLARION RuleTable (invalidate_feature + provenance ext codec), STC SynapticTagRing, JSON briefing
     ├── epistemic_prediction.rs   # Phase 6 Faz 3A: zero-heap EpistemicPredictionEngine -> bounded EpistemicSignal (prediction_error/omission/uncertainty/drive) for BG D1/D2; shares the single authoritative RuleTable with epistemic_bridge/KRTLCHK2 (no duplicate rule table — rules are passed in per call)
     ├── global_workspace.rs       # Phase 8 Step 2A: zero-heap SpikingGlobalWorkspace 4-slot WTA (WORKSPACE_FOCUS), InternalStateSummary (INTERNAL_STATE), experimental AgentCapabilityModel (AGENT_CAPABILITY_MODEL)
     ├── metacognitive.rs           # Phase 8 Step 4A: zero-heap MetacognitiveMonitor composing AGENT_CAPABILITY_MODEL with fixed-bin calibration CALIBRATION_STATE (5-bin ECE + Brier EMA) and ACTION_OUTCOME_ERROR tracking; Phase 14 Step 1B: encode_binary/decode_binary codec (nested capability) feeding active metacognitive precision weighting in the daemon
