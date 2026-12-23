@@ -718,11 +718,10 @@ fn main() -> io::Result<()> {
     // and the one-time bootstrap awakening. Declared before `--resume` so the
     // KRTLCHK3 loader can bind the restored expectations directly (Phase 14).
     let mut epistemic_engine = EpistemicPredictionEngine::new(EPISTEMIC_EVENT_WINDOW_US);
-    // Phase 8 Step 4B: zero-heap metacognitive monitor. Purely observational:
-    // it never gates, throttles, or alters action selection, speech, or tool
-    // initiative — it only accumulates calibration telemetry on the cold path
-    // (and since Phase 14, feeds `apply_metacognitive_precision` and the
-    // KRTLCHK3 self-model checkpoint).
+    // Phase 8 Step 4B / Phase 14 Step 1B: zero-heap metacognitive monitor.
+    // Accumulates calibration telemetry on the cold path and feeds
+    // `apply_metacognitive_precision` (Boundary 1 cognitive driver) plus the
+    // KRTLCHK3 self-model checkpoint.
     let mut metacog = MetacognitiveMonitor::new();
 
     if cfg.resume {
@@ -1807,24 +1806,20 @@ fn main() -> io::Result<()> {
                         0.0
                     }
             };
-            let evidence = [
-                0.55 + action_pop_ema[0] * 0.5 + efe.policy_prior[0].max(0.0),
-                (explore_evidence
-                    + action_pop_ema[1]
-                    + 0.18 * under_tension
-                    + efe.policy_prior[1].max(0.0))
-                    .min(2.2),
+            let base_evidence = [
+                0.55 + action_pop_ema[0] * 0.5,
+                explore_evidence + action_pop_ema[1] + 0.18 * under_tension,
                 (if bus.dopamine < 0.2 { 0.4 } else { 0.1 })
                     + action_pop_ema[2]
-                    + 0.25 * over_tension
-                    + efe.policy_prior[2].max(0.0),
-                summon_evidence
-                    + if !has_human_msg && summon_gate_open {
-                        efe.policy_prior[3].max(0.0)
-                    } else {
-                        0.0
-                    },
+                    + 0.25 * over_tension,
+                summon_evidence,
             ];
+            let evidence = combine_bg_evidence(
+                base_evidence,
+                efe.policy_prior,
+                has_human_msg,
+                summon_gate_open,
+            );
             burst_evidence *= 0.88;
             last_action = action_sel.select_contextual(last_ctx_features, evidence, bus.dopamine);
             match last_action {
@@ -2108,8 +2103,55 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
+/// Combine baseline Basal Ganglia evidence with signed Active Inference EFE
+/// policy priors (Phase 15 Step 1B). Negative priors suppress channels down to
+/// `0.0`, while `has_human_msg` keeps slot 3 (`N_SUMMON_LLM`) unpenalized.
+#[inline]
+fn combine_bg_evidence(
+    base: [f32; 4],
+    efe_prior: [f32; 4],
+    has_human_msg: bool,
+    summon_gate_open: bool,
+) -> [f32; 4] {
+    [
+        (base[0] + efe_prior[0]).max(0.0),
+        (base[1] + efe_prior[1]).clamp(0.0, 2.2),
+        (base[2] + efe_prior[2]).max(0.0),
+        if has_human_msg {
+            base[3]
+        } else if summon_gate_open {
+            (base[3] + efe_prior[3]).max(0.0)
+        } else {
+            base[3]
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_efe_priors_boost_and_suppress_bg_competition() {
+        let base = [0.60, 0.70, 0.10, 0.0];
+        let mut sel = ActionSelection::default();
+        let ctx = [0.0f32; 4];
+
+        // Negative efe_prior[1] (-0.20) lowers evidence[1] below base[1] (0.50 < 0.60)
+        // and shifts selection away from N_EXPLORE toward N_OBSERVE.
+        let ev_neg = combine_bg_evidence(base, [0.0, -0.20, 0.0, -0.20], false, true);
+        assert!(ev_neg[1] < base[1]);
+        assert_eq!(sel.select_contextual(ctx, ev_neg, 0.4), ActionCore::N_OBSERVE);
+
+        // Positive efe_prior[1] (+0.25) boosts evidence[1] (0.95 > 0.60) -> N_EXPLORE.
+        let ev_pos = combine_bg_evidence(base, [0.0, 0.25, 0.0, 0.0], false, true);
+        assert!(ev_pos[1] > base[1]);
+        assert_eq!(sel.select_contextual(ctx, ev_pos, 0.4), ActionCore::N_EXPLORE);
+
+        // has_human_msg = true preserves 2.8 on slot 3 regardless of negative efe_prior[3].
+        let ev_human = combine_bg_evidence([0.60, 0.70, 0.10, 2.8], [0.0, 0.0, 0.0, -0.20], true, true);
+        assert!((ev_human[3] - 2.8).abs() < f32::EPSILON);
+    }
     use super::{
         apply_metacognitive_precision, endogenous_curiosity_ready, endogenous_summon_allowed, feed_urchin_utf8_bytes,
         intrinsic_curiosity_drive, peer_entered_curiosity_evidence, pick_exploration_target,

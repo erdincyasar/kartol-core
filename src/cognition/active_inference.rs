@@ -1,11 +1,12 @@
-//! Phase 14 Step 1A — Active Inference Multi-Step Expected Free Energy Rollout.
+//! Phase 14 Step 1A / Phase 15 Step 1B — Heuristic Expected Free Energy Rollout.
 //!
-//! Gives the organism genuine prospective agency (Karl Friston's Active
-//! Inference / Expected Free Energy minimization): a zero-heap 2-step
-//! internal "what-if" rollout (`f0 -> f1 -> f2`) over the learned world
-//! model ([`RuleTable`] + [`AgentCapabilityModel`] + homeostatic tension)
-//! produces a bounded EFE policy prior `[f32; 4]` that is fed into the
-//! Basal Ganglia `evidence` array as continuous terms only.
+//! Bounded zero-heap heuristic Expected Free Energy (EFE) approximation over
+//! [`RuleTable`] + [`AgentCapabilityModel`] + homeostatic tension (not a full
+//! probabilistic POMDP with explicit outcome likelihood distributions).
+//! Gives the organism prospective agency via a zero-heap 2-step internal
+//! "what-if" rollout (`f0 -> f1 -> f2`) that produces a bounded EFE policy
+//! prior `[f32; 4]` fed into the Basal Ganglia `evidence` array as continuous
+//! signed terms only.
 //!
 //! Boundary 7 (No Central `if/else` Action Tree): this module NEVER selects
 //! an action — [`crate::action::ActionSelection::select_contextual`] remains
@@ -18,7 +19,7 @@ use crate::cognition::global_workspace::AgentCapabilityModel;
 /// Upper bound on outgoing transitions considered per rollout branch fan-out.
 const MAX_BRANCHES: usize = 4;
 
-/// Result of a zero-heap 2-step Expected Free Energy evaluation.
+/// Result of a zero-heap heuristic 2-step Expected Free Energy approximation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EfeEvaluation {
     /// Bounded EFE policy prior per action core, each clamped to `[-0.20, +0.30]`.
@@ -56,15 +57,21 @@ pub fn evaluate_expected_free_energy(
     // ---- 2-step internal generative rollout (f0 -> f1 -> f2) ----
     let mut h_2step = 0.65f32; // open-frontier default
     if let Some(f0) = current_feat {
-        // Pass 1: collect up to MAX_BRANCHES non-refuted outgoing transitions.
+        // Pass 1: track all non-refuted outgoing transitions (`total_branches`
+        // and `conf_sum` are uncapped) while keeping up to `MAX_BRANCHES`
+        // `f1s` for the bounded Pass 2 lookahead.
         let mut f1s = [0u16; MAX_BRANCHES];
         let mut n_branches = 0usize;
+        let mut total_branches = 0usize;
+        let mut conf_sum = 0.0f32;
         let mut unverified = false;
         for i in 0..rules.len {
             let r = &rules.rules[i];
             if r.pre_feature != f0 || r.status == RuleStatus::Refuted {
                 continue;
             }
+            total_branches += 1;
+            conf_sum += r.effective_confidence();
             if r.obs_count < 6 || r.status != RuleStatus::Verified {
                 unverified = true;
             }
@@ -74,6 +81,7 @@ pub fn evaluate_expected_free_energy(
             }
         }
         if n_branches > 0 {
+            let mean_conf = conf_sum / (total_branches as f32);
             // Pass 2: step one level deeper per branch (f1 -> f2) and count
             // how many branches already own a verified high-confidence chain.
             let mut second_step_unverified = 0usize;
@@ -96,15 +104,15 @@ pub fn evaluate_expected_free_energy(
                     second_step_unverified += 1;
                 }
             }
-            // Continuous ambiguity blend: verified base ~0.1, + unverified
-            // continuations, + competing branch hypotheses, + unresolved
-            // second steps — clamped into [0.0, 1.0].
-            let mut h = 0.10f32;
+            // Continuous ambiguity blend: base uncertainty + confidence deficit
+            // + unverified penalty + uncapped branching ambiguity + second-step
+            // unresolved fraction — clamped into [0.0, 1.0].
+            let mut h = 0.10f32 + 0.35 * (1.0 - mean_conf);
             if unverified {
-                h += 0.30;
+                h += 0.20;
             }
-            h += 0.25 * (n_branches.saturating_sub(1)) as f32;
-            h += 0.10 * second_step_unverified as f32;
+            h += 0.18 * (total_branches.saturating_sub(1).min(6)) as f32;
+            h += 0.15 * (second_step_unverified as f32 / n_branches as f32);
             h_2step = h.clamp(0.0, 1.0);
         }
     }
@@ -251,6 +259,60 @@ mod tests {
         assert!(
             p99_us < 50.0,
             "p99 latency {p99_us:.2} us must stay below 50 us"
+        );
+    }
+
+    #[test]
+    fn efe_rollout_scales_ambiguity_across_known_conflicting_and_high_branching() {
+        let capability = AgentCapabilityModel::new();
+
+        // (a) Single high-confidence verified chain yields low H_2step.
+        let mut verified_rules = RuleTable::new();
+        verified_rules.rules[0] = rule(0, 1, 10, RuleStatus::Verified);
+        verified_rules.rules[1] = rule(1, 2, 10, RuleStatus::Verified);
+        verified_rules.len = 2;
+        let efe_verified =
+            evaluate_expected_free_energy(Some(0), &verified_rules, &capability, 0.0, 0.0);
+
+        // (b) Low-confidence / conflicting transition yields higher H_2step.
+        let mut low_conf_rules = RuleTable::new();
+        let mut r0 = rule(0, 1, 10, RuleStatus::Verified);
+        r0.success_count = 2; // low effective_confidence (~0.20)
+        low_conf_rules.rules[0] = r0;
+        low_conf_rules.rules[1] = rule(1, 2, 10, RuleStatus::Verified);
+        low_conf_rules.len = 2;
+        let efe_low_conf =
+            evaluate_expected_free_energy(Some(0), &low_conf_rules, &capability, 0.0, 0.0);
+        assert!(
+            efe_low_conf.epistemic_value > efe_verified.epistemic_value,
+            "low confidence ({}) must yield higher H_2step than verified ({})",
+            efe_low_conf.epistemic_value,
+            efe_verified.epistemic_value
+        );
+
+        // (c) 6 competing outgoing branches (> MAX_BRANCHES = 4) yield strictly
+        // higher H_2step than 2 branches.
+        let mut two_branch_rules = RuleTable::new();
+        for (idx, post) in (10..12u16).enumerate() {
+            two_branch_rules.rules[idx * 2] = rule(0, post, 10, RuleStatus::Verified);
+            two_branch_rules.rules[idx * 2 + 1] = rule(post, post + 100, 10, RuleStatus::Verified);
+        }
+        two_branch_rules.len = 4;
+        let mut six_branch_rules = RuleTable::new();
+        for (idx, post) in (10..16u16).enumerate() {
+            six_branch_rules.rules[idx * 2] = rule(0, post, 10, RuleStatus::Verified);
+            six_branch_rules.rules[idx * 2 + 1] = rule(post, post + 100, 10, RuleStatus::Verified);
+        }
+        six_branch_rules.len = 12;
+        let efe_two =
+            evaluate_expected_free_energy(Some(0), &two_branch_rules, &capability, 0.0, 0.0);
+        let efe_six =
+            evaluate_expected_free_energy(Some(0), &six_branch_rules, &capability, 0.0, 0.0);
+        assert!(
+            efe_six.epistemic_value > efe_two.epistemic_value,
+            "6 branches ({}) must yield strictly higher H_2step than 2 branches ({})",
+            efe_six.epistemic_value,
+            efe_two.epistemic_value
         );
     }
 }
