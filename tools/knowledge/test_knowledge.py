@@ -604,6 +604,7 @@ class DynamicKnowledgeTest(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.tmp = self._tmp.name
         self.db = os.path.join(self.tmp, "dynamic_knowledge.db")
 
@@ -692,6 +693,7 @@ class DynamicKnowledgeTest(unittest.TestCase):
         # Backward compatibility: attribution fields from Phase 9 remain.
         self.assertIn("lang=", out.stdout)
         self.assertIn("source=", out.stdout)
+        self.assertLessEqual(len(out.stdout.strip().splitlines()), 5)
 
     # 3. Missing dynamic DB contributes no rows and never errors.
     def test_missing_dynamic_db_is_tolerated(self):

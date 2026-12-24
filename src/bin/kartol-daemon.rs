@@ -1646,7 +1646,7 @@ fn main() -> io::Result<()> {
         // the next N_CONSOLIDATE may then spawn a fresh prune).
         let dyn_prune_done = dyn_prune_child
             .as_mut()
-            .map(|c| c.try_wait().ok().flatten().is_some())
+            .map(|c| matches!(c.try_wait(), Ok(Some(_)) | Err(_)))
             .unwrap_or(false);
         if dyn_prune_done {
             dyn_prune_child = None;
@@ -2291,7 +2291,13 @@ fn main() -> io::Result<()> {
                                     .join(".local/state/kartol/dynamic_knowledge.db")
                             }
                         };
-                        let script = PathBuf::from("tools/knowledge/dynamic_knowledge.py");
+                        let rel_script = PathBuf::from("tools/knowledge/dynamic_knowledge.py");
+                        let script = if rel_script.exists() {
+                            rel_script
+                        } else {
+                            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                                .join("tools/knowledge/dynamic_knowledge.py")
+                        };
                         if dyn_db.exists() && script.exists() {
                             let mut cmd = std::process::Command::new("python3");
                             cmd.arg(script)

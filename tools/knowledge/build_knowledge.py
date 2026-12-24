@@ -311,7 +311,7 @@ class NearDedupIndex:
         if self._count > self.max_entries:
             for bucket in self._buckets:
                 bucket.clear()
-            self._count = 0
+            self._count = 1
         for band, bucket in enumerate(self._buckets):
             bucket.setdefault(self._band(h, band), []).append(h)
         return False

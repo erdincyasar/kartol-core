@@ -387,6 +387,18 @@ def main(argv: list[str] | None = None) -> int:
         print("no matching knowledge chunks")
         return 0
 
+    # Enforce overall `--limit` across merged core + dynamic results while
+    # reserving space for both sources whenever both match.
+    if rows and dyn_rows:
+        dyn_cap = min(len(dyn_rows), max(1, limit // 2))
+        core_cap = min(len(rows), limit - dyn_cap)
+        dyn_cap = min(len(dyn_rows), limit - core_cap)
+        rows = rows[:core_cap]
+        dyn_rows = dyn_rows[:dyn_cap]
+    else:
+        rows = rows[:limit]
+        dyn_rows = dyn_rows[:limit]
+
     now_epoch = int(time.time())
     idx = 0
     for (_cid, lang, source, score, text) in rows:
