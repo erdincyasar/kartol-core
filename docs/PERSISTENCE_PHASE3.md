@@ -118,3 +118,11 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 - **Atomiklik & soğuk yol:** Yazma `<path>.tmp` + `sync_all` + `rename` ile atomiktir ve YALNIZCA soğuk yollarda çalışır (periyodik checkpoint kaydında fire-and-forget, son kapanışta ≤2 sn ack'li senkron kayıt, `--resume` açılışında yükleme); SNN sıcak döngüsünde sıfır ayrılma.
 - **Hata toleransı:** Sidecar yoksa veya bozuksa daemon uyarı verir ve boş bellekle sorunsuz devam eder; açılışı asla engellemez.
 - **Doğrulanmış test:** `sidecar_roundtrip_reloads_turns_and_thoughts`, `sidecar_missing_file_loads_empty_history_without_error`, `sidecar_corrupt_bytes_warn_and_reset_instead_of_panicking`, `sidecar_skips_malformed_and_unknown_lines`, `sidecar_field_escape_roundtrip_preserves_separators` (`src/bridge/llm_organ.rs`).
+
+## Phase 17 Step 3B (Tamamlandı): `KRTLCHK4/5` İçinde `URCN2` (256 Nöron) Çalışma Durumu Desteği
+- **Geriye dönük uyumlu etiket genişletmesi:** `KRTLCHK4` ve `KRTLCHK5` ikili sihirleri (`magic`) ve `V5_EXT_BYTES` (666 B) boyutu DEĞİŞTİRİLMEDİ. URCHIN varlık baytı genişletildi:
+  - `0`: URCHIN çalışma durumu yok.
+  - `1`: 128-nöronlu `URCN1` çalışma durumu (`SequencePredictionOrgan::RUNTIME_STATE_BYTES`) — mevcut tüm `KRTLCHK4`/`KRTLCHK5` dosyalarıyla bit-birebir uyumlu.
+  - `2`: 256-nöronlu `URCN2` çalışma durumu (`SequencePredictionOrgan::RUNTIME_STATE_BYTES_V2`).
+- **Uyuşmazlık koruması:** Resume sırasında takılı organın nöron sayısı (`128` vs `256`) kayıtlı etiketle veya `urchin_fingerprint` ile uyuşmazsa çalışma durumu **çözülmez**, organ temiz sıfır durumunda bırakılır, `V5ResumeTargets.urchin_fingerprint_mismatch = true` işaretlenir ve bilişsel yapılar (`RuleTable`/`EpisodicBuffer`) bozulmadan korunur.
+- **Doğrulanmış test:** `krtlchk5_persists_urcn2_256_runtime_state_and_detects_neuron_mismatch` (`src/persistence/checkpoint.rs`), `tests/persistence_phase5.rs`.

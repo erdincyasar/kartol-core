@@ -562,3 +562,30 @@ python3 tools/knowledge/cloud_pilot_runner.py \
     --work-dir /kaggle/working/kartol_pilot_out \
     --device cuda:0 --with-embeddings --train-urchin --amp --resume
 ```
+
+---
+
+## Phase 17 Extensions *(Implemented — Complete)*
+
+### 1. 0 MB VRAM Hybrid Search & Writable `dynamic_knowledge.db` (Steps 2A–2B)
+- `query_knowledge.py` adds `--device {cpu,auto}` (default `cpu`), clears `CUDA_VISIBLE_DEVICES=""` before lazy-importing `sentence_transformers`, and degrades cleanly to FTS5-only search (exit `0`) when a model or package is unavailable.
+- `tools/knowledge/dynamic_knowledge.py` (stdlib-only) manages a separate writable SQLite FTS5 store (`dynamic_knowledge.db`, env override `KARTOL_DYNAMIC_KNOWLEDGE_DB`) with columns `source`, `created_at`, `ttl_secs`, `confidence`, `superseded_by` and CLI subcommands `add`, `search`, `prune`.
+- `query_knowledge.py --dynamic-db <path>` merges read-only `[ÇEKİRDEK]` and active `[DİNAMİK · YYYY-MM-DD · TTL=<rem>s · güven=<conf>]` rows strictly within `--limit`. `HostToolBroker` wires `search_knowledge` (both policies, `mode: hybrid|fts`) and `record_dynamic_knowledge` (`ToolPolicy::Autonomous` only), while `kartol-daemon` runs non-blocking 300 s rate-limited TTL pruning during `ActionCore::N_CONSOLIDATE`.
+
+### 2. 65M–100M Token `pro-curriculum` Profile (Step 3A)
+- Preserves `--hf-pilot` / `--mode hf-pilot` unchanged while adding `--profile pro-curriculum` (`build_knowledge.py`) and `--mode pro-curriculum` (`cloud_pilot_runner.py`, default `80_000_000` tokens; avoids colliding with `--profile auto|local-gpu|kaggle-2xt4|cpu`).
+- License-clean 6-dataset streaming mix (`HuggingFaceFW/fineweb-edu` 28%, `HuggingFaceFW/fineweb-2` `tur_Latn` 24%, `project-numina/NuminaMath-CoT` 16%, `rLLM/rLLM-FinQA-Dataset` 12%, `sharick008/convfinqa` 10%, `Agent-Ark/Toucan-1.5M` 10%) with multi-schema `extract_row_text`, Kartol `src/` + `docs/` self-repo ingestion (`--include-self-repo`), stdlib 64-bit SimHash near-duplicate filtering (`NearDedupIndex`), and real `token_counter` counts persisted in `chunks.token_est`.
+
+```bash
+python3 tools/knowledge/cloud_pilot_runner.py \
+    --mode pro-curriculum --profile kaggle-2xt4 --max-tokens 80000000 \
+    --work-dir /kaggle/working/kartol_pro_out --with-embeddings --train-urchin --amp --resume
+```
+
+### 3. Zero-Heap 256-Neuron `URCN2` & `--event-stream` Training (Step 3B)
+- `SequencePredictionOrgan` (`src/cognition/sequence_organ.rs`) supports both 128-neuron `URCN1` (102E/26I) and 256-neuron `URCN2` (205E/51I) with fixed stack buffers (`URCHIN_MAX_NEURONS = 256`, zero heap in `step_token`), `< 0.5 ms/token` release CPU latency, and `load_urcn_auto` in `kartol-daemon --urchin-weights`.
+- `tools/urchin/train_urchin.py` adds `--neurons {128,256}` and `--event-stream <train_events.jsonl>` (stdlib JSONL loader); `tools/urchin/export_urcn1.py` adds `write_urcn2` and `--neurons 256`; `tests/phase9_urchin_equiv.rs` verifies Python↔Rust parity for both `URCN1` and `URCN2 256`.
+
+### 4. Evaluation & Automated Graduation Gate (`tools/eval/`, Step 4A)
+- `tools/eval/forecast_ledger.py`: dated probabilistic thesis ledger (`add`, `resolve`, `report`) computing Brier score and 5-bin ECE matching `MetacognitiveMonitor`.
+- `tools/eval/kcc_gate_1.py`: 5-metric `KCC-GATE-1` graduation gate (tool-call %, trap resistance %, error recovery %, Brier/ECE, and `llama-server` p50/p95/p99 latency) with offline `--mock-server` CI mode (`python3 -m unittest tools/eval/test_eval.py`: `4/4` passing; `tools/knowledge/test_knowledge.py`: `26/26` passing).
