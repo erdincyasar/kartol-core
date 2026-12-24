@@ -23,7 +23,7 @@ use crate::arena::synapse_slab::SynapseSlabAllocator;
 use crate::cognition::contingency::{ContingencyTracker, SensoryLexicon};
 use crate::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagRing, MAX_FEATURES, MAX_RULES};
 use crate::cognition::epistemic_prediction::EpistemicPredictionEngine;
-use crate::cognition::sequence_organ::SequencePredictionOrgan;
+use crate::cognition::sequence_organ::{SequencePredictionOrgan, URCHIN_NEURONS_V2};
 use crate::cognition::metacognitive::MetacognitiveMonitor;
 use crate::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace, TRACE_NODES};
 use crate::modulator::NeuromodulatorBus;
@@ -412,7 +412,10 @@ pub fn save_checkpoint_v4_atomic(
     state.continuity.encode_binary(&mut payload);
     match state.urchin {
         Some(u) => {
-            payload.push(1);
+            // Phase 17 Step 3B: tag 1 = 128-neuron URCN1 runtime state,
+            // tag 2 = 256-neuron URCN2 runtime state. Legacy checkpoints
+            // with tag 1 keep loading bit-exact.
+            payload.push(if u.n_neurons == URCHIN_NEURONS_V2 { 2u8 } else { 1u8 });
             u.encode_runtime_state(&mut payload);
         }
         None => {
@@ -468,7 +471,10 @@ pub fn save_checkpoint_v5_atomic(
     state.continuity.encode_binary(&mut payload);
     match state.urchin {
         Some(u) => {
-            payload.push(1);
+            // Phase 17 Step 3B: tag 1 = 128-neuron URCN1 runtime state,
+            // tag 2 = 256-neuron URCN2 runtime state. Legacy checkpoints
+            // with tag 1 keep loading bit-exact.
+            payload.push(if u.n_neurons == URCHIN_NEURONS_V2 { 2u8 } else { 1u8 });
             u.encode_runtime_state(&mut payload);
         }
         None => {
@@ -875,13 +881,21 @@ fn load_v2_payload(
             return Err(CheckpointError::Truncated);
         }
         has_urchin_state = cog_bytes[cur] != 0;
+        // Phase 17 Step 3B: tag 1 = 128-neuron runtime state, tag 2 =
+        // 256-neuron runtime state. Any other nonzero tag is corrupt.
+        let urchin_tag = cog_bytes[cur];
         cur += 1;
         if has_urchin_state {
-            if cur + SequencePredictionOrgan::RUNTIME_STATE_BYTES > cog_bytes.len() {
+            let state_len = match urchin_tag {
+                1 => SequencePredictionOrgan::RUNTIME_STATE_BYTES,
+                2 => SequencePredictionOrgan::RUNTIME_STATE_BYTES_V2,
+                _ => return Err(CheckpointError::Truncated),
+            };
+            if cur + state_len > cog_bytes.len() {
                 return Err(CheckpointError::Truncated);
             }
             urchin_start = cur;
-            cur += SequencePredictionOrgan::RUNTIME_STATE_BYTES;
+            cur += state_len;
         }
     }
     if cur != cog_bytes.len() && !is_v5 {
@@ -979,9 +993,18 @@ fn load_v2_payload(
         }
         if has_urchin_state {
             if let Some(u) = out_urchin {
+                // Phase 17 Step 3B: the saved runtime-state tag must match
+                // the attached organ's neuron count (tag 1 -> 128, tag 2 ->
+                // 256). On mismatch the runtime is NOT decoded and the organ
+                // stays fresh, mirroring the fingerprint-mismatch behavior.
+                let expected_neuron_tag: usize =
+                    if u.n_neurons == URCHIN_NEURONS_V2 { 2 } else { 1 };
+                let saved_neuron_tag: usize =
+                    if cog_bytes[urchin_start - 1] == 2 { 2 } else { 1 };
                 let fp_mismatch = v5_dec
                     .as_ref()
-                    .is_some_and(|d| d.urchin_fingerprint != 0 && d.urchin_fingerprint != u.model_fingerprint());
+                    .is_some_and(|d| d.urchin_fingerprint != 0 && d.urchin_fingerprint != u.model_fingerprint())
+                    || saved_neuron_tag != expected_neuron_tag;
                 if fp_mismatch {
                     if let Some(ref mut d) = v5_dec {
                         d.urchin_fingerprint_mismatch = true;
@@ -2227,5 +2250,173 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&path_stale);
         let _ = fs::remove_file(&p_v2);
+    }
+
+    /// Phase 17 Step 3B: KRTLCHK5 round-trips a 256-neuron URCN2 organ's
+    /// runtime state (tag 2) and detects a neuron-count mismatch: reloading
+    /// the same file with a 128-neuron organ sets
+    /// `urchin_fingerprint_mismatch` and leaves the organ fresh, with zero
+    /// panics.
+    #[test]
+    fn krtlchk5_persists_urcn2_256_runtime_state_and_detects_neuron_mismatch() {
+        macro_rules! fresh_state {
+            () => {
+                (
+                    NeuronArena::new(512),
+                    SynapseSlabAllocator::new(16_384),
+                    NeuromodulatorBus::default(),
+                    EpisodicBuffer::new(EpisodicTrace::new(0, 0.0)),
+                    ContingencyTracker::new(),
+                    SensoryLexicon::new(),
+                    FeatureChunker::new(),
+                    RuleTable::new(),
+                    SynapticTagRing::new(),
+                    ActionSelection::default(),
+                    MetacognitiveMonitor::new(),
+                    AstrocyteGate::new(),
+                    EpistemicPredictionEngine::new(0),
+                    DaemonContinuityState::default(),
+                )
+            };
+        }
+
+        let arena = NeuronArena::new(512);
+        let slabs = SynapseSlabAllocator::new(16_384);
+        let bus = NeuromodulatorBus::default();
+        let dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let contingency = ContingencyTracker::new();
+        let lexicon = SensoryLexicon::new();
+        let chunker = FeatureChunker::new();
+        let rules = RuleTable::new();
+        let tags = SynapticTagRing::new();
+        let action_selection = ActionSelection::default();
+        let metacog = MetacognitiveMonitor::new();
+        let astro = AstrocyteGate::new();
+        let epistemic = EpistemicPredictionEngine::new(0);
+
+        let t_us = 60_000_000u64;
+        let mut urchin =
+            SequencePredictionOrgan::new_small_deterministic_with_neurons(32, URCHIN_NEURONS_V2, 0xCAFE);
+        assert_eq!(urchin.n_neurons, URCHIN_NEURONS_V2);
+        for tok in [1u32, 2, 3, 4] {
+            let _ = urchin.step_token(tok);
+        }
+
+        let path = std::env::temp_dir().join("krtlchk5_urcn2_256.chk");
+        save_checkpoint_v5_atomic(
+            &path,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_selection,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &DaemonContinuityState::default(),
+                urchin: Some(&urchin),
+            },
+            None,
+            None,
+        )
+        .expect("save v5 with 256-neuron organ");
+
+        // --- Matching resume: 256-neuron organ -> runtime decoded, parity. ---
+        let (mut arena2, mut slabs2, mut bus2, mut dmn2, mut c2, mut l2, mut ch2, mut r2, mut t2, mut a2, mut m2, mut as2, mut ep2, mut cont2) =
+            fresh_state!();
+        let mut urchin2 = SequencePredictionOrgan::new_small_deterministic_with_neurons(
+            32,
+            URCHIN_NEURONS_V2,
+            0xCAFE,
+        );
+        let mut targets = V5ResumeTargets::default();
+        let loaded_t = load_checkpoint_v5(
+            &path,
+            &mut arena2,
+            &mut slabs2,
+            &mut bus2,
+            &mut dmn2,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c2,
+                        lexicon: &mut l2,
+                        chunker: &mut ch2,
+                        rules: &mut r2,
+                        tags: &mut t2,
+                        action_selection: &mut a2,
+                    },
+                    metacog: &mut m2,
+                    astro: &mut as2,
+                    epistemic_engine: &mut ep2,
+                },
+                continuity: &mut cont2,
+                urchin: Some(&mut urchin2),
+            },
+            &mut targets,
+        )
+        .expect("load v5 with matching 256-neuron organ");
+        assert_eq!(loaded_t, t_us);
+        assert!(!targets.urchin_fingerprint_mismatch);
+        // Runtime restored: next-token predictions are bit-identical.
+        let pa = urchin.step_token(5);
+        let pb = urchin2.step_token(5);
+        assert_eq!(pa.predicted_token, pb.predicted_token);
+        assert_eq!(pa.confidence.to_bits(), pb.confidence.to_bits());
+        assert_eq!(pa.spike_count, pb.spike_count);
+
+        // --- Neuron-count mismatch: 128-neuron organ -> mismatch flagged, ---
+        // --- runtime NOT decoded, organ stays fresh. Zero panics. ---
+        let (mut arena3, mut slabs3, mut bus3, mut dmn3, mut c3, mut l3, mut ch3, mut r3, mut t3, mut a3, mut m3, mut as3, mut ep3, mut cont3) =
+            fresh_state!();
+        let mut urchin3 = SequencePredictionOrgan::new_small_deterministic(32, 0xCAFE);
+        assert_eq!(urchin3.n_neurons, 128);
+        let mut targets3 = V5ResumeTargets::default();
+        load_checkpoint_v5(
+            &path,
+            &mut arena3,
+            &mut slabs3,
+            &mut bus3,
+            &mut dmn3,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c3,
+                        lexicon: &mut l3,
+                        chunker: &mut ch3,
+                        rules: &mut r3,
+                        tags: &mut t3,
+                        action_selection: &mut a3,
+                    },
+                    metacog: &mut m3,
+                    astro: &mut as3,
+                    epistemic_engine: &mut ep3,
+                },
+                continuity: &mut cont3,
+                urchin: Some(&mut urchin3),
+            },
+            &mut targets3,
+        )
+        .expect("load v5 with mismatched neuron count must not panic");
+        assert!(targets3.urchin_fingerprint_mismatch);
+        // Organ runtime was not resumed: behaves exactly like a fresh organ.
+        let mut urchin_fresh = SequencePredictionOrgan::new_small_deterministic(32, 0xCAFE);
+        let pc = urchin3.step_token(5);
+        let pd = urchin_fresh.step_token(5);
+        assert_eq!(pc.predicted_token, pd.predicted_token);
+        assert_eq!(pc.confidence.to_bits(), pd.confidence.to_bits());
+
+        let _ = fs::remove_file(&path);
     }
 }

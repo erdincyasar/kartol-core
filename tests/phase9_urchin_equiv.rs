@@ -21,13 +21,21 @@ fn fixture_script() -> PathBuf {
 
 /// Run the stdlib-only fixture generator; returns (bin_path, json_path).
 fn generate_fixture(dir: &Path) -> (PathBuf, PathBuf) {
-    let bin = dir.join("phase9_urchin_fixture.bin");
-    let json = dir.join("phase9_urchin_fixture.json");
+    generate_fixture_with_neurons(dir, 128, "phase9_urchin_fixture")
+}
+
+/// Run the stdlib-only fixture generator for a given neuron count
+/// (Phase 17 Step 3B: 128 -> URCN1, 256 -> URCN2); returns (bin_path, json_path).
+fn generate_fixture_with_neurons(dir: &Path, neurons: u32, tag: &str) -> (PathBuf, PathBuf) {
+    let bin = dir.join(format!("{tag}.bin"));
+    let json = dir.join(format!("{tag}.json"));
     let _ = std::fs::remove_file(&bin);
     let _ = std::fs::remove_file(&json);
     let out = Command::new("python3")
         .arg(fixture_script())
         .arg("--make-test-fixture")
+        .arg("--neurons")
+        .arg(neurons.to_string())
         .arg("--out-bin")
         .arg(&bin)
         .arg("--out-ref")
@@ -87,6 +95,57 @@ fn python_rust_urchin_equivalence() {
 
     let mut organ = SequencePredictionOrgan::load_urcn1(&bin)
         .expect("Rust failed to load the Python-generated URCN1 fixture");
+
+    for (i, &tok) in tokens.iter().enumerate() {
+        let p = organ.step_token(tok as u32);
+        assert_eq!(
+            p.predicted_token, predicted[i] as u32,
+            "predicted_token mismatch at step {i} (token {tok})"
+        );
+        assert_eq!(
+            p.spike_count, spike_counts[i] as u32,
+            "spike_count mismatch at step {i} (token {tok})"
+        );
+        let conf_diff = (p.confidence as f64 - confidences[i]).abs();
+        assert!(
+            conf_diff < 1e-4,
+            "confidence mismatch at step {i}: rust={} python={} (diff={conf_diff:e})",
+            p.confidence,
+            confidences[i]
+        );
+    }
+
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(&json);
+}
+
+/// Phase 17 Step 3B: same equivalence contract for the 256-neuron URCN2
+/// variant. The fixture is generated with `--neurons 256` (URCN2 magic) and
+/// loaded through `load_urcn_auto`, which dispatches on the magic bytes.
+#[test]
+fn python_rust_urchin_urcn2_256_equivalence() {
+    let dir = std::env::temp_dir();
+    let (bin, json) = generate_fixture_with_neurons(&dir, 256, "phase9_urchin_urcn2_fixture");
+
+    // The fixture must carry the URCN2 magic and n_neurons = 256.
+    let head = std::fs::read(&bin).expect("read URCN2 fixture");
+    assert_eq!(&head[0..8], b"URCN2\0\0\0", "fixture magic must be URCN2");
+    let n_neurons = u32::from_le_bytes(head[12..16].try_into().expect("n_neurons slice"));
+    assert_eq!(n_neurons, 256);
+
+    let text = std::fs::read_to_string(&json).expect("read reference JSON");
+    let tokens = parse_f64_array(&text, "tokens");
+    let predicted = parse_f64_array(&text, "predicted");
+    let spike_counts = parse_f64_array(&text, "spike_counts");
+    let confidences = parse_f64_array(&text, "confidences");
+    assert!(!tokens.is_empty(), "fixture produced no tokens");
+    assert_eq!(tokens.len(), predicted.len());
+    assert_eq!(tokens.len(), spike_counts.len());
+    assert_eq!(tokens.len(), confidences.len());
+
+    let mut organ = SequencePredictionOrgan::load_urcn_auto(&bin)
+        .expect("Rust failed to load the Python-generated URCN2 fixture");
+    assert_eq!(organ.n_neurons, 256);
 
     for (i, &tok) in tokens.iter().enumerate() {
         let p = organ.step_token(tok as u32);

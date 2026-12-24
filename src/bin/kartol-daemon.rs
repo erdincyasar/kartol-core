@@ -793,7 +793,7 @@ fn main() -> io::Result<()> {
     // When `--urchin-weights` is omitted this stays `None`: zero memory,
     // zero behavior change. A load failure only warns — never crashes.
     let mut seq_organ = match &cfg.urchin_weights {
-        Some(path) => match SequencePredictionOrgan::load_urcn1(path) {
+        Some(path) => match SequencePredictionOrgan::load_urcn_auto(path) {
             Ok(organ) => {
                 eprintln!(
                     "[kartol-daemon] URCHIN sequence organ loaded from {}",

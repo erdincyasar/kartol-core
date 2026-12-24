@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""URCHIN sequence-prediction trainer (Phase 9 — Step 3B).
+"""URCHIN sequence-prediction trainer (Phase 9 — Step 3B; Phase 17 — Step 3B).
 
-Self-contained PyTorch trainer for the 128-neuron Dale-law LIF recurrent
-layer used by the Rust `SequencePredictionOrgan` (kartol-core). Ready for
+Self-contained PyTorch trainer for the Dale-law LIF recurrent layer used by
+the Rust `SequencePredictionOrgan` (kartol-core) at 128 neurons (`URCN1`)
+or 256 neurons (`URCN2`, `--neurons 256`). Ready for
 Kaggle 2xT4, Colab Pro A100/L4, or a local RTX 4060 — `torch` is imported
 lazily at runtime so this file can be inspected (and its module-level
 helpers imported) on machines without PyTorch.
@@ -17,27 +18,34 @@ Training setup:
   - Surrogate-gradient BPTT through the multi-step lateral settling loop
     (Sigmoid surrogate, alpha = 4.0).
   - Dale's Law enforced STRUCTURALLY during training via a fixed per-column
-    sign reparameterization: source neurons 0..102 (excitatory) can only
-    produce non-negative outgoing weights; 102..128 (inhibitory) only
-    non-positive ones; no self-connections.
+    sign reparameterization: source neurons 0..n_exc (excitatory) can only
+    produce non-negative outgoing weights; n_exc..n (inhibitory) only
+    non-positive ones; no self-connections (n_exc/n = 102/128 or 205/256).
   - AdamW + cosine LR schedule.
   - Logs real tokens/s, peak VRAM (CUDA) / peak RSS, and train/val loss
-    per epoch, then exports the weights via `write_urcn1` (URCN1 binary,
-    directly readable by `SequencePredictionOrgan::load_urcn1`).
+    per epoch, then exports the weights via `write_urcn1` / `write_urcn2`
+    (URCN1/URCN2 binary, directly readable by
+    `SequencePredictionOrgan::load_urcn1` / `load_urcn2` / `load_urcn_auto`).
 
 Corpus sources (exactly one required):
   --text-file <path>   plain UTF-8 text (last 10% held out as validation)
   --db <knowledge.db>  knowledge.db `chunks` table: split='train' for
                        training, split='test' for validation
+  --event-stream <path>  JSONL event-stream export (records carrying a
+                       non-empty `text`/`label`/`event` string; stdlib-only
+                       loader, last 10% of records held out as validation)
 
 Examples:
   python3 tools/urchin/train_urchin.py --text-file corpus.txt --epochs 3 \
       --out urchin.bin
   python3 tools/urchin/train_urchin.py --db knowledge.db --vocab-size 256 \
       --epochs 5 --out urchin.bin
+  python3 tools/urchin/train_urchin.py --event-stream train_events.jsonl \
+      --neurons 256 --out urchin_v2.bin
 """
 
 import argparse
+import json
 import math
 import os
 import sqlite3
@@ -49,6 +57,9 @@ import time
 # ---------------------------------------------------------------------------
 URCHIN_NEURONS = 128
 URCHIN_EXCITATORY = 102          # ~80% excitatory (Dale's Law split)
+# Phase 17 Step 3B: 256-neuron URCN2 variant (205 excitatory / 51 inhibitory).
+URCHIN_NEURONS_V2 = 256
+URCHIN_EXCITATORY_V2 = 205       # ~80% excitatory (Dale's Law split)
 SETTLE_STEPS = 8                 # lateral settling steps per token
 ALPHA_EXC = 0.5                  # input drive gain
 ALPHA_REF = 0.9                  # membrane / reset trace decay
@@ -98,6 +109,49 @@ def load_corpus_from_file(path):
     return text[:cut], text[cut:]
 
 
+def load_corpus_from_event_stream(path):
+    """Read (train_text, val_text) from a JSONL event-stream export.
+
+    Phase 17 Step 3B: stdlib-only reader for `export_events`-style JSONL.
+    Accepts records carrying a non-empty string `text`, `label`, or `event`
+    field (first match wins); blank lines, malformed JSON, non-object
+    records, and records without usable text are skipped deterministically.
+    Requires at least 10 usable records. The validation split is the last
+    10% of records (order-preserving, deterministic).
+    """
+    if not os.path.exists(path):
+        raise SystemExit(f"error: event stream file not found: {path}")
+    records = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            for key in ("text", "label", "event"):
+                val = rec.get(key)
+                if isinstance(val, str) and val.strip():
+                    records.append(val.strip())
+                    break
+    if len(records) < 10:
+        raise SystemExit(
+            f"error: event stream has only {len(records)} usable records "
+            "(need >= 10 records with a non-empty text/label/event string)")
+    cut = max(1, int(len(records) * 0.9))
+    train_text = "\n".join(records[:cut])
+    val_text = "\n".join(records[cut:])
+    if not val_text.strip():
+        # Guarantee a non-empty validation split even on boundary inputs.
+        val_text = records[-1]
+        train_text = "\n".join(records[:-1])
+    return train_text, val_text
+
+
 class CharTokenizer:
     """Deterministic character-level tokenizer; id 0 is reserved for unknown."""
 
@@ -141,13 +195,19 @@ def train(args):
             "(pip install torch). The stdlib-only fixture generator "
             "tools/urchin/export_urcn1.py works without it.")
 
-    from export_urcn1 import write_urcn1  # same directory
+    from export_urcn1 import write_urcn1, write_urcn2  # same directory
 
     torch.manual_seed(args.seed)
+
+    # Phase 17 Step 3B: parameterized neuron count (128 = URCN1, 256 = URCN2).
+    n_neurons = int(args.neurons)
+    n_exc = URCHIN_EXCITATORY if n_neurons == 128 else URCHIN_EXCITATORY_V2
 
     # ---- corpus -----------------------------------------------------------
     if args.db:
         train_text, val_text = load_corpus_from_db(args.db)
+    elif args.event_stream:
+        train_text, val_text = load_corpus_from_event_stream(args.event_stream)
     else:
         train_text, val_text = load_corpus_from_file(args.text_file)
 
@@ -189,29 +249,32 @@ def train(args):
 
     # ---- model ------------------------------------------------------------
     class UrchinLIF(torch.nn.Module):
-        """128-neuron Dale-law LIF recurrent layer with surrogate gradients.
+        """N-neuron Dale-law LIF recurrent layer with surrogate gradients.
+
+        `n_neurons` is 128 (`URCN1`) or 256 (`URCN2`, Phase 17 Step 3B).
 
         `w_lat_raw` is reparameterized into a strictly Dale-signed matrix:
-        columns 0..102 (excitatory sources) clamped >= 0, columns 102..128
-        (inhibitory sources) clamped <= 0, diagonal forced to zero. This
-        matches the Rust `enforce_dale_law` invariant exactly.
+        columns 0..n_exc (excitatory sources) clamped >= 0, columns
+        n_exc..n_neurons (inhibitory sources) clamped <= 0, diagonal
+        forced to zero. This matches the Rust `enforce_dale_law`
+        invariant exactly.
         """
 
         def __init__(self):
             super().__init__()
-            self.embed = torch.nn.Parameter(torch.empty(vocab_size, URCHIN_NEURONS))
+            self.embed = torch.nn.Parameter(torch.empty(vocab_size, n_neurons))
             torch.nn.init.normal_(self.embed, std=0.25)
             self.w_lat_raw = torch.nn.Parameter(
-                torch.full((URCHIN_NEURONS, URCHIN_NEURONS), -4.6)
-                + torch.randn(URCHIN_NEURONS, URCHIN_NEURONS) * 0.1)
+                torch.full((n_neurons, n_neurons), -4.6)
+                + torch.randn(n_neurons, n_neurons) * 0.1)
             self.w_dec = torch.nn.Parameter(
-                torch.randn(vocab_size, URCHIN_NEURONS) * 0.1)
+                torch.randn(vocab_size, n_neurons) * 0.1)
             self.b_dec = torch.nn.Parameter(torch.zeros(vocab_size))
             col_sign = torch.where(
-                torch.arange(URCHIN_NEURONS) < URCHIN_EXCITATORY,
-                torch.ones(URCHIN_NEURONS), -torch.ones(URCHIN_NEURONS))
-            self.register_buffer("col_sign", col_sign.unsqueeze(1))  # [128,1]
-            self.register_buffer("off_diag", 1.0 - torch.eye(URCHIN_NEURONS))
+                torch.arange(n_neurons) < n_exc,
+                torch.ones(n_neurons), -torch.ones(n_neurons))
+            self.register_buffer("col_sign", col_sign.unsqueeze(1))  # [n,1]
+            self.register_buffer("off_diag", 1.0 - torch.eye(n_neurons))
 
         @property
         def w_lat(self):
@@ -231,11 +294,11 @@ def train(args):
             b_sz, seq_len = tokens.shape
             if seq_len < 2:
                 raise ValueError("seq_len must be >= 2 for next-token prediction")
-            drive_all = ALPHA_EXC * (F.softplus(self.embed[tokens]) - LN2)  # [B,T,128]
-            v = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
-            vr = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
+            drive_all = ALPHA_EXC * (F.softplus(self.embed[tokens]) - LN2)  # [B,T,n]
+            v = torch.zeros(b_sz, n_neurons, device=tokens.device)
+            vr = torch.zeros(b_sz, n_neurons, device=tokens.device)
             # Carry `spikes` across tokens to match Rust `SequencePredictionOrgan::step_token`.
-            spikes = torch.zeros(b_sz, URCHIN_NEURONS, device=tokens.device)
+            spikes = torch.zeros(b_sz, n_neurons, device=tokens.device)
             losses = []
             for t in range(seq_len - 1):
                 drive = drive_all[:, t]
@@ -404,18 +467,23 @@ def train(args):
 
     # ---- Dale's Law check + export -----------------------------------------
     w = model.w_lat.detach()
-    assert bool((w[:URCHIN_EXCITATORY] >= 0.0).all()), "Dale violation (excitatory)"
-    assert bool((w[URCHIN_EXCITATORY:] <= 0.0).all()), "Dale violation (inhibitory)"
+    assert bool((w[:n_exc] >= 0.0).all()), "Dale violation (excitatory)"
+    assert bool((w[n_exc:] <= 0.0).all()), "Dale violation (inhibitory)"
     assert bool((torch.diag(model.w_lat) == 0.0).all()), "diagonal must be zero"
 
     w_lat_flat = [float(x) for x in model.w_lat.detach().reshape(-1).tolist()]
     embed_flat = [float(x) for x in model.embed.detach().reshape(-1).tolist()]
     w_dec_flat = [float(x) for x in model.w_dec.detach().reshape(-1).tolist()]
     b_dec_flat = [float(x) for x in model.b_dec.detach().reshape(-1).tolist()]
-    write_urcn1(args.out, vocab_size, SETTLE_STEPS, ALPHA_EXC, ALPHA_REF,
-                V_TH, W_RESET, w_lat_flat, embed_flat, w_dec_flat, b_dec_flat)
+    if n_neurons == URCHIN_NEURONS_V2:
+        # Phase 17 Step 3B: 256-neuron export uses the URCN2 binary format.
+        write_urcn2(args.out, vocab_size, n_neurons, SETTLE_STEPS, ALPHA_EXC, ALPHA_REF,
+                    V_TH, W_RESET, w_lat_flat, embed_flat, w_dec_flat, b_dec_flat)
+    else:
+        write_urcn1(args.out, vocab_size, SETTLE_STEPS, ALPHA_EXC, ALPHA_REF,
+                    V_TH, W_RESET, w_lat_flat, embed_flat, w_dec_flat, b_dec_flat)
     print(f"[urchin] exported {args.out} "
-          f"(vocab={vocab_size}, neurons={URCHIN_NEURONS}, settle={SETTLE_STEPS})")
+          f"(vocab={vocab_size}, neurons={n_neurons}, settle={SETTLE_STEPS})")
 
 
 def main():
@@ -423,13 +491,17 @@ def main():
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--text-file", help="plain UTF-8 training corpus")
     src.add_argument("--db", help="knowledge.db with `chunks` train/test splits")
+    src.add_argument("--event-stream",
+                     help="JSONL event-stream corpus (records with non-empty text/label/event)")
     ap.add_argument("--vocab-size", type=int, default=512,
                     help="tokenizer vocab cap (default 512, --tokenizer-mode char only)")
+    ap.add_argument("--neurons", type=int, choices=[128, 256], default=128,
+                    help="URCHIN neuron count: 128 exports URCN1, 256 exports URCN2 (default 128)")
     ap.add_argument("--tokenizer-mode", choices=["byte256", "char"], default="byte256",
                     help="tokenization mode (default byte256: universal lossless UTF-8 bytes, vocab 256)")
     ap.add_argument("--epochs", type=int, default=3, help="training epochs")
     ap.add_argument("--out", default="urchin.bin",
-                    help="output URCN1 weights path (default urchin.bin)")
+                    help="output URCN1/URCN2 weights path (default urchin.bin)")
     ap.add_argument("--seed", type=int, default=1337, help="random seed")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--seq-len", type=int, default=32,

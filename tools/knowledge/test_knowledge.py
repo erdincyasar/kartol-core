@@ -482,6 +482,39 @@ class Phase9BugfixRegressionTest(unittest.TestCase):
         self.assertGreater(len(tok.encode("İ")), 1)
         self.assertGreater(len(tok.encode("ğ")), 1)
 
+    def test_urchin_event_stream_loader_reads_jsonl(self):
+        # Phase 17 Step 3B: stdlib-only JSONL event-stream corpus loader —
+        # must work without PyTorch and skip malformed records deterministically.
+        src_path = os.path.join(os.path.dirname(HERE), "urchin", "train_urchin.py")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("train_urchin_evt", src_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "train_events.jsonl")
+            lines = ["{not json", "", json.dumps(["a", "list", "not", "an", "object"]),
+                     json.dumps({"text": "   ", "label": ""}),
+                     json.dumps({"event": "fallback event text"})]
+            for i in range(30):
+                lines.append(json.dumps({"text": f"event record number {i}", "label": "e2e"}))
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            train_text, val_text = mod.load_corpus_from_event_stream(path)
+        self.assertTrue(train_text.strip())
+        self.assertTrue(val_text.strip())
+        # 31 usable records -> cut = int(31 * 0.9) = 27 train / 4 val lines.
+        self.assertEqual(len(train_text.split("\n")), 27)
+        self.assertEqual(len(val_text.split("\n")), 4)
+        self.assertIn("fallback event text", train_text)
+        self.assertIn("event record number 29", val_text)
+        # Fewer than 10 usable records must fail cleanly (SystemExit).
+        with tempfile.TemporaryDirectory() as tmp:
+            small = os.path.join(tmp, "small.jsonl")
+            with open(small, "w", encoding="utf-8") as fh:
+                fh.write('{"text": "only one"}\n')
+            with self.assertRaises(SystemExit):
+                mod.load_corpus_from_event_stream(small)
+
     def test_parallel_local_ingest_is_bit_identical_to_single_worker(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             corpus_20 = os.path.join(tmp_dir, "corpus_20")

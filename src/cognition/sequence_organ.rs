@@ -1,16 +1,21 @@
 //! Phase 9 Step 3A — standalone zero-heap URCHIN-style sequence prediction organ.
 //!
 //! [`SequencePredictionOrgan`] is an optional, self-contained cognitive organ:
-//! 128 LIF neurons split by Dale's Law (~80% excitatory / ~20% inhibitory),
+//! 128 (`URCN1`) or 256 (`URCN2`, Phase 17 Step 3B) LIF neurons split by
+//! Dale's Law (~80% excitatory / ~20% inhibitory),
 //! a Dale-signed lateral weight matrix with multi-step lateral settling, and
 //! a small linear decoder to the vocabulary. It runs event-driven serial CPU
 //! inference with **zero heap allocations inside [`step_token`](SequencePredictionOrgan::step_token)**:
 //! all membrane / spike / settling buffers are fixed-size stack arrays
-//! `[f32; URCHIN_NEURONS]`; heap (`Vec`) is used ONLY at construction/load.
+//! `[f32; URCHIN_MAX_NEURONS]`; heap (`Vec`) is used ONLY at construction/load.
 //!
-//! Weights persist in the little-endian binary `URCN1` format
-//! ([`save_urcn1`](SequencePredictionOrgan::save_urcn1) /
-//! [`load_urcn1`](SequencePredictionOrgan::load_urcn1)).
+//! Weights persist in the little-endian binary `URCN1` /
+//! `URCN2` format ([`save_urcn1`](SequencePredictionOrgan::save_urcn1) /
+//! [`load_urcn1`](SequencePredictionOrgan::load_urcn1) /
+//! [`save_urcn2`](SequencePredictionOrgan::save_urcn2) /
+//! [`load_urcn2`](SequencePredictionOrgan::load_urcn2));
+//! [`load_urcn_auto`](SequencePredictionOrgan::load_urcn_auto) dispatches on
+//! the magic header and transparently loads either format.
 //!
 //! This organ is deliberately standalone: it does NOT touch the existing
 //! ALIF [`NeuronArena`](crate::arena::neuron_arena::NeuronArena) pool.
@@ -30,6 +35,17 @@ pub const URCHIN_SETTLE_STEPS: usize = 8;
 pub const URCN1_MAGIC: [u8; 8] = *b"URCN1\0\0\0";
 /// Byte length of the fixed `URCN1` header: 8 magic + 3 `u32` + 4 `f32`.
 pub const URCN1_HEADER_LEN: usize = URCN1_MAGIC.len() + 3 * 4 + 4 * 4;
+/// Phase 17 Step 3B — number of LIF neurons in the `URCN2` 256-neuron organ.
+pub const URCHIN_NEURONS_V2: usize = 256;
+/// Excitatory neurons of the 256-neuron organ (~80% Dale's Law).
+pub const URCHIN_EXCITATORY_V2: usize = 205;
+/// Upper bound of the fixed stack buffers: every organ fits `..URCHIN_MAX_NEURONS`.
+pub const URCHIN_MAX_NEURONS: usize = 256;
+/// Magic header of the `URCN2` binary weight format (mirrors `URCN1` exactly,
+/// but the stored `n_neurons` may be `128` or `256`).
+pub const URCN2_MAGIC: [u8; 8] = *b"URCN2\0\0\0";
+/// Byte length of the fixed `URCN2` header (identical to `URCN1`).
+pub const URCN2_HEADER_LEN: usize = URCN1_HEADER_LEN;
 
 /// ln(2), used to center softplus so that zero input yields zero drive.
 const LN2: f32 = std::f32::consts::LN_2;
@@ -51,21 +67,26 @@ pub struct SequencePrediction {
 
 /// Standalone zero-heap URCHIN-style sequence prediction organ.
 ///
-/// Heap fields (`embed`, `w_dec`, `b_dec`) are loaded once at construction or
-/// via [`load_urcn1`](Self::load_urcn1) and never touched in `step_token`.
+/// Heap fields (`embed`, `w_lat`, `w_dec`, `b_dec`) are loaded once at
+/// construction or via [`load_urcn1`](Self::load_urcn1) /
+/// [`load_urcn2`](Self::load_urcn2) and never touched in `step_token`.
 pub struct SequencePredictionOrgan {
     // --- Loaded once (heap allowed ONLY here) ---
     /// Vocabulary size of the decoder.
     pub vocab_size: usize,
-    /// Input embeddings, row-major `vocab_size * URCHIN_NEURONS`.
+    /// Number of LIF neurons (`URCHIN_NEURONS` = 128 or `URCHIN_NEURONS_V2` = 256).
+    pub n_neurons: usize,
+    /// Number of excitatory neurons (Dale's Law split of `n_neurons`).
+    pub n_excitatory: usize,
+    /// Input embeddings, row-major `vocab_size * n_neurons`.
     pub embed: Vec<f32>,
     /// Dale-signed lateral matrix stored COLUMN-MAJOR (source neuron j's
-    /// outgoing weights are contiguous): flat `URCHIN_NEURONS * URCHIN_NEURONS`,
-    /// `w_lat[j * URCHIN_NEURONS + i]` = weight from neuron `j` onto neuron `i`.
-    /// Columns `0..URCHIN_EXCITATORY` are `>= 0.0`,
-    /// columns `URCHIN_EXCITATORY..URCHIN_NEURONS` are `<= 0.0`.
-    pub w_lat: [f32; URCHIN_NEURONS * URCHIN_NEURONS],
-    /// Decoder weights, row-major `vocab_size * URCHIN_NEURONS`.
+    /// outgoing weights are contiguous): flat `n_neurons * n_neurons`,
+    /// `w_lat[j * n_neurons + i]` = weight from neuron `j` onto neuron `i`.
+    /// Columns `0..n_excitatory` are `>= 0.0`,
+    /// columns `n_excitatory..n_neurons` are `<= 0.0`.
+    pub w_lat: Vec<f32>,
+    /// Decoder weights, row-major `vocab_size * n_neurons`.
     pub w_dec: Vec<f32>,
     /// Decoder biases, `vocab_size`.
     pub b_dec: Vec<f32>,
@@ -81,17 +102,17 @@ pub struct SequencePredictionOrgan {
     pub settle_steps: usize,
 
     // --- Runtime state (stack / fixed arrays, zero heap) ---
-    /// Excitatory-side membrane potentials.
-    v_exc: [f32; URCHIN_NEURONS],
+    /// Excitatory-side membrane potentials (only `..n_neurons` is live).
+    v_exc: [f32; URCHIN_MAX_NEURONS],
     /// Reset / adaptation potentials (refractory-like).
-    v_res: [f32; URCHIN_NEURONS],
+    v_res: [f32; URCHIN_MAX_NEURONS],
     /// Spike flags of the current settling step.
-    spikes: [u8; URCHIN_NEURONS],
+    spikes: [u8; URCHIN_MAX_NEURONS],
     /// Token predicted by the previous `step_token` call, if any.
     pub last_predicted: Option<u32>,
     /// Membrane potentials after the previous `step_token` (decoder input
     /// that produced the previous prediction).
-    prev_v_exc: [f32; URCHIN_NEURONS],
+    prev_v_exc: [f32; URCHIN_MAX_NEURONS],
     /// Whether `prev_v_exc` holds a valid previous state.
     has_prev: bool,
     /// Softmax max-logit / sum-exp of the previous decode (two-pass cache),
@@ -110,6 +131,27 @@ impl SequencePredictionOrgan {
     /// Build a small, deterministic, Dale-obeying organ for unit tests and
     /// smoke checks. No randomness source beyond the seeded LCG.
     pub fn new_small_deterministic(vocab_size: usize, seed: u64) -> Self {
+        Self::new_small_deterministic_with_neurons(vocab_size, URCHIN_NEURONS, seed)
+    }
+
+    /// Phase 17 Step 3B — deterministic constructor for `n_neurons` in
+    /// `{URCHIN_NEURONS, URCHIN_NEURONS_V2}`. For 128 neurons the RNG draw
+    /// order is IDENTICAL to the historical [`new_small_deterministic`], so
+    /// the produced weights are bit-for-bit unchanged.
+    pub fn new_small_deterministic_with_neurons(
+        vocab_size: usize,
+        n_neurons: usize,
+        seed: u64,
+    ) -> Self {
+        assert!(
+            n_neurons == URCHIN_NEURONS || n_neurons == URCHIN_NEURONS_V2,
+            "unsupported neuron count {n_neurons}"
+        );
+        let n_excitatory = if n_neurons == URCHIN_NEURONS {
+            URCHIN_EXCITATORY
+        } else {
+            URCHIN_EXCITATORY_V2
+        };
         let mut rng = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
@@ -121,25 +163,25 @@ impl SequencePredictionOrgan {
             (((rng >> 40) as f32) / ((1u64 << 24) as f32)) - 0.5
         };
 
-        let mut embed = vec![0.0f32; vocab_size * URCHIN_NEURONS];
+        let mut embed = vec![0.0f32; vocab_size * n_neurons];
         for x in embed.iter_mut() {
             *x = next();
         }
-        let mut w_lat = [0.0f32; URCHIN_NEURONS * URCHIN_NEURONS];
-        for j in 0..URCHIN_NEURONS {
-            for i in 0..URCHIN_NEURONS {
+        let mut w_lat = vec![0.0f32; n_neurons * n_neurons];
+        for j in 0..n_neurons {
+            for i in 0..n_neurons {
                 if i == j {
                     continue; // no self-connectivity
                 }
                 let magnitude = next() * 0.01;
-                w_lat[j * URCHIN_NEURONS + i] = if j < URCHIN_EXCITATORY {
+                w_lat[j * n_neurons + i] = if j < n_excitatory {
                     magnitude.max(0.0) // excitatory columns: >= 0.0
                 } else {
                     magnitude.min(0.0) // inhibitory columns: <= 0.0
                 };
             }
         }
-        let mut w_dec = vec![0.0f32; vocab_size * URCHIN_NEURONS];
+        let mut w_dec = vec![0.0f32; vocab_size * n_neurons];
         for x in w_dec.iter_mut() {
             *x = next() * 0.1;
         }
@@ -147,6 +189,8 @@ impl SequencePredictionOrgan {
 
         Self {
             vocab_size,
+            n_neurons,
+            n_excitatory,
             embed,
             w_lat,
             w_dec,
@@ -156,11 +200,11 @@ impl SequencePredictionOrgan {
             v_th: 1.0,
             w_reset: 0.1,
             settle_steps: URCHIN_SETTLE_STEPS,
-            v_exc: [0.0; URCHIN_NEURONS],
-            v_res: [0.0; URCHIN_NEURONS],
-            spikes: [0; URCHIN_NEURONS],
+            v_exc: [0.0; URCHIN_MAX_NEURONS],
+            v_res: [0.0; URCHIN_MAX_NEURONS],
+            spikes: [0; URCHIN_MAX_NEURONS],
             last_predicted: None,
-            prev_v_exc: [0.0; URCHIN_NEURONS],
+            prev_v_exc: [0.0; URCHIN_MAX_NEURONS],
             has_prev: false,
             prev_max_logit: 0.0,
             prev_sum_exp: 0.0,
@@ -168,12 +212,14 @@ impl SequencePredictionOrgan {
     }
 
     /// Clamp the lateral matrix so Dale's Law holds strictly:
-    /// columns `0..URCHIN_EXCITATORY` become `>= 0.0`,
-    /// columns `URCHIN_EXCITATORY..URCHIN_NEURONS` become `<= 0.0`.
+    /// columns `0..n_excitatory` become `>= 0.0`,
+    /// columns `n_excitatory..n_neurons` become `<= 0.0`.
     pub fn enforce_dale_law(&mut self) {
-        for j in 0..URCHIN_NEURONS {
-            let col = &mut self.w_lat[j * URCHIN_NEURONS..(j + 1) * URCHIN_NEURONS];
-            if j < URCHIN_EXCITATORY {
+        let n = self.n_neurons;
+        let n_exc = self.n_excitatory;
+        for j in 0..n {
+            let col = &mut self.w_lat[j * n..(j + 1) * n];
+            if j < n_exc {
                 for w in col.iter_mut() {
                     if *w < 0.0 {
                         *w = 0.0;
@@ -191,11 +237,11 @@ impl SequencePredictionOrgan {
 
     /// Clear all runtime state (membranes, adaptation, spikes, history).
     pub fn reset_state(&mut self) {
-        self.v_exc = [0.0; URCHIN_NEURONS];
-        self.v_res = [0.0; URCHIN_NEURONS];
-        self.spikes = [0; URCHIN_NEURONS];
+        self.v_exc = [0.0; URCHIN_MAX_NEURONS];
+        self.v_res = [0.0; URCHIN_MAX_NEURONS];
+        self.spikes = [0; URCHIN_MAX_NEURONS];
         self.last_predicted = None;
-        self.prev_v_exc = [0.0; URCHIN_NEURONS];
+        self.prev_v_exc = [0.0; URCHIN_MAX_NEURONS];
         self.has_prev = false;
         self.prev_max_logit = 0.0;
         self.prev_sum_exp = 0.0;
@@ -208,9 +254,10 @@ impl SequencePredictionOrgan {
         if self.prev_sum_exp <= 0.0 {
             return 0.0;
         }
-        let row = &self.w_dec[token * URCHIN_NEURONS..(token + 1) * URCHIN_NEURONS];
+        let n = self.n_neurons;
+        let row = &self.w_dec[token * n..(token + 1) * n];
         let mut logit = self.b_dec[token];
-        for (w, vi) in row.iter().zip(self.prev_v_exc.iter()) {
+        for (w, vi) in row.iter().zip(self.prev_v_exc[..n].iter()) {
             logit += w * *vi;
         }
         (logit - self.prev_max_logit).exp() / self.prev_sum_exp
@@ -235,6 +282,7 @@ impl SequencePredictionOrgan {
         if tok >= self.vocab_size {
             return SequencePrediction::default();
         }
+        let n = self.n_neurons;
 
         // Real prediction error of the PREVIOUS step's forecast against the
         // token that actually arrived: 1 - softmax(prev_logits)[token_id].
@@ -246,23 +294,23 @@ impl SequencePredictionOrgan {
         };
 
         // Input drive (stack array, computed once per token).
-        let mut drive = [0.0f32; URCHIN_NEURONS];
-        let base = tok * URCHIN_NEURONS;
-        for i in 0..URCHIN_NEURONS {
+        let mut drive = [0.0f32; URCHIN_MAX_NEURONS];
+        let base = tok * n;
+        for i in 0..n {
             drive[i] = self.alpha_exc * softplus_centered(self.embed[base + i]);
         }
 
         // Multi-step lateral settling (event-driven serial loop).
-        let mut lat = [0.0f32; URCHIN_NEURONS];
+        let mut lat = [0.0f32; URCHIN_MAX_NEURONS];
         for _ in 0..self.settle_steps {
             // Lateral accumulation: skip zero spikes, only active ones contribute.
             // w_lat is column-major, so each active source neuron's outgoing
             // weights are one contiguous block (cache-friendly, no strided loads).
-            lat.fill(0.0);
-            for j in 0..URCHIN_NEURONS {
+            lat[..n].fill(0.0);
+            for j in 0..n {
                 if self.spikes[j] != 0 {
-                    let col = &self.w_lat[j * URCHIN_NEURONS..(j + 1) * URCHIN_NEURONS];
-                    for (li, w) in lat.iter_mut().zip(col.iter()) {
+                    let col = &self.w_lat[j * n..(j + 1) * n];
+                    for (li, w) in lat[..n].iter_mut().zip(col.iter()) {
                         // Spikes are binary (0/1), so the weight IS the contribution.
                         *li += *w;
                     }
@@ -270,12 +318,12 @@ impl SequencePredictionOrgan {
             }
             // Membrane update + Heaviside spike (fused, bounds-check-free).
             for ((((vr, ve), d), l), s) in self
-                .v_res
+                .v_res[..n]
                 .iter_mut()
-                .zip(self.v_exc.iter_mut())
-                .zip(drive.iter())
-                .zip(lat.iter())
-                .zip(self.spikes.iter_mut())
+                .zip(self.v_exc[..n].iter_mut())
+                .zip(drive[..n].iter())
+                .zip(lat[..n].iter())
+                .zip(self.spikes[..n].iter_mut())
             {
                 *vr *= self.alpha_ref;
                 *ve = self.alpha_ref * *ve + *d + *l;
@@ -297,10 +345,10 @@ impl SequencePredictionOrgan {
             .b_dec
             .iter()
             .enumerate()
-            .zip(self.w_dec.chunks(URCHIN_NEURONS))
+            .zip(self.w_dec.chunks(n))
         {
             let mut logit = b;
-            for (w, vi) in wrow.iter().zip(self.v_exc.iter()) {
+            for (w, vi) in wrow.iter().zip(self.v_exc[..n].iter()) {
                 logit += w * *vi;
             }
             if logit > best_logit {
@@ -309,16 +357,16 @@ impl SequencePredictionOrgan {
             }
         }
         let mut sum_exp = 0.0f32;
-        for (b, wrow) in self.b_dec.iter().zip(self.w_dec.chunks(URCHIN_NEURONS)) {
+        for (b, wrow) in self.b_dec.iter().zip(self.w_dec.chunks(n)) {
             let mut logit = *b;
-            for (w, vi) in wrow.iter().zip(self.v_exc.iter()) {
+            for (w, vi) in wrow.iter().zip(self.v_exc[..n].iter()) {
                 logit += w * *vi;
             }
             sum_exp += (logit - best_logit).exp();
         }
         let confidence = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
 
-        let spike_count = self.spikes.iter().map(|&s| s as u32).sum();
+        let spike_count = self.spikes[..n].iter().map(|&s| s as u32).sum();
 
         self.last_predicted = Some(best as u32);
         self.prev_v_exc = self.v_exc;
@@ -341,10 +389,17 @@ impl SequencePredictionOrgan {
     /// runtime state — the organ has changed shape or meaning.
     pub fn model_fingerprint(&self) -> u64 {
         let mut buf: Vec<u8> = Vec::new();
-        buf.extend_from_slice(&URCN1_MAGIC);
+        // 128-neuron organs keep the historical URCN1 fingerprint bytes
+        // bit-identical; 256-neuron (URCN2) organs hash under URCN2 magic.
+        let magic = if self.n_neurons == URCHIN_NEURONS {
+            URCN1_MAGIC
+        } else {
+            URCN2_MAGIC
+        };
+        buf.extend_from_slice(&magic);
         buf.extend_from_slice(&1u32.to_le_bytes()); // fingerprint version
         buf.extend_from_slice(&(self.vocab_size as u32).to_le_bytes());
-        buf.extend_from_slice(&(URCHIN_NEURONS as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.n_neurons as u32).to_le_bytes());
         buf.extend_from_slice(&(self.settle_steps as u32).to_le_bytes());
         buf.extend_from_slice(&self.alpha_exc.to_le_bytes());
         buf.extend_from_slice(&self.alpha_ref.to_le_bytes());
@@ -366,7 +421,14 @@ impl SequencePredictionOrgan {
     }
 
     /// Write the organ weights to `path` in the little-endian `URCN1` format.
+    /// (128-neuron organs only; use [`save_urcn2`](Self::save_urcn2) for 256.)
     pub fn save_urcn1(&self, path: &Path) -> io::Result<()> {
+        if self.n_neurons != URCHIN_NEURONS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "save_urcn1 requires a 128-neuron organ; use save_urcn2 for 256",
+            ));
+        }
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -397,21 +459,94 @@ impl SequencePredictionOrgan {
         file.flush()
     }
 
-    /// Load an organ from a `URCN1` file. Validates magic, neuron count and
-    /// buffer lengths; heap allocation happens only here (never in `step_token`).
+    /// Phase 17 Step 3B — write the organ weights in the `URCN2` format.
+    /// The layout mirrors `URCN1` exactly (same 36-byte `<8sIIIffff` header)
+    /// with [`URCN2_MAGIC`]; the stored `n_neurons` may be `128` or `256`.
+    pub fn save_urcn2(&self, path: &Path) -> io::Result<()> {
+        let n = self.n_neurons;
+        if n != URCHIN_NEURONS && n != URCHIN_NEURONS_V2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "URCN2 supports only 128 or 256 neurons",
+            ));
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        let mut buf: Vec<u8> = Vec::with_capacity(urcn_len(self.vocab_size, n));
+        buf.extend_from_slice(&URCN2_MAGIC);
+        buf.extend_from_slice(&(self.vocab_size as u32).to_le_bytes());
+        buf.extend_from_slice(&(n as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.settle_steps as u32).to_le_bytes());
+        buf.extend_from_slice(&self.alpha_exc.to_le_bytes());
+        buf.extend_from_slice(&self.alpha_ref.to_le_bytes());
+        buf.extend_from_slice(&self.v_th.to_le_bytes());
+        buf.extend_from_slice(&self.w_reset.to_le_bytes());
+        for x in self.w_lat.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in self.embed.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in self.w_dec.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in self.b_dec.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        file.write_all(&buf)?;
+        file.flush()
+    }
+
+    /// Load an organ from a `URCN1` file (128 neurons only). Validates magic,
+    /// neuron count and buffer lengths; heap allocation happens only here
+    /// (never in `step_token`).
     pub fn load_urcn1(path: &Path) -> io::Result<Self> {
+        Self::load_internal(path, false)
+    }
+
+    /// Phase 17 Step 3B — load an organ from a `URCN2` file (`n_neurons` in
+    /// `{128, 256}`).
+    pub fn load_urcn2(path: &Path) -> io::Result<Self> {
+        Self::load_internal(path, true)
+    }
+
+    /// Phase 17 Step 3B — load either `URCN1` (128 neurons) or `URCN2`
+    /// (128 or 256 neurons), dispatching on the 8-byte magic header.
+    pub fn load_urcn_auto(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        match magic {
+            URCN1_MAGIC => Self::load_internal(path, false),
+            URCN2_MAGIC => Self::load_internal(path, true),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad URCN magic: {other:02x?}"),
+            )),
+        }
+    }
+
+    /// Shared loader for both weight formats. `allow_urcn2` gates the `URCN2`
+    /// magic and the 256-neuron count; `URCN1` files always load as 128.
+    fn load_internal(path: &Path, allow_urcn2: bool) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
 
-        if buf.len() < URCN1_HEADER_LEN || buf[..URCN1_MAGIC.len()] != URCN1_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad URCN1 magic"));
+        let magic_ok = buf.len() >= URCN1_MAGIC.len()
+            && (buf[..URCN1_MAGIC.len()] == URCN1_MAGIC
+                || (allow_urcn2 && buf[..URCN1_MAGIC.len()] == URCN2_MAGIC));
+        if buf.len() < URCN1_HEADER_LEN || !magic_ok {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad URCN magic"));
         }
         // Read cursor starts right after the validated magic header.
         let mut o = URCN1_MAGIC.len();
         let read_u32 = |o: &mut usize| -> io::Result<u32> {
             if *o + 4 > buf.len() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated URCN1"));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated URCN"));
             }
             let mut b = [0u8; 4];
             b.copy_from_slice(&buf[*o..*o + 4]);
@@ -422,10 +557,10 @@ impl SequencePredictionOrgan {
         let vocab_size = read_u32(&mut o)? as usize;
         let n_neurons = read_u32(&mut o)? as usize;
         let settle_steps = read_u32(&mut o)? as usize;
-        if n_neurons != URCHIN_NEURONS {
+        if n_neurons != URCHIN_NEURONS && !(allow_urcn2 && n_neurons == URCHIN_NEURONS_V2) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "URCN1 neuron count mismatch",
+                "URCN neuron count mismatch",
             ));
         }
         if vocab_size == 0 {
@@ -436,10 +571,10 @@ impl SequencePredictionOrgan {
         let v_th = read_f32(&mut o)?;
         let w_reset = read_f32(&mut o)?;
 
-        if buf.len() < urcn1_len(vocab_size) {
+        if buf.len() < urcn_len(vocab_size, n_neurons) {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "truncated URCN1 weight block",
+                "truncated URCN weight block",
             ));
         }
         let read_f32_slice = |o: &mut usize, n: usize| -> io::Result<Vec<f32>> {
@@ -449,16 +584,20 @@ impl SequencePredictionOrgan {
             }
             Ok(out)
         };
-        let mut w_lat = [0.0f32; URCHIN_NEURONS * URCHIN_NEURONS];
-        for x in w_lat.iter_mut() {
-            *x = read_f32(&mut o)?;
-        }
-        let embed = read_f32_slice(&mut o, vocab_size * URCHIN_NEURONS)?;
-        let w_dec = read_f32_slice(&mut o, vocab_size * URCHIN_NEURONS)?;
+        let w_lat = read_f32_slice(&mut o, n_neurons * n_neurons)?;
+        let embed = read_f32_slice(&mut o, vocab_size * n_neurons)?;
+        let w_dec = read_f32_slice(&mut o, vocab_size * n_neurons)?;
         let b_dec = read_f32_slice(&mut o, vocab_size)?;
+        let n_excitatory = if n_neurons == URCHIN_NEURONS {
+            URCHIN_EXCITATORY
+        } else {
+            URCHIN_EXCITATORY_V2
+        };
 
         Ok(Self {
             vocab_size,
+            n_neurons,
+            n_excitatory,
             embed,
             w_lat,
             w_dec,
@@ -468,18 +607,20 @@ impl SequencePredictionOrgan {
             v_th,
             w_reset,
             settle_steps: if settle_steps == 0 { URCHIN_SETTLE_STEPS } else { settle_steps },
-            v_exc: [0.0; URCHIN_NEURONS],
-            v_res: [0.0; URCHIN_NEURONS],
-            spikes: [0; URCHIN_NEURONS],
+            v_exc: [0.0; URCHIN_MAX_NEURONS],
+            v_res: [0.0; URCHIN_MAX_NEURONS],
+            spikes: [0; URCHIN_MAX_NEURONS],
             last_predicted: None,
-            prev_v_exc: [0.0; URCHIN_NEURONS],
+            prev_v_exc: [0.0; URCHIN_MAX_NEURONS],
             has_prev: false,
             prev_max_logit: 0.0,
             prev_sum_exp: 0.0,
         })
     }
 
-    /// Fixed byte size of [`Self::encode_runtime_state`] output (~1.7 KiB).
+    /// Fixed byte size of [`Self::encode_runtime_state`] for a 128-neuron
+    /// organ (~1.7 KiB). Historical constant; use
+    /// [`Self::runtime_state_bytes`] for the organ's actual size.
     pub const RUNTIME_STATE_BYTES: usize =
         URCHIN_NEURONS * 4 // v_exc
         + URCHIN_NEURONS * 4 // v_res
@@ -490,16 +631,39 @@ impl SequencePredictionOrgan {
         + 4 // prev_max_logit
         + 4; // prev_sum_exp
 
+    /// Phase 17 Step 3B — fixed byte size of the 256-neuron runtime state.
+    pub const RUNTIME_STATE_BYTES_V2: usize =
+        URCHIN_NEURONS_V2 * 4 // v_exc
+        + URCHIN_NEURONS_V2 * 4 // v_res
+        + URCHIN_NEURONS_V2 // spikes
+        + 1 + 4 // last_predicted (tag + u32)
+        + URCHIN_NEURONS_V2 * 4 // prev_v_exc
+        + 1 // has_prev
+        + 4 // prev_max_logit
+        + 4; // prev_sum_exp
+
+    /// Runtime-state byte size for THIS organ's neuron count.
+    pub fn runtime_state_bytes(&self) -> usize {
+        if self.n_neurons == URCHIN_NEURONS_V2 {
+            Self::RUNTIME_STATE_BYTES_V2
+        } else {
+            Self::RUNTIME_STATE_BYTES
+        }
+    }
+
     /// Cold-path serialization of runtime membrane/softmax state for `KRTLCHK4`
-    /// checkpoints (strictly separate from `URCN1` weight files).
+    /// checkpoints (strictly separate from `URCN1` weight files). Only the
+    /// live `..n_neurons` slice is written, so 128-neuron output stays
+    /// bit-identical to the historical encoding.
     pub fn encode_runtime_state(&self, out: &mut Vec<u8>) {
-        for &v in self.v_exc.iter() {
+        let n = self.n_neurons;
+        for &v in self.v_exc[..n].iter() {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        for &v in self.v_res.iter() {
+        for &v in self.v_res[..n].iter() {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        out.extend_from_slice(&self.spikes);
+        out.extend_from_slice(&self.spikes[..n]);
         match self.last_predicted {
             Some(t) => {
                 out.push(1);
@@ -510,7 +674,7 @@ impl SequencePredictionOrgan {
                 out.extend_from_slice(&0u32.to_le_bytes());
             }
         }
-        for &v in self.prev_v_exc.iter() {
+        for &v in self.prev_v_exc[..n].iter() {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.push(u8::from(self.has_prev));
@@ -525,25 +689,26 @@ impl SequencePredictionOrgan {
         bytes: &[u8],
         cursor: &mut usize,
     ) -> Result<(), &'static str> {
-        if *cursor + Self::RUNTIME_STATE_BYTES > bytes.len() {
+        let n = self.n_neurons;
+        if *cursor + self.runtime_state_bytes() > bytes.len() {
             return Err("truncated");
         }
-        for v in self.v_exc.iter_mut() {
+        for v in self.v_exc[..n].iter_mut() {
             *v = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
             *cursor += 4;
         }
-        for v in self.v_res.iter_mut() {
+        for v in self.v_res[..n].iter_mut() {
             *v = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
             *cursor += 4;
         }
-        self.spikes.copy_from_slice(&bytes[*cursor..*cursor + URCHIN_NEURONS]);
-        *cursor += URCHIN_NEURONS;
+        self.spikes[..n].copy_from_slice(&bytes[*cursor..*cursor + n]);
+        *cursor += n;
         let tag = bytes[*cursor];
         *cursor += 1;
         let val = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
         *cursor += 4;
         self.last_predicted = if tag != 0 { Some(val) } else { None };
-        for v in self.prev_v_exc.iter_mut() {
+        for v in self.prev_v_exc[..n].iter_mut() {
             *v = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
             *cursor += 4;
         }
@@ -553,13 +718,23 @@ impl SequencePredictionOrgan {
         *cursor += 4;
         self.prev_sum_exp = f32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
         *cursor += 4;
+        // Zero-fill the inactive tail so stack buffers never carry stale data.
+        self.v_exc[n..].fill(0.0);
+        self.v_res[n..].fill(0.0);
+        self.spikes[n..].fill(0);
+        self.prev_v_exc[n..].fill(0.0);
         Ok(())
     }
 }
 
-/// Expected `URCN1` file size for a given vocabulary.
+/// Expected `URCN1` file size for a given vocabulary (128 neurons).
 fn urcn1_len(vocab_size: usize) -> usize {
-    URCN1_HEADER_LEN + (URCHIN_NEURONS * URCHIN_NEURONS + vocab_size * URCHIN_NEURONS * 2 + vocab_size) * 4
+    urcn_len(vocab_size, URCHIN_NEURONS)
+}
+
+/// Expected `URCN1`/`URCN2` file size for a given vocabulary and neuron count.
+fn urcn_len(vocab_size: usize, n_neurons: usize) -> usize {
+    URCN1_HEADER_LEN + (n_neurons * n_neurons + vocab_size * n_neurons * 2 + vocab_size) * 4
 }
 
 /// Softplus `ln(1 + exp(x))` centered so that `softplus_centered(0) = 0`,
@@ -757,6 +932,105 @@ mod tests {
             assert_eq!(pa.confidence.to_bits(), pb.confidence.to_bits());
             assert_eq!(pa.prediction_error.to_bits(), pb.prediction_error.to_bits());
             assert_eq!(pa.spike_count, pb.spike_count);
+        }
+    }
+
+    #[test]
+    fn urcn2_256_roundtrip_dale_law_and_auto_loader() {
+        let path = std::env::temp_dir().join("urcn2_256_roundtrip_test.bin");
+        let organ = SequencePredictionOrgan::new_small_deterministic_with_neurons(
+            64,
+            URCHIN_NEURONS_V2,
+            0xC0FFEE,
+        );
+        assert_eq!(organ.n_neurons, URCHIN_NEURONS_V2);
+        assert_eq!(organ.n_excitatory, URCHIN_EXCITATORY_V2);
+        organ.save_urcn2(&path).expect("save URCN2");
+
+        // File header must carry the URCN2 magic and the 256-neuron count.
+        let bytes = std::fs::read(&path).expect("read URCN2 file");
+        assert_eq!(&bytes[0..8], &URCN2_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize,
+            URCHIN_NEURONS_V2
+        );
+        assert_eq!(bytes.len(), urcn_len(64, URCHIN_NEURONS_V2));
+
+        // save_urcn1 must refuse a 256-neuron organ.
+        let bad_path = std::env::temp_dir().join("urcn2_256_refuse.bin");
+        assert!(organ.save_urcn1(&bad_path).is_err());
+
+        let loaded = SequencePredictionOrgan::load_urcn2(&path).expect("load URCN2");
+        assert_eq!(loaded.n_neurons, URCHIN_NEURONS_V2);
+        assert_eq!(loaded.w_lat, organ.w_lat);
+        assert_eq!(loaded.embed, organ.embed);
+        assert_eq!(loaded.w_dec, organ.w_dec);
+        assert_eq!(loaded.b_dec, organ.b_dec);
+
+        // Auto loader dispatches on the magic; URCN1 loader must refuse URCN2.
+        let auto = SequencePredictionOrgan::load_urcn_auto(&path).expect("load URCN2 via auto");
+        assert_eq!(auto.n_neurons, URCHIN_NEURONS_V2);
+        assert!(SequencePredictionOrgan::load_urcn1(&path).is_err());
+
+        // Dale's Law: columns 0..205 >= 0, columns 205..256 <= 0.
+        let n = organ.n_neurons;
+        let n_exc = organ.n_excitatory;
+        for j in 0..n {
+            for i in 0..n {
+                let w = organ.w_lat[j * n + i];
+                if j < n_exc {
+                    assert!(w >= 0.0, "excitatory column {j} row {i} negative: {w}");
+                } else {
+                    assert!(w <= 0.0, "inhibitory column {j} row {i} positive: {w}");
+                }
+            }
+        }
+
+        // Bit-exact inference on a fixed token sequence from a clean state.
+        let seq = [3u32, 17, 1, 63, 8, 8, 40, 2];
+        let mut a = SequencePredictionOrgan::new_small_deterministic_with_neurons(
+            64,
+            URCHIN_NEURONS_V2,
+            0xC0FFEE,
+        );
+        let mut b = SequencePredictionOrgan::load_urcn2(&path).expect("reload");
+        for &t in seq.iter() {
+            let pa = a.step_token(t);
+            let pb = b.step_token(t);
+            assert_eq!(pa.predicted_token, pb.predicted_token);
+            assert_eq!(pa.confidence.to_bits(), pb.confidence.to_bits());
+            assert_eq!(pa.spike_count, pb.spike_count);
+            assert_eq!(pa.prediction_error.to_bits(), pb.prediction_error.to_bits());
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn urcn2_256_step_token_meets_sub_500us_cpu_budget() {
+        // 256 neurons at vocab_size = 256 must meet the < 500 us/token p99
+        // budget in release builds; debug builds get a relaxed bound.
+        let mut organ = SequencePredictionOrgan::new_small_deterministic_with_neurons(
+            URCHIN_NEURONS_V2,
+            URCHIN_NEURONS_V2,
+            0xB16B00B5,
+        );
+        let seq: Vec<u32> = (0..256u32).map(|i| (i * 13 + 5) % 256).collect();
+        let mut durations = Vec::with_capacity(256);
+        for _ in 0..4 {
+            organ.reset_state();
+            for &t in seq.iter() {
+                let start = std::time::Instant::now();
+                let _ = organ.step_token(t);
+                durations.push(start.elapsed().as_micros() as f64);
+            }
+        }
+        durations.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p99 = durations[(durations.len() as f64 * 0.99) as usize];
+        if cfg!(debug_assertions) {
+            assert!(p99 < 5_000.0, "debug p99 step latency {p99} us exceeds 5_000 us budget");
+        } else {
+            assert!(p99 < 500.0, "p99 step latency {p99} us exceeds 500 us budget");
         }
     }
 }
