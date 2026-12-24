@@ -1,0 +1,447 @@
+//! Zero-heap maximum-capacity `WorldModel` (Phase 18 Step 2B).
+//!
+//! Predicts the **next event** instead of passively recording the world:
+//!
+//! - `WM_LATENT_DIM = 512` latent state vector `z_t ∈ R^512`
+//! - `WM_EVENT_DIM = 256` event representation `o_t ∈ R^256`
+//! - `WM_ACTION_DIM = 64` action representation `a_t ∈ R^64`
+//! - Deterministic transition `h_t = tanh(U_z (V_z z_t) + W_o o_t + W_a a_t + b_z)`
+//!   with gated latent update `z_{t+1} = (1 − α) z_t + α h_t`, `α = 0.35`
+//! - Next-event readout `ô_{t+1} = W_out z_{t+1} + b_out` and prediction
+//!   error `e_t = o_{t+1} − ô_{t+1}` with `MSE = (1/256) Σ e_t[i]²`
+//! - Online (clipped) readout update plus a pure-Rust little-endian binary
+//!   codec (`encode_binary` / `decode_binary`)
+//!
+//! **Zero-heap hot loop.** Every weight matrix (`v_z: 64×512`, `u_z: 512×64`,
+//! `w_o: 512×256`, `w_a: 512×64`, `w_out: 256×512`, ~1.4 MiB total) is
+//! preallocated once inside [`WorldModel::new`]; `step_and_predict` and
+//! `observe_next_and_update` perform zero heap allocations. The rank-`64`
+//! factorized transition keeps the working set L2/L3-cache friendly.
+//!
+//! Dependencies: `std` + `rand_chacha` only (no new crates, 0 MB VRAM,
+//! no `SELF_*` labels).
+
+use rand_chacha::rand_core::{RngCore, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+/// Latent state dimension `z_t ∈ R^512`.
+pub const WM_LATENT_DIM: usize = 512;
+/// Event representation dimension `o_t ∈ R^256`.
+pub const WM_EVENT_DIM: usize = 256;
+/// Action representation dimension `a_t ∈ R^64`.
+pub const WM_ACTION_DIM: usize = 64;
+/// Rank of the factorized transition matrices (`V_z`, `U_z`).
+pub const WM_RANK: usize = 64;
+
+/// Gated latent-update mixing coefficient: `z_{t+1} = (1 − α) z_t + α h_t`.
+const WM_GATE_ALPHA: f32 = 0.35;
+/// Little-endian binary codec magic header.
+const WM_BINARY_MAGIC: &[u8; 8] = b"KRTLWM01";
+/// Total floats serialized by [`WorldModel::encode_binary`].
+const WM_ENCODED_FLOATS: usize = WM_LATENT_DIM // z
+    + WM_LATENT_DIM // b_z
+    + WM_RANK * WM_LATENT_DIM // v_z
+    + WM_LATENT_DIM * WM_RANK // u_z
+    + WM_LATENT_DIM * WM_EVENT_DIM // w_o
+    + WM_LATENT_DIM * WM_ACTION_DIM // w_a
+    + WM_EVENT_DIM * WM_LATENT_DIM // w_out
+    + WM_EVENT_DIM; // b_out
+
+/// Prediction-error report returned by [`WorldModel::observe_next_and_update`].
+#[derive(Debug, Clone, Copy)]
+pub struct WorldModelError {
+    /// Mean squared error `(1/256) Σ e_t[i]²` over the event dimension.
+    pub mse: f32,
+    /// Euclidean norm `‖e_t‖₂` of the residual.
+    pub l2_norm: f32,
+    /// Per-dimension residual `e_t = o_{t+1} − ô_{t+1}`.
+    pub residual: [f32; WM_EVENT_DIM],
+}
+
+/// Maximum-capacity zero-heap world model with deterministic transition,
+/// next-event readout, online readout updates and a binary codec.
+pub struct WorldModel {
+    /// Current latent state `z_t`.
+    z: [f32; WM_LATENT_DIM],
+    /// Rank projection `V_z: 64×512` (row-major).
+    v_z: Box<[f32; WM_RANK * WM_LATENT_DIM]>,
+    /// Rank lift `U_z: 512×64` (row-major).
+    u_z: Box<[f32; WM_LATENT_DIM * WM_RANK]>,
+    /// Event input `W_o: 512×256` (row-major).
+    w_o: Box<[f32; WM_LATENT_DIM * WM_EVENT_DIM]>,
+    /// Action input `W_a: 512×64` (row-major).
+    w_a: Box<[f32; WM_LATENT_DIM * WM_ACTION_DIM]>,
+    /// Next-event readout `W_out: 256×512` (row-major).
+    w_out: Box<[f32; WM_EVENT_DIM * WM_LATENT_DIM]>,
+    /// Transition bias `b_z`.
+    b_z: [f32; WM_LATENT_DIM],
+    /// Readout bias `b_out`.
+    b_out: [f32; WM_EVENT_DIM],
+    /// Scratch buffer for the rank projection `V_z z_t`.
+    rank_scratch: [f32; WM_RANK],
+    /// Scratch buffer for the hidden state `h_t`.
+    hidden_scratch: [f32; WM_LATENT_DIM],
+    /// Prediction produced by the most recent [`WorldModel::step_and_predict`].
+    last_pred: [f32; WM_EVENT_DIM],
+    /// Deterministic PRNG, used only during construction.
+    rng: ChaCha8Rng,
+}
+
+/// Fill `dst` with deterministic uniforms in `[-scale, +scale]`.
+fn fill_uniform(rng: &mut ChaCha8Rng, dst: &mut [f32], scale: f32) {
+    for slot in dst.iter_mut() {
+        *slot = ((rng.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0) * scale;
+    }
+}
+
+/// Deserialize `n` little-endian `f32`s starting at `*off`, advancing `*off`.
+fn take_floats(bytes: &[u8], off: &mut usize, n: usize) -> Result<Vec<f32>, String> {
+    let end = match off.checked_add(n * 4) {
+        Some(e) if e <= bytes.len() => e,
+        _ => return Err(format!("truncated buffer: need {} bytes at offset {}", n * 4, *off)),
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(&bytes[*off + i * 4..*off + i * 4 + 4]);
+        out.push(f32::from_le_bytes(buf));
+    }
+    *off = end;
+    Ok(out)
+}
+
+impl WorldModel {
+    /// Construct the model with one-time preallocation (~1.4 MiB of weights)
+    /// and deterministic Xavier-style uniform initialization from `seed`.
+    pub fn new(seed: u64) -> Self {
+        let rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut wm = Self {
+            z: [0.0; WM_LATENT_DIM],
+            v_z: Box::new([0.0; WM_RANK * WM_LATENT_DIM]),
+            u_z: Box::new([0.0; WM_LATENT_DIM * WM_RANK]),
+            w_o: Box::new([0.0; WM_LATENT_DIM * WM_EVENT_DIM]),
+            w_a: Box::new([0.0; WM_LATENT_DIM * WM_ACTION_DIM]),
+            w_out: Box::new([0.0; WM_EVENT_DIM * WM_LATENT_DIM]),
+            b_z: [0.0; WM_LATENT_DIM],
+            b_out: [0.0; WM_EVENT_DIM],
+            rank_scratch: [0.0; WM_RANK],
+            hidden_scratch: [0.0; WM_LATENT_DIM],
+            last_pred: [0.0; WM_EVENT_DIM],
+            rng,
+        };
+        let scale_vz = 1.0 / (WM_LATENT_DIM as f32).sqrt();
+        let scale_uz = 1.0 / (WM_RANK as f32).sqrt();
+        let scale_wo = 1.0 / (WM_EVENT_DIM as f32).sqrt();
+        let scale_wa = 1.0 / (WM_ACTION_DIM as f32).sqrt();
+        let scale_wout = 1.0 / (WM_LATENT_DIM as f32).sqrt();
+        fill_uniform(&mut wm.rng, &mut wm.v_z[..], scale_vz);
+        fill_uniform(&mut wm.rng, &mut wm.u_z[..], scale_uz);
+        fill_uniform(&mut wm.rng, &mut wm.w_o[..], scale_wo);
+        fill_uniform(&mut wm.rng, &mut wm.w_a[..], scale_wa);
+        fill_uniform(&mut wm.rng, &mut wm.w_out[..], scale_wout);
+        wm
+    }
+
+    /// Deterministic transition + next-event prediction.
+    ///
+    /// `h_t = tanh(U_z (V_z z_t) + W_o o_t + W_a a_t + b_z)`, then the gated
+    /// latent update `z_{t+1} = (1 − α) z_t + α h_t` and the readout
+    /// `ô_{t+1} = W_out z_{t+1} + b_out`. Zero heap allocation.
+    pub fn step_and_predict(
+        &mut self,
+        obs: &[f32; WM_EVENT_DIM],
+        action: &[f32; WM_ACTION_DIM],
+    ) -> [f32; WM_EVENT_DIM] {
+        // Rank projection: r = V_z z_t.
+        for r in 0..WM_RANK {
+            let row = &self.v_z[r * WM_LATENT_DIM..(r + 1) * WM_LATENT_DIM];
+            let mut acc = 0.0f32;
+            for (i, &zv) in row.iter().enumerate() {
+                acc += zv * self.z[i];
+            }
+            self.rank_scratch[r] = acc;
+        }
+        // Hidden state: h_t = tanh(U_z r + W_o o_t + W_a a_t + b_z).
+        for i in 0..WM_LATENT_DIM {
+            let mut acc = self.b_z[i];
+            let row_u = &self.u_z[i * WM_RANK..(i + 1) * WM_RANK];
+            for (j, &uv) in row_u.iter().enumerate() {
+                acc += uv * self.rank_scratch[j];
+            }
+            let row_o = &self.w_o[i * WM_EVENT_DIM..(i + 1) * WM_EVENT_DIM];
+            for (j, &wv) in row_o.iter().enumerate() {
+                acc += wv * obs[j];
+            }
+            let row_a = &self.w_a[i * WM_ACTION_DIM..(i + 1) * WM_ACTION_DIM];
+            for (j, &wv) in row_a.iter().enumerate() {
+                acc += wv * action[j];
+            }
+            self.hidden_scratch[i] = acc.tanh();
+        }
+        // Gated latent update: z_{t+1} = (1 − α) z_t + α h_t.
+        for i in 0..WM_LATENT_DIM {
+            self.z[i] = (1.0 - WM_GATE_ALPHA) * self.z[i] + WM_GATE_ALPHA * self.hidden_scratch[i];
+        }
+        // Next-event readout: ô_{t+1} = W_out z_{t+1} + b_out.
+        let mut pred = [0.0f32; WM_EVENT_DIM];
+        for i in 0..WM_EVENT_DIM {
+            let mut acc = self.b_out[i];
+            let row = &self.w_out[i * WM_LATENT_DIM..(i + 1) * WM_LATENT_DIM];
+            for (j, &wv) in row.iter().enumerate() {
+                acc += wv * self.z[j];
+            }
+            pred[i] = acc;
+        }
+        self.last_pred = pred;
+        pred
+    }
+
+    /// Score the prediction of the previous [`WorldModel::step_and_predict`]
+    /// call against the actually observed next event and apply the online
+    /// (clipped) readout update
+    /// `W_out[i][j] += lr · clamp(e_t[i], −2, 2) · z_t[j]`, clamped to `[-4, 4]`.
+    /// Zero heap allocation.
+    pub fn observe_next_and_update(
+        &mut self,
+        actual_next: &[f32; WM_EVENT_DIM],
+        lr: f32,
+    ) -> WorldModelError {
+        let mut residual = [0.0f32; WM_EVENT_DIM];
+        let mut sq_sum = 0.0f32;
+        for i in 0..WM_EVENT_DIM {
+            let e = actual_next[i] - self.last_pred[i];
+            residual[i] = e;
+            sq_sum += e * e;
+        }
+        // Online readout update (clipped).
+        for i in 0..WM_EVENT_DIM {
+            let gain = lr * residual[i].clamp(-2.0, 2.0);
+            let row = &mut self.w_out[i * WM_LATENT_DIM..(i + 1) * WM_LATENT_DIM];
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot = (*slot + gain * self.z[j]).clamp(-4.0, 4.0);
+            }
+        }
+        WorldModelError {
+            mse: sq_sum / WM_EVENT_DIM as f32,
+            l2_norm: sq_sum.sqrt(),
+            residual,
+        }
+    }
+
+    /// Current latent state `z_t` (read-only view).
+    pub fn latent_state(&self) -> &[f32; WM_LATENT_DIM] {
+        &self.z
+    }
+
+    /// Persistence-forecast baseline MSE: predicting `next = prev`.
+    pub fn persistence_mse(prev: &[f32; WM_EVENT_DIM], next: &[f32; WM_EVENT_DIM]) -> f32 {
+        let mut acc = 0.0f32;
+        for i in 0..WM_EVENT_DIM {
+            let d = next[i] - prev[i];
+            acc += d * d;
+        }
+        acc / WM_EVENT_DIM as f32
+    }
+
+    /// Load distilled readout parameters (`w_out` flat `256×512`, then
+    /// `b_out`). Returns `false` on shape mismatch; `true` on success.
+    pub fn load_distilled_params(&mut self, w_out: &[f32], b_out: &[f32]) -> bool {
+        if w_out.len() != WM_EVENT_DIM * WM_LATENT_DIM || b_out.len() != WM_EVENT_DIM {
+            return false;
+        }
+        self.w_out.copy_from_slice(w_out);
+        self.b_out.copy_from_slice(b_out);
+        true
+    }
+
+    /// Serialize the full model state to a little-endian binary buffer
+    /// (magic `KRTLWM01` header + fixed-order floats).
+    pub fn encode_binary(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(WM_BINARY_MAGIC.len() + WM_ENCODED_FLOATS * 4);
+        buf.extend_from_slice(WM_BINARY_MAGIC);
+        let chunks: [&[f32]; 8] = [
+            &self.z,
+            &self.b_z,
+            &self.v_z[..],
+            &self.u_z[..],
+            &self.w_o[..],
+            &self.w_a[..],
+            &self.w_out[..],
+            &self.b_out,
+        ];
+        for chunk in chunks {
+            for &v in chunk {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    /// Deserialize a buffer produced by [`WorldModel::encode_binary`].
+    /// Returns `Err` on a bad magic header or a truncated/oversized buffer.
+    pub fn decode_binary(bytes: &[u8]) -> Result<WorldModel, String> {
+        if bytes.len() < WM_BINARY_MAGIC.len() || &bytes[..WM_BINARY_MAGIC.len()] != WM_BINARY_MAGIC
+        {
+            return Err("invalid WorldModel binary magic header".to_string());
+        }
+        if bytes.len() != WM_BINARY_MAGIC.len() + WM_ENCODED_FLOATS * 4 {
+            return Err(format!(
+                "unexpected WorldModel buffer length: expected {}, got {}",
+                WM_BINARY_MAGIC.len() + WM_ENCODED_FLOATS * 4,
+                bytes.len()
+            ));
+        }
+        let mut off = WM_BINARY_MAGIC.len();
+        let z = take_floats(bytes, &mut off, WM_LATENT_DIM)?;
+        let b_z = take_floats(bytes, &mut off, WM_LATENT_DIM)?;
+        let v_z = take_floats(bytes, &mut off, WM_RANK * WM_LATENT_DIM)?;
+        let u_z = take_floats(bytes, &mut off, WM_LATENT_DIM * WM_RANK)?;
+        let w_o = take_floats(bytes, &mut off, WM_LATENT_DIM * WM_EVENT_DIM)?;
+        let w_a = take_floats(bytes, &mut off, WM_LATENT_DIM * WM_ACTION_DIM)?;
+        let w_out = take_floats(bytes, &mut off, WM_EVENT_DIM * WM_LATENT_DIM)?;
+        let b_out = take_floats(bytes, &mut off, WM_EVENT_DIM)?;
+        Ok(WorldModel {
+            z: z.try_into().expect("z length validated by take_floats"),
+            b_z: b_z.try_into().expect("b_z length validated by take_floats"),
+            v_z: v_z
+                .into_boxed_slice()
+                .try_into()
+                .expect("v_z length validated by take_floats"),
+            u_z: u_z
+                .into_boxed_slice()
+                .try_into()
+                .expect("u_z length validated by take_floats"),
+            w_o: w_o
+                .into_boxed_slice()
+                .try_into()
+                .expect("w_o length validated by take_floats"),
+            w_a: w_a
+                .into_boxed_slice()
+                .try_into()
+                .expect("w_a length validated by take_floats"),
+            w_out: w_out
+                .into_boxed_slice()
+                .try_into()
+                .expect("w_out length validated by take_floats"),
+            b_out: b_out
+                .try_into()
+                .expect("b_out length validated by take_floats"),
+            rank_scratch: [0.0; WM_RANK],
+            hidden_scratch: [0.0; WM_LATENT_DIM],
+            last_pred: [0.0; WM_EVENT_DIM],
+            rng: ChaCha8Rng::seed_from_u64(0),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic 4-state 256D periodic event sequence: state `k` has a
+    /// `1.0` at every index `i` with `i % 4 == k`.
+    fn periodic_states() -> [[f32; WM_EVENT_DIM]; 4] {
+        let mut states = [[0.0f32; WM_EVENT_DIM]; 4];
+        for (k, state) in states.iter_mut().enumerate() {
+            for (i, slot) in state.iter_mut().enumerate() {
+                if i % 4 == k {
+                    *slot = 1.0;
+                }
+            }
+        }
+        states
+    }
+
+    /// One-hot action identifying the current state index.
+    fn periodic_action(k: usize) -> [f32; WM_ACTION_DIM] {
+        let mut a = [0.0f32; WM_ACTION_DIM];
+        a[k] = 1.0;
+        a
+    }
+
+    #[test]
+    fn world_model_512d_beats_persistence_baseline_on_periodic_sequence() {
+        let states = periodic_states();
+        let mut wm = WorldModel::new(0x182B);
+        let lr = 0.1f32;
+        // 250 online-learning steps over the 4-state periodic sequence.
+        for step in 0..250 {
+            let k = step % 4;
+            wm.step_and_predict(&states[k], &periodic_action(k));
+            wm.observe_next_and_update(&states[(k + 1) % 4], lr);
+        }
+        // Evaluation: two full cycles without updates; score the second cycle.
+        let mut model_sq = 0.0f32;
+        for cycle in 0..2 {
+            for k in 0..4 {
+                let pred = wm.step_and_predict(&states[k], &periodic_action(k));
+                if cycle == 1 {
+                    let next = &states[(k + 1) % 4];
+                    for i in 0..WM_EVENT_DIM {
+                        let d = next[i] - pred[i];
+                        model_sq += d * d;
+                    }
+                }
+            }
+        }
+        let model_mse = model_sq / (4 * WM_EVENT_DIM) as f32;
+        let persistence = WorldModel::persistence_mse(&states[3], &states[0]);
+        println!("model_mse={model_mse:.6} persistence_mse={persistence:.6}");
+        assert!(
+            model_mse < persistence * 0.70,
+            "WorldModel MSE {model_mse:.6} must beat persistence baseline \
+             {persistence:.6} by at least 30% (KCC-GATE-2 targets >= 15%)"
+        );
+    }
+
+    #[test]
+    fn world_model_prediction_error_spikes_on_unexpected_transition() {
+        let states = periodic_states();
+        let mut wm = WorldModel::new(7);
+        for step in 0..200 {
+            let k = step % 4;
+            wm.step_and_predict(&states[k], &periodic_action(k));
+            wm.observe_next_and_update(&states[(k + 1) % 4], 0.1);
+        }
+        // Baseline: error on the *expected* next event (no weight update).
+        let k = 200 % 4;
+        wm.step_and_predict(&states[k], &periodic_action(k));
+        let baseline = wm.observe_next_and_update(&states[(k + 1) % 4], 0.0);
+        // Unexpected event: high-amplitude alternating burst, far off-manifold.
+        let mut surprise = [0.0f32; WM_EVENT_DIM];
+        for (i, slot) in surprise.iter_mut().enumerate() {
+            *slot = if i % 2 == 0 { 5.0 } else { -5.0 };
+        }
+        let spike = wm.observe_next_and_update(&surprise, 0.0);
+        println!("baseline_mse={:.6} spike_mse={:.6}", baseline.mse, spike.mse);
+        assert!(
+            spike.mse >= 3.0 * baseline.mse,
+            "prediction error must spike >= 3x on unexpected transition \
+             (baseline {:?}, spike {:?})",
+            baseline.mse,
+            spike.mse
+        );
+    }
+
+    #[test]
+    fn world_model_binary_roundtrip_bit_exact() {
+        let states = periodic_states();
+        let mut wm = WorldModel::new(99);
+        for step in 0..40 {
+            let k = step % 4;
+            wm.step_and_predict(&states[k], &periodic_action(k));
+            wm.observe_next_and_update(&states[(k + 1) % 4], 0.05);
+        }
+        let bytes = wm.encode_binary();
+        let mut decoded = WorldModel::decode_binary(&bytes).expect("full buffer must decode");
+        let obs = states[2];
+        let action = periodic_action(2);
+        let before = wm.step_and_predict(&obs, &action);
+        let after = decoded.step_and_predict(&obs, &action);
+        assert_eq!(before, after, "roundtrip prediction must be bit-exact");
+        assert!(
+            WorldModel::decode_binary(&bytes[..bytes.len() - 1]).is_err(),
+            "truncated buffer must fail to decode"
+        );
+    }
+}

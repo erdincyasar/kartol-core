@@ -62,6 +62,7 @@ pub use cognition::{
     CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS,
     SemanticProjector, EMBEDDING_DIM,
     SequencePrediction, SequencePredictionOrgan, URCHIN_NEURONS,
+    WorldModel, WorldModelError, WM_ACTION_DIM, WM_EVENT_DIM, WM_LATENT_DIM,
 };
 pub use bridge::{
     HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,
