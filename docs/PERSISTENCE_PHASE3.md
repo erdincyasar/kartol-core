@@ -126,3 +126,12 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
   - `2`: 256-nöronlu `URCN2` çalışma durumu (`SequencePredictionOrgan::RUNTIME_STATE_BYTES_V2`).
 - **Uyuşmazlık koruması:** Resume sırasında takılı organın nöron sayısı (`128` vs `256`) kayıtlı etiketle veya `urchin_fingerprint` ile uyuşmazsa çalışma durumu **çözülmez**, organ temiz sıfır durumunda bırakılır, `V5ResumeTargets.urchin_fingerprint_mismatch = true` işaretlenir ve bilişsel yapılar (`RuleTable`/`EpisodicBuffer`) bozulmadan korunur.
 - **Doğrulanmış test:** `krtlchk5_persists_urcn2_256_runtime_state_and_detects_neuron_mismatch` (`src/persistence/checkpoint.rs`), `tests/persistence_phase5.rs`.
+
+## Phase 18 Step 3A (Tamamlandı): Sinaps Kapasitesi Uyumluluğu
+
+`DEFAULT_SYNAPSE_CAPACITY` Phase 18 Step 3A ile `16_384` → `1_048_576`'a yükseltildi. `KRTLCHK1..5` checkpoint'lerinde slab verisi artık **değişmez binary layout** ile yazılmaya devam eder; uyumluluk yükleyicide `saved_slab_cap` üzerinden sağlanır:
+
+- **Kabul kuralı:** `saved_slab_cap <= slabs.capacity` olan tüm checkpoint'ler yüklenir. Prefixed (`[..saved_slab_cap]`) alanlar checkpoint'ten geri yüklenir, kuyruk yuvalar (`saved_slab_cap..capacity`) için `alive`, `weights`, `eligibility`, `metaplasticity`, `delays_us` ve `last_elig_us` sıfırlanır, ardından `rebuild_free_slots_and_count()` çağrılır. Yalnızca `saved_slab_cap > slabs.capacity` durumunda `CheckpointError::CapacityMismatch` döner.
+- **DMN uzunluk ofseti:** `dmn_len_off` artık kaydedilmiş `saved_slab_cap` üzerinden hesaplanır, böylece eski kapasiteli dosyaların uzunluk alanları doğru konumlanır.
+- **`last_elig_us`:** Lazy eligibility decay için yalnızca çalışma zamanı durumudur; `KRTLCHK1..5` binary layout'una **dâhil değildir** ve checkpoint'e yazılmaz/muhafaza edilmez. Yüklenen slablarda `last_elig_us` sıfırlanır (ilk erişimde doğal decay ile hesaplanır).
+- **Doğrulanmış test:** `legacy_16384_krtlchk5_loads_into_1048576_slabs` (`src/persistence/checkpoint.rs`) — 16_384 kapasiteli eski checkpoint, 1_048_576 kapasiteli yeni slab'a sorunsuz yüklenir (prefixed değerler korunur, kuyruk sıfırlanır, serbest liste yeniden kurulur); 4_096 kapasiteli daha dar bir slab'a yüklenmesi `CapacityMismatch` ile reddedilir.

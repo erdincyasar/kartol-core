@@ -813,7 +813,12 @@ fn load_v2_payload(
     }
     let saved_slab_cap =
         u64::from_le_bytes(payload[slab_cap_off..slab_cap_off + 8].try_into().unwrap()) as usize;
-    if saved_slab_cap != slabs.capacity {
+    // Phase 18 Step 3A: the saved slab capacity must FIT the allocator
+    // (`<=`), not match it exactly. A KRTLCHK1..5 checkpoint saved with the
+    // 16384-slot allocator loads into a 1048576-slot allocator (the tail
+    // stays dead and rebuild_free_slots_and_count reclaims it); only a
+    // saved capacity LARGER than the allocator's is a hard error.
+    if saved_slab_cap > slabs.capacity {
         return Err(CheckpointError::CapacityMismatch {
             expected: slabs.capacity,
             found: saved_slab_cap,
@@ -823,7 +828,10 @@ fn load_v2_payload(
     // The core payload length is deterministic given slab capacity and the
     // episodic length (both checksum-validated), so the cognitive section can
     // be located without decoding the core first.
-    let dmn_len_off = slab_cap_off + 8 + 6 * slabs.capacity * 4 + slabs.capacity + 8 * 4 + 4 + 8 + 3 * 8;
+    // Phase 18 Step 3A: the slab block occupies `saved_slab_cap` slots on
+    // disk, so the DMN length follows the SAVED capacity, not the local
+    // allocator's (which may be larger after the 1048576 scale-up).
+    let dmn_len_off = slab_cap_off + 8 + 6 * saved_slab_cap * 4 + saved_slab_cap + 8 * 4 + 4 + 8 + 3 * 8;
     if dmn_len_off + 8 > payload.len() {
         return Err(CheckpointError::Truncated);
     }
@@ -1095,20 +1103,36 @@ fn load_core_payload(
 
     // 2) Restore SynapseSlabAllocator
     let saved_slab_cap = cur.read_u64()? as usize;
-    if saved_slab_cap != slabs.capacity {
+    // Phase 18 Step 3A: `<=` compat — a smaller saved capacity (KRTLCHK1..5
+    // 16384-era checkpoints) loads into a larger (1048576) allocator. Only
+    // a saved capacity larger than the allocator is a hard error.
+    if saved_slab_cap > slabs.capacity {
         return Err(CheckpointError::CapacityMismatch {
             expected: slabs.capacity,
             found: saved_slab_cap,
         });
     }
-    cur.read_u32_slice(&mut slabs.sources)?;
-    cur.read_u32_slice(&mut slabs.targets)?;
-    cur.read_f32_slice(&mut slabs.weights)?;
-    cur.read_f32_slice(&mut slabs.eligibility)?;
-    cur.read_f32_slice(&mut slabs.metaplasticity)?;
-    cur.read_u32_slice(&mut slabs.delays_us)?;
-    for s in 0..slabs.capacity {
-        slabs.alive[s] = cur.read_u8()? != 0;
+    // Phase 18 Step 3A: read only the first `saved_slab_cap` elements — the
+    // on-disk arrays are sized by the SAVED capacity, never by the local
+    // allocator's (which may be the 1048576 default).
+    cur.read_u32_slice(&mut slabs.sources[..saved_slab_cap])?;
+    cur.read_u32_slice(&mut slabs.targets[..saved_slab_cap])?;
+    cur.read_f32_slice(&mut slabs.weights[..saved_slab_cap])?;
+    cur.read_f32_slice(&mut slabs.eligibility[..saved_slab_cap])?;
+    cur.read_f32_slice(&mut slabs.metaplasticity[..saved_slab_cap])?;
+    cur.read_u32_slice(&mut slabs.delays_us[..saved_slab_cap])?;
+    for slot in slabs.alive.iter_mut().take(saved_slab_cap) {
+        *slot = cur.read_u8()? != 0;
+    }
+    // Phase 18 Step 3A: zero the tail beyond the saved capacity (dead slots;
+    // last_elig_us is never persisted, so it stays zeroed by construction).
+    for s in saved_slab_cap..slabs.capacity {
+        slabs.alive[s] = false;
+        slabs.weights[s] = 0.0;
+        slabs.eligibility[s] = 0.0;
+        slabs.metaplasticity[s] = 0.0;
+        slabs.delays_us[s] = 0;
+        slabs.last_elig_us[s] = 0;
     }
     slabs.rebuild_free_slots_and_count();
 
@@ -2416,6 +2440,174 @@ mod tests {
         let pd = urchin_fresh.step_token(5);
         assert_eq!(pc.predicted_token, pd.predicted_token);
         assert_eq!(pc.confidence.to_bits(), pd.confidence.to_bits());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_16384_krtlchk5_loads_into_1048576_slabs() {
+        // Phase 18 Step 3A: a KRTLCHK1..5 checkpoint saved with the old
+        // 16384-slot allocator must load into a 1048576-slot allocator
+        // (saved_slab_cap <= capacity), with the tail zeroed and free slots
+        // rebuilt. The binary layout itself is untouched.
+        let path = std::env::temp_dir().join("kartol_ckpt_step3a_legacy16k.bin");
+        let t_us = 777_000u64;
+
+        let mut arena = NeuronArena::new(NEURON_CAPACITY);
+        let _ = arena.spawn_neuron(1, true, false);
+        let _ = arena.spawn_neuron(2, true, false);
+        let mut slabs = SynapseSlabAllocator::new(16_384);
+        // One synapse at slot 0: neuron 1 -> neuron 2, weight 0.42, delay 7.
+        let syn = slabs.add_synapse(1, 2, 0.42, 7).expect("slot 0");
+        assert_eq!(syn, 0);
+        slabs.eligibility[syn as usize] = 0.9;
+        slabs.last_elig_us[syn as usize] = t_us.saturating_sub(1000);
+        let bus = NeuromodulatorBus::default();
+        let dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let contingency = ContingencyTracker::new();
+        let lexicon = SensoryLexicon::new();
+        let chunker = FeatureChunker::new();
+        let rules = RuleTable::new();
+        let tags = SynapticTagRing::new();
+        let action_selection = ActionSelection::default();
+        let metacog = MetacognitiveMonitor::new();
+        let astro = AstrocyteGate::new();
+        let epistemic = EpistemicPredictionEngine::new(0);
+
+        save_checkpoint_v5_atomic(
+            &path,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_selection,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &DaemonContinuityState::default(),
+                urchin: None,
+            },
+            None,
+            None,
+        )
+        .expect("16384-slot save");
+
+        // --- Load into the 1048576-slot allocator (the Step 3A default). ---
+        let mut arena2 = NeuronArena::new(NEURON_CAPACITY);
+        let mut slabs2 = SynapseSlabAllocator::new(
+            crate::arena::synapse_slab::DEFAULT_SYNAPSE_CAPACITY,
+        );
+        let mut bus2 = NeuromodulatorBus::default();
+        let mut dmn2 = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let mut c2 = ContingencyTracker::new();
+        let mut l2 = SensoryLexicon::new();
+        let mut ch2 = FeatureChunker::new();
+        let mut r2 = RuleTable::new();
+        let mut t2 = SynapticTagRing::new();
+        let mut a2 = ActionSelection::default();
+        let mut m2 = MetacognitiveMonitor::new();
+        let mut as2 = AstrocyteGate::new();
+        let mut ep2 = EpistemicPredictionEngine::new(0);
+        let mut cont2 = DaemonContinuityState::default();
+        let mut targets = V5ResumeTargets::default();
+        let loaded_t = load_checkpoint_v5(
+            &path,
+            &mut arena2,
+            &mut slabs2,
+            &mut bus2,
+            &mut dmn2,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c2,
+                        lexicon: &mut l2,
+                        chunker: &mut ch2,
+                        rules: &mut r2,
+                        tags: &mut t2,
+                        action_selection: &mut a2,
+                    },
+                    metacog: &mut m2,
+                    astro: &mut as2,
+                    epistemic_engine: &mut ep2,
+                },
+                continuity: &mut cont2,
+                urchin: None,
+            },
+            &mut targets,
+        )
+        .expect("KRTLCHK5 legacy 16384 checkpoint must load into 1048576 slabs");
+        assert_eq!(loaded_t, t_us);
+        assert_eq!(slabs2.capacity, 1_048_576);
+        assert_eq!(slabs2.alive_count, 1);
+        // The surviving slot keeps its exact values; last_elig_us is never
+        // persisted, so it stays zeroed (lazy decay restarts from the first
+        // touch after resume).
+        assert_eq!(slabs2.sources[syn as usize], 1);
+        assert_eq!(slabs2.targets[syn as usize], 2);
+        assert_eq!(slabs2.weights[syn as usize].to_bits(), 0.42f32.to_bits());
+        assert_eq!(slabs2.eligibility[syn as usize].to_bits(), 0.9f32.to_bits());
+        assert_eq!(slabs2.delays_us[syn as usize], 7);
+        assert_eq!(slabs2.last_elig_us[syn as usize], 0);
+        // The whole tail beyond the saved capacity is dead and zeroed.
+        assert!(slabs2.alive[16_384..].iter().all(|&a| !a));
+        assert!(slabs2.weights[16_384..].iter().all(|&w| w == 0.0));
+        assert!(slabs2.eligibility[16_384..].iter().all(|&e| e == 0.0));
+        assert!(slabs2.last_elig_us.iter().all(|&v| v == 0));
+        // rebuild_free_slots_and_count reclaimed the tail: a fresh synapse
+        // allocates from the (now huge) free list without error.
+        assert!(slabs2.add_synapse(5, 6, 0.1, 0).is_some());
+
+        // --- A saved capacity LARGER than the allocator is still an error. ---
+        let mut small = SynapseSlabAllocator::new(4_096);
+        let mut c3 = ContingencyTracker::new();
+        let mut l3 = SensoryLexicon::new();
+        let mut ch3 = FeatureChunker::new();
+        let mut r3 = RuleTable::new();
+        let mut t3 = SynapticTagRing::new();
+        let mut a3 = ActionSelection::default();
+        let mut m3 = MetacognitiveMonitor::new();
+        let mut as3 = AstrocyteGate::new();
+        let mut ep3 = EpistemicPredictionEngine::new(0);
+        let mut cont3 = DaemonContinuityState::default();
+        let mut targets3 = V5ResumeTargets::default();
+        let err = load_checkpoint_v5(
+            &path,
+            &mut arena2,
+            &mut small,
+            &mut bus2,
+            &mut dmn2,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c3,
+                        lexicon: &mut l3,
+                        chunker: &mut ch3,
+                        rules: &mut r3,
+                        tags: &mut t3,
+                        action_selection: &mut a3,
+                    },
+                    metacog: &mut m3,
+                    astro: &mut as3,
+                    epistemic_engine: &mut ep3,
+                },
+                continuity: &mut cont3,
+                urchin: None,
+            },
+            &mut targets3,
+        )
+        .expect_err("4096 allocator must reject a 16384-cap checkpoint");
+        assert!(matches!(err, CheckpointError::CapacityMismatch { .. }));
 
         let _ = fs::remove_file(&path);
     }

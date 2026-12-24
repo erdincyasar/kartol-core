@@ -20,11 +20,27 @@ pub const SLAB_SIZE: usize = 32;
 /// Sentinel synapse id meaning "no synapse" (end of an adjacency chain).
 pub const SYNAPSE_NONE: u32 = u32::MAX;
 
-/// Default connectome capacity: 16 384 synapse slots (Phase 11 expanded
-/// connectome). Checkpoints record the slab capacity, so every site that
-/// loads a daemon/trainer checkpoint MUST construct with this exact value
-/// (`CheckpointError::CapacityMismatch` stays strictly enforced).
-pub const DEFAULT_SYNAPSE_CAPACITY: usize = 16_384;
+/// Default connectome capacity: 1 048 576 synapse slots (Phase 18 Step
+/// 3A) — sized so the full 65 536-neuron × ~16-synapse connectome fits
+/// without reallocation (~48 MiB of SoA arrays pre-allocated in `new`).
+/// Checkpoints record their own slab capacity; the loader accepts any
+/// allocator with `capacity >= saved_slab_cap` (legacy 16 384-slot
+/// KRTLCHK1..5 files load losslessly into a 1M allocator: saved prefix
+/// restored, tail zeroed). Only a SMALLER allocator is a
+/// `CheckpointError::CapacityMismatch`.
+pub const DEFAULT_SYNAPSE_CAPACITY: usize = 1_048_576;
+
+/// Phase 18 Step 3A: default eligibility decay time constant τ_e (ms).
+/// The three-factor eligibility trace decays as
+/// `e(t) = e(last) · exp(−Δt_ms / τ_e)`; 15 s bridges typical reward
+/// delays without holding stale credit forever.
+pub const DEFAULT_TAU_E_MS: f32 = 15_000.0;
+
+/// τ_e clamp bounds (ms): below 5 000 the trace is too short to bridge
+/// delayed reward; above 30 000 decay effectively stops and stale credit
+/// would dominate three-factor credit assignment.
+pub const TAU_E_MIN_MS: f32 = 5_000.0;
+pub const TAU_E_MAX_MS: f32 = 30_000.0;
 
 pub struct SynapseSlabAllocator {
     /// Total synapse slot capacity (multiple of [`SLAB_SIZE`]).
@@ -38,6 +54,11 @@ pub struct SynapseSlabAllocator {
     pub targets: Vec<u32>,
     pub weights: Vec<f32>,
     pub eligibility: Vec<f32>,
+    /// Phase 18 Step 3A: u64 timestamp (µs) of each slot's last
+    /// eligibility write; 0 = never touched. Drives the O(1) lazy
+    /// exponential decay (`decayed_eligibility` / `touch_eligibility`).
+    /// Runtime-only state: NOT part of the KRTLCHK binary layout.
+    pub last_elig_us: Vec<u64>,
     pub metaplasticity: Vec<f32>,
     pub delays_us: Vec<u32>,
     pub alive: Vec<bool>,
@@ -69,6 +90,7 @@ impl SynapseSlabAllocator {
             targets: vec![0; cap],
             weights: vec![0.0; cap],
             eligibility: vec![0.0; cap],
+            last_elig_us: vec![0u64; cap],
             metaplasticity: vec![0.0; cap],
             delays_us: vec![0; cap],
             alive: vec![false; cap],
@@ -151,6 +173,7 @@ impl SynapseSlabAllocator {
         self.targets[slot] = to;
         self.weights[slot] = w;
         self.eligibility[slot] = 0.0;
+        self.last_elig_us[slot] = 0;
         self.metaplasticity[slot] = 0.0;
         self.delays_us[slot] = delay_us;
         self.alive[slot] = true;
@@ -164,6 +187,9 @@ impl SynapseSlabAllocator {
         if self.alive[slot] {
             self.unlink_slot(slot);
             self.alive[slot] = false;
+            // Phase 18 Step 3A: a freed slot must never carry stale
+            // lazy-decay state into its next life.
+            self.last_elig_us[slot] = 0;
             self.alive_count -= 1;
             self.free_slots.push(slot as u32);
         }
@@ -307,11 +333,77 @@ impl SynapseSlabAllocator {
         }
         acc
     }
+
+    // ---- Phase 18 Step 3A: lazy eligibility decay (1M-slot slabs) ----
+    //
+    // With `DEFAULT_SYNAPSE_CAPACITY = 1_048_576` a per-tick full scan of
+    // the eligibility array is forbidden (100 Hz budget: 10 ms/tick). Each
+    // slot instead stores the u64 timestamp of its last eligibility write
+    // (`last_elig_us`); the exponential trace is materialised lazily in
+    // O(1), only for slots the tick actually touches:
+    //
+    //   e(now) = e(last) · exp(−Δt_ms / τ_e),  Δt_ms = (now − last)/1000
+    //
+    // `last_elig_us[s] == 0` marks "never touched": the trace reads back
+    // 0.0 and the first touch stores only the incoming delta.
+
+    /// O(1) read of the eligibility of `slot` as it would be at `now_us`
+    /// under the exponential trace `e(t) = e(last) · exp(−Δt_ms / τ_e)`,
+    /// without mutating the slab. `τ_e` is clamped to `[TAU_E_MIN_MS,
+    /// TAU_E_MAX_MS]`. Untouched slots (`last_elig_us == 0`) read back
+    /// `0.0`.
+    #[inline]
+    pub fn decayed_eligibility(&self, slot: usize, now_us: u64, tau_e_ms: f32) -> f32 {
+        let last = self.last_elig_us[slot];
+        let e = self.eligibility[slot];
+        if last == 0 || e == 0.0 {
+            return e;
+        }
+        let dt_ms = (now_us.saturating_sub(last) as f64 / 1000.0) as f32;
+        let tau = tau_e_ms.clamp(TAU_E_MIN_MS, TAU_E_MAX_MS);
+        e * (-dt_ms / tau).exp()
+    }
+
+    /// O(1) lazy materialisation + update: decays the stored trace to
+    /// `now_us`, adds `delta` (the three-factor learning signal) and
+    /// stamps `last_elig_us[slot] = now_us`. Returns the new stored
+    /// eligibility. A slot never touched before (`last_elig_us == 0`)
+    /// stores exactly `delta`.
+    pub fn touch_eligibility(
+        &mut self,
+        slot: usize,
+        now_us: u64,
+        delta: f32,
+        tau_e_ms: f32,
+    ) -> f32 {
+        let tau = tau_e_ms.clamp(TAU_E_MIN_MS, TAU_E_MAX_MS);
+        let last = self.last_elig_us[slot];
+        let cur = if last == 0 {
+            0.0
+        } else {
+            let dt_ms = (now_us.saturating_sub(last) as f64 / 1000.0) as f32;
+            self.eligibility[slot] * (-dt_ms / tau).exp()
+        };
+        let next = cur + delta;
+        self.eligibility[slot] = next;
+        self.last_elig_us[slot] = now_us;
+        next
+    }
+
+    /// Flush variant of [`Self::touch_eligibility`]: commits the decayed
+    /// trace (delta = 0) and stamps the new trace time. Use when a tick
+    /// observes a slot without a learning signal (e.g. a pure decay pass).
+    #[inline]
+    pub fn flush_eligibility(&mut self, slot: usize, now_us: u64, tau_e_ms: f32) -> f32 {
+        self.touch_eligibility(slot, now_us, 0.0, tau_e_ms)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SynapseSlabAllocator, SYNAPSE_NONE};
+    use super::{
+        DEFAULT_SYNAPSE_CAPACITY, DEFAULT_TAU_E_MS, SynapseSlabAllocator, SYNAPSE_NONE,
+    };
 
     /// Phase 11 Step 2A — structural turnover: pacemaker-safe pruning plus
     /// DMN-guided synaptogenesis sprouting real physical bridges.
@@ -475,5 +567,123 @@ mod tests {
         // Second remove on an already-dead slot with SYNAPSE_NONE heads must not panic.
         slabs.remove_synapse(s);
         assert_eq!(slabs.alive_count, 0);
+    }
+
+    /// Phase 18 Step 3A — the lazy trace must equal the exact exponential
+    /// `e0 · exp(−Δt_ms/τ_e)` without any full-slab scan, and the first
+    /// touch on an untouched slot must store only the incoming delta.
+    #[test]
+    fn lazy_eligibility_decay_matches_exact_exponential_without_full_scan() {
+        let mut slabs = SynapseSlabAllocator::new(64);
+        let syn = slabs.add_synapse(1, 2, 0.5, 1_000).unwrap() as usize;
+
+        // Seed a trace as if it had been written at t0 (add_synapse zeroes
+        // both arrays, so stamp them explicitly).
+        let e0 = 0.7f32;
+        let t0 = 1_000_000u64; // 1 s
+        slabs.eligibility[syn] = e0;
+        slabs.last_elig_us[syn] = t0;
+
+        // τ_e = 10 000 ms, Δt = 10 s → e0 · e^(−1.0), within 1e-5.
+        let tau_ms = 10_000.0f32;
+        let now = t0 + 10_000_000;
+        let expected = e0 * (-1.0f32).exp();
+        let got = slabs.decayed_eligibility(syn, now, tau_ms);
+        assert!((got - expected).abs() < 1e-5, "got {got}, expected {expected}");
+
+        // Touch materialises the decay, adds the delta and stamps the time.
+        let touched = slabs.touch_eligibility(syn, now, 0.25, tau_ms);
+        assert!((touched - (expected + 0.25)).abs() < 1e-5);
+        assert_eq!(slabs.last_elig_us[syn], now);
+
+        // A later decay uses the freshly stamped base: +5 s = τ/2.
+        let later = now + 5_000_000;
+        let expected2 = touched * (-0.5f32).exp();
+        let got2 = slabs.decayed_eligibility(syn, later, tau_ms);
+        assert!((got2 - expected2).abs() < 1e-5);
+
+        // Flush commits the decay without a delta and stamps the time.
+        let flushed = slabs.flush_eligibility(syn, later, tau_ms);
+        assert!((flushed - expected2).abs() < 1e-5);
+        assert_eq!(slabs.last_elig_us[syn], later);
+
+        // τ_e clamping: τ = 1 ms is clamped to TAU_E_MIN_MS = 5 000 ms, so
+        // Δt = 5 s decays by exactly e^(−1.0).
+        let clamped = slabs.decayed_eligibility(syn, later + 5_000_000, 1.0);
+        let expected_clamped = flushed * (-1.0f32).exp();
+        assert!((clamped - expected_clamped).abs() < 1e-5);
+
+        // First touch on an untouched slot stores only the delta.
+        let syn2 = slabs.add_synapse(1, 2, 0.5, 1_000).unwrap() as usize;
+        assert_eq!(slabs.last_elig_us[syn2], 0);
+        assert_eq!(slabs.decayed_eligibility(syn2, now, tau_ms), 0.0);
+        let first = slabs.touch_eligibility(syn2, now, 0.4, tau_ms);
+        assert!((first - 0.4).abs() < 1e-6);
+        assert_eq!(slabs.last_elig_us[syn2], now);
+
+        // Freeing a slot resets its lazy-decay timestamp.
+        slabs.remove_synapse(syn2);
+        assert_eq!(slabs.last_elig_us[syn2], 0);
+    }
+
+    /// Phase 18 Step 3A — at the default 1M-slot capacity a 100 Hz SNN
+    /// tick (adjacency walk + O(1) lazy eligibility touches over the
+    /// active population, zero full-slab scans) must keep p99 ≤ 10 ms.
+    #[test]
+    fn one_million_synapse_slab_tick_p99_under_10ms() {
+        use std::time::Instant;
+
+        let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
+        assert_eq!(slabs.capacity, 1_048_576);
+
+        // Small active topology on top of the 1M slab: 128 sources × 8
+        // outgoing synapses each = 1024 alive synapses.
+        let n = 128usize;
+        let src: Vec<u32> = (0..n as u32).collect();
+        for (i, &s) in src.iter().enumerate() {
+            for k in 0..8u32 {
+                let t = ((i + k as usize + 1) % n) as u32;
+                assert!(slabs.add_synapse(s, t, 0.1, 1).is_some());
+            }
+        }
+        assert_eq!(slabs.alive_count, n * 8);
+
+        // 5 warm-up ticks (page/TLB warm-up on the 48 MiB slab), then 200
+        // measured ticks at 100 Hz (10 ms of virtual time each).
+        let mut now_us: u64 = 1_000_000;
+        let mut times_us = [0u64; 200];
+        for warm in 0..5 {
+            now_us += 10_000;
+            let mut acc = 0.0f32;
+            for i in 0..n {
+                let mut cur = slabs.first_out[src[i] as usize];
+                while cur != SYNAPSE_NONE {
+                    acc += slabs.touch_eligibility(cur as usize, now_us, 0.001, DEFAULT_TAU_E_MS);
+                    cur = slabs.next_out[cur as usize];
+                }
+            }
+            assert!(acc.is_finite(), "warm-up tick {warm} produced non-finite eligibility");
+        }
+        for t in times_us.iter_mut() {
+            now_us += 10_000; // 100 Hz → 10 ms per tick
+            let start = Instant::now();
+            let mut acc = 0.0f32;
+            // Adjacency walk over the active population only — O(degree),
+            // never O(capacity).
+            for i in 0..n {
+                let mut cur = slabs.first_out[src[i] as usize];
+                while cur != SYNAPSE_NONE {
+                    acc += slabs.touch_eligibility(cur as usize, now_us, 0.001, DEFAULT_TAU_E_MS);
+                    cur = slabs.next_out[cur as usize];
+                }
+            }
+            *t = start.elapsed().as_micros() as u64;
+            assert!(acc.is_finite(), "tick produced non-finite eligibility");
+        }
+
+        times_us.sort_unstable();
+        let p99 = times_us[197]; // nearest-rank p99 of 200 samples
+        eprintln!("1M-slab 100 Hz tick: p99 = {p99} µs (budget 10 000 µs)");
+        assert!(p99 <= 10_000, "p99 tick {p99} µs exceeds the 10 ms budget");
     }
 }
