@@ -48,7 +48,7 @@ This document is the binding reference for all coding agents and human contribut
 | `bin` | `src/bin/kartol-daemon.rs`, `kartol-gpu-worker.rs`, `kartol-room.rs` | Headless daemon (`--room`/`--llm-endpoint`/`--policy`/`--sandbox-readonly`/`--no-desktop-sensory`/`--social-quiet-secs`), isolated GPU worker, and shared room client |
 
 ## 5. Mandatory Verification Before Commit
-Every change must pass (Phase 16 Step 2B verified: `151/151` `--lib --bins` + all 17 release integration suites — `daemon_phase2`, `sensory_phase2`, `persistence_phase3/5`, `contingency_phase4`, `organ_room_phase4`, `policy_discovery_phase5`, `plasticity_phase7`, `phase8_baseline/workspace/replay_ablation/metacognition`, `phase9_pretrain`, `phase9_urchin_equiv`, `phase16_train_live_parity`, `experiments`, `soak_phase5` — `46/46` passing, `python3 -m unittest tools/knowledge/test_knowledge.py` 16/16, and `cargo clippy --all-targets --all-features` with 0 errors and 0 new warnings vs baseline):
+Every change must pass (Phase 16 Step 2B verified: `151/151` `--lib --bins` + all 17 release integration suites — `daemon_phase2`, `sensory_phase2`, `persistence_phase3/5`, `contingency_phase4`, `organ_room_phase4`, `policy_discovery_phase5`, `plasticity_phase7`, `phase8_baseline/workspace/replay_ablation/metacognition`, `phase9_pretrain`, `phase9_urchin_equiv`, `phase16_train_live_parity`, `experiments`, `soak_phase5` — `46/46` passing, `python3 -m unittest tools/knowledge/test_knowledge.py` 25/25, and `cargo clippy --all-targets --all-features` with 0 errors and 0 new warnings vs baseline):
 ```bash
 cargo check
 cargo test -- --nocapture

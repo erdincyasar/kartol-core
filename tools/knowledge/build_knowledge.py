@@ -15,6 +15,8 @@ Usage examples:
   python3 tools/knowledge/build_knowledge.py --local-dir ./corpus
   python3 tools/knowledge/build_knowledge.py --hf-pilot --max-tokens 1000000 \
       --export-events train_events.jsonl
+  python3 tools/knowledge/build_knowledge.py --profile pro-curriculum \
+      --max-tokens 80000000 --include-self-repo .
   python3 tools/knowledge/build_knowledge.py --local-dir ./corpus \
       --embed-model paraphrase-multilingual-MiniLM-L12-v2
 """
@@ -67,6 +69,67 @@ HF_PILOT_SOURCES = [
         "HuggingFaceFW/fineweb-edu",
         "sample-10BT",
         "ODC-By-1.0",
+    ),
+]
+
+# Phase 17 Step 3A — license-clean pro-curriculum mix (65M-100M tokens on
+# Kaggle 2xT4). Tuple layout: 7-tuples with a trailing schema_kind consumed
+# by extract_row_text(); 6-tuples default to schema_kind "text".
+# Shares sum to exactly 1.00.
+PRO_CURRICULUM_SOURCES = [
+    (
+        0.28,
+        "en",
+        "fineweb-edu",
+        "HuggingFaceFW/fineweb-edu",
+        "sample-10BT",
+        "ODC-By-1.0",
+        "text",
+    ),
+    (
+        0.24,
+        "tr",
+        "fineweb-2-tr",
+        "HuggingFaceFW/fineweb-2",
+        "tur_Latn",
+        "ODC-By-1.0",
+        "text",
+    ),
+    (
+        0.16,
+        "en",
+        "numinamath-cot",
+        "project-numina/NuminaMath-CoT",
+        None,
+        "Apache-2.0",
+        "qa_cot",
+    ),
+    (
+        0.12,
+        "en",
+        "rllm-finqa",
+        "rLLM/rLLM-FinQA-Dataset",
+        None,
+        "MIT",
+        "finqa",
+    ),
+    (
+        0.10,
+        "en",
+        "convfinqa",
+        "sharick008/convfinqa",
+        None,
+        "MIT",
+        "finqa",
+    ),
+    (
+        0.10,
+        "en",
+        "toucan-tool",
+        "Agent-Ark/Toucan-1.5M",
+        None,
+        "Apache-2.0",
+        "messages",
     ),
 ]
 
@@ -182,6 +245,78 @@ def token_est(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+def simhash64(text: str) -> int:
+    """Stdlib-only 64-bit SimHash over lowercase 3-word shingles.
+
+    Each shingle is hashed with blake2b (digest_size=8) and its bits vote
+    +/-1 into a 64-bit sign vector; a bit is set when its vote is positive.
+    """
+    tokens = re.findall(r"\w+", text.lower())
+    if not tokens:
+        return 0
+    shingles = (
+        [" ".join(tokens[i:i + 3]) for i in range(len(tokens) - 2)]
+        or [" ".join(tokens)]
+    )
+    votes = [0] * 64
+    for shingle in shingles:
+        digest = hashlib.blake2b(shingle.encode("utf-8"), digest_size=8).digest()
+        h = int.from_bytes(digest, "big")
+        for bit in range(64):
+            if (h >> bit) & 1:
+                votes[bit] += 1
+            else:
+                votes[bit] -= 1
+    out = 0
+    for bit in range(64):
+        if votes[bit] > 0:
+            out |= 1 << bit
+    return out
+
+
+def hamming_distance64(a: int, b: int) -> int:
+    """Number of differing bits between two 64-bit hashes."""
+    return (a ^ b).bit_count()
+
+
+class NearDedupIndex:
+    """Bounded stdlib-only near-duplicate index: 64-bit SimHash + 4x16-bit LSH bands.
+
+    A document is a near-duplicate when any candidate sharing at least one
+    16-bit band is within ``max_hamming`` bits. Memory stays bounded: once
+    ``max_entries`` hashes are stored, all band buckets are cleared.
+    """
+
+    def __init__(self, max_hamming: int = 3, max_entries: int = 500_000):
+        self.max_hamming = max_hamming
+        self.max_entries = max_entries
+        self._buckets: list[dict] = [{} for _ in range(4)]
+        self._count = 0
+
+    def _band(self, h: int, band: int) -> int:
+        return (h >> (16 * band)) & 0xFFFF
+
+    def is_duplicate(self, text: str) -> bool:
+        """Return True when ``text`` is a near-duplicate of an indexed doc."""
+        h = simhash64(text)
+        if h == 0:
+            return False
+        candidates: set[int] = set()
+        for band, bucket in enumerate(self._buckets):
+            candidates.update(bucket.get(self._band(h, band), ()))
+        for cand in candidates:
+            if hamming_distance64(h, cand) <= self.max_hamming:
+                return True
+        self._count += 1
+        if self._count > self.max_entries:
+            for bucket in self._buckets:
+                bucket.clear()
+            self._count = 0
+        for band, bucket in enumerate(self._buckets):
+            bucket.setdefault(self._band(h, band), []).append(h)
+        return False
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents(
     id      INTEGER PRIMARY KEY,
@@ -243,8 +378,17 @@ def insert_document(
     license_: str,
     title: str | None,
     text: str,
+    token_counter=token_est,
+    near_dedup: NearDedupIndex | None = None,
 ) -> int | None:
-    """Insert a normalized document; returns doc id or None if duplicate."""
+    """Insert a normalized document; returns doc id or None if duplicate.
+
+    ``token_counter`` fills ``chunks.token_est`` with real token counts when
+    a tokenizer is available (default ``token_est`` keeps existing callers
+    compatible). ``near_dedup`` skips stdlib SimHash near-duplicates.
+    """
+    if near_dedup is not None and near_dedup.is_duplicate(text):
+        return None
     digest = sha256_of(text)
     cur = conn.execute(
         "INSERT OR IGNORE INTO documents(source, lang, license, sha256, title) "
@@ -259,7 +403,7 @@ def insert_document(
         conn.execute(
             "INSERT INTO chunks(doc_id, chunk_idx, text, token_est, split) "
             "VALUES (?, ?, ?, ?, ?)",
-            (doc_id, idx, chunk, token_est(chunk), split),
+            (doc_id, idx, chunk, token_counter(chunk), split),
         )
     return doc_id
 
@@ -313,6 +457,64 @@ def ingest_local_dir(
     return inserted, skipped
 
 
+def ingest_self_repo(
+    conn: sqlite3.Connection,
+    repo_root: str,
+    token_counter=token_est,
+    near_dedup: NearDedupIndex | None = None,
+    min_chars: int = 1,
+) -> tuple[int, int]:
+    """Deterministically ingest the repo's own src/**/*.rs and docs/**/*.md.
+
+    Skips ``target/`` and ``.git/`` directories; inserts with
+    ``source="kartol-self:<relpath>"`` and ``license="MIT"`` (the repo's own
+    license). Missing ``src/`` or ``docs/`` directories are skipped silently.
+    """
+    targets = [
+        (os.path.join(repo_root, "src"), ".rs"),
+        (os.path.join(repo_root, "docs"), ".md"),
+    ]
+    paths: list[tuple[str, str]] = []
+    for base, suffix in targets:
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in ("target", ".git"))
+            for name in sorted(files):
+                if name.lower().endswith(suffix):
+                    full = os.path.join(root, name)
+                    rel = os.path.relpath(full, repo_root).replace(os.sep, "/")
+                    paths.append((full, rel))
+    paths.sort(key=lambda item: item[1])
+
+    preprocessed = []
+    for full, rel in paths:
+        _path, text, lang = _read_and_normalize_file(full)
+        preprocessed.append((rel, text, lang))
+
+    inserted = 0
+    skipped = 0
+    for rel, text, lang in preprocessed:
+        if not is_acceptable_text(text, min_chars=min_chars):
+            skipped += 1
+            continue
+        doc_id = insert_document(
+            conn,
+            source=f"kartol-self:{rel}",
+            lang=lang,
+            license_="MIT",
+            title=rel,
+            text=text,
+            token_counter=token_counter,
+            near_dedup=near_dedup,
+        )
+        if doc_id is None:
+            skipped += 1
+        else:
+            inserted += 1
+    return inserted, skipped
+
+
 def _save_progress(
     conn: sqlite3.Connection,
     source: str,
@@ -331,6 +533,83 @@ def _save_progress(
     )
 
 
+def _flatten_field(value) -> str:
+    """Flatten an HF row field (str / list of strings) into plain text."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "\n".join(str(v) for v in value if v is not None)
+    return str(value)
+
+
+def extract_row_text(row, schema_kind: str) -> str | None:
+    """Extract normalized training text from one HF row for a schema kind.
+
+    Supported kinds (see ``PRO_CURRICULUM_SOURCES``):
+      * ``"text"``: ``text`` or ``content`` field (fineweb-style).
+      * ``"qa_cot"``: ``problem``/``question`` + ``solution``/``answer``.
+      * ``"finqa"``: flattened context + question + answer.
+      * ``"messages"``: ``messages``/``conversations`` turn list, falling
+        back to ``text`` or ``prompt`` + ``response``.
+    """
+    if not isinstance(row, dict):
+        return None
+    if schema_kind == "qa_cot":
+        problem = _flatten_field(row.get("problem") or row.get("question")).strip()
+        solution = _flatten_field(row.get("solution") or row.get("answer")).strip()
+        if not problem and not solution:
+            return None
+        return f"Problem:\n{problem}\n\nSolution:\n{solution}"
+    if schema_kind == "finqa":
+        parts: list[str] = []
+        for key in ("pre_text", "context", "table", "post_text"):
+            val = _flatten_field(row.get(key)).strip()
+            if val:
+                parts.append(val)
+        question = _flatten_field(row.get("question") or row.get("query")).strip()
+        if question:
+            parts.append(question)
+        answer = _flatten_field(row.get("answer") or row.get("final_answer")).strip()
+        if answer:
+            parts.append(answer)
+        return "\n".join(parts) if parts else None
+    if schema_kind == "messages":
+        turns = row.get("messages") or row.get("conversations") or []
+        lines: list[str] = []
+        if isinstance(turns, (list, tuple)):
+            for turn in turns:
+                if not isinstance(turn, dict):
+                    continue
+                role = turn.get("role") or turn.get("from") or "user"
+                content = turn.get("content") or turn.get("value") or ""
+                lines.append(f"{role}: {content}")
+        if lines:
+            return "\n".join(lines)
+        text = row.get("text") or row.get("content")
+        if text:
+            return str(text)
+        prompt = _flatten_field(row.get("prompt")).strip()
+        response = _flatten_field(row.get("response")).strip()
+        if prompt or response:
+            return "\n".join(p for p in (prompt, response) if p)
+        return None
+    # Default: plain "text" schema.
+    text = row.get("text")
+    if text is None:
+        text = row.get("content")
+    if text is None:
+        return None
+    text = str(text)
+    return text if text.strip() else None
+
+
+def _normalize_source(src) -> tuple:
+    """Normalize a 6-tuple or 7-tuple source into a 7-tuple with schema_kind."""
+    share, lang, label, repo_id, config_name, license_str = src[:6]
+    schema_kind = src[6] if len(src) > 6 else "text"
+    return (share, lang, label, repo_id, config_name, license_str, schema_kind)
+
+
 def ingest_stream_source(
     conn: sqlite3.Connection,
     rows_iter,
@@ -342,6 +621,8 @@ def ingest_stream_source(
     token_counter,
     min_chars: int = 80,
     resume: bool = True,
+    schema_kind: str = "text",
+    near_dedup: NearDedupIndex | None = None,
 ) -> tuple[int, int]:
     """Ingest a single streaming source with quota-on-accepted and resume progress."""
     rows_seen = 0
@@ -374,7 +655,7 @@ def ingest_stream_source(
     since_commit = 0
     for row in rows_iter:
         rows_seen += 1
-        raw_text = row.get("text") if isinstance(row, dict) else ""
+        raw_text = extract_row_text(row, schema_kind)
         text = normalize_text(str(raw_text or ""))
         if not is_acceptable_text(text, min_chars=min_chars):
             skipped += 1
@@ -386,6 +667,8 @@ def ingest_stream_source(
             license_=license_str,
             title=label,
             text=text,
+            token_counter=token_counter,
+            near_dedup=near_dedup,
         ) is None:
             skipped += 1
             continue
@@ -406,8 +689,9 @@ def ingest_stream_source(
     return inserted, skipped
 
 
-def ingest_hf_pilot(
+def ingest_hf_sources(
     conn: sqlite3.Connection,
+    sources,
     max_tokens: int,
     seed: int,
     token_counter=token_est,
@@ -415,14 +699,22 @@ def ingest_hf_pilot(
     resume: bool = True,
     shuffle_buffer: int = 0,
     workers: int = 1,
+    near_dedup: NearDedupIndex | None = None,
 ) -> tuple[int, int]:
-    """Stream the verified 40/40/20 HF pilot mix (lazy `datasets` import)."""
+    """Stream a weighted source list (lazy `datasets` import).
+
+    Sources are 6-tuples ``(share, lang, label, repo_id, config_name,
+    license_str)`` (schema ``"text"``) or 7-tuples with a trailing
+    ``schema_kind`` consumed by :func:`extract_row_text`.
+    """
+    sources = [_normalize_source(s) for s in sources]
     try:
-        from datasets import load_dataset  # lazy: only with --hf-pilot
+        from datasets import load_dataset  # lazy: only with streaming profiles
     except ImportError:
         print(
-            "error: --hf-pilot requires the `datasets` package "
-            "(pip install datasets). Offline local ingestion needs no packages.",
+            "error: HF streaming (--hf-pilot / --profile pro-curriculum) "
+            "requires the `datasets` package (pip install datasets). "
+            "Offline local ingestion needs no packages.",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -436,7 +728,7 @@ def ingest_hf_pilot(
     if workers <= 1:
         total_inserted = 0
         total_skipped = 0
-        for share, lang, label, repo_id, config_name, license_str in HF_PILOT_SOURCES:
+        for share, lang, label, repo_id, config_name, license_str, schema_kind in sources:
             target_tokens = max(1, int(max_tokens * share))
             source_key = f"hf:{label}"
             try:
@@ -463,6 +755,8 @@ def ingest_hf_pilot(
                 token_counter=token_counter,
                 min_chars=min_chars,
                 resume=resume,
+                schema_kind=schema_kind,
+                near_dedup=near_dedup,
             )
             total_inserted += ins
             total_skipped += skp
@@ -472,10 +766,10 @@ def ingest_hf_pilot(
     import queue
     import threading
 
-    queues: list[queue.Queue] = [queue.Queue(maxsize=256) for _ in HF_PILOT_SOURCES]
-    stops: list[threading.Event] = [threading.Event() for _ in HF_PILOT_SOURCES]
+    queues: list[queue.Queue] = [queue.Queue(maxsize=256) for _ in sources]
+    stops: list[threading.Event] = [threading.Event() for _ in sources]
 
-    def _produce(idx: int, repo_id: str, config_name: str | None) -> None:
+    def _produce(idx: int, repo_id: str, config_name: str | None, schema_kind: str) -> None:
         q = queues[idx]
         stop = stops[idx]
         try:
@@ -488,7 +782,7 @@ def ingest_hf_pilot(
             for raw_idx, row in enumerate(ds):
                 if stop.is_set():
                     break
-                raw_text = row.get("text") if isinstance(row, dict) else None
+                raw_text = extract_row_text(row, schema_kind) if isinstance(row, dict) else None
                 if not isinstance(raw_text, str):
                     item = (raw_idx, None, 0)
                 else:
@@ -517,10 +811,10 @@ def ingest_hf_pilot(
     threads = [
         threading.Thread(
             target=_produce,
-            args=(i, repo_id, config_name),
+            args=(i, s[3], s[4], s[6]),
             daemon=True,
         )
-        for i, (_, _, _, repo_id, config_name, _) in enumerate(HF_PILOT_SOURCES)
+        for i, s in enumerate(sources)
     ]
     for t in threads:
         t.start()
@@ -528,7 +822,7 @@ def ingest_hf_pilot(
     total_inserted = 0
     total_skipped = 0
     try:
-        for idx, (share, lang, label, _, _, license_str) in enumerate(HF_PILOT_SOURCES):
+        for idx, (share, lang, label, _, _, license_str, _schema_kind) in enumerate(sources):
             target_tokens = max(1, int(max_tokens * share))
             source_key = f"hf:{label}"
             q = queues[idx]
@@ -572,6 +866,8 @@ def ingest_hf_pilot(
                     license_=license_str,
                     title=f"{label}_{raw_idx}",
                     text=clean,
+                    token_counter=token_counter,
+                    near_dedup=near_dedup,
                 )
                 if doc_id is None:
                     skp += 1
@@ -595,6 +891,30 @@ def ingest_hf_pilot(
         for t in threads:
             t.join(timeout=2.0)
     return total_inserted, total_skipped
+
+
+def ingest_hf_pilot(
+    conn: sqlite3.Connection,
+    max_tokens: int,
+    seed: int,
+    token_counter=token_est,
+    min_chars: int = 80,
+    resume: bool = True,
+    shuffle_buffer: int = 0,
+    workers: int = 1,
+) -> tuple[int, int]:
+    """Stream the verified 40/40/20 HF pilot mix (backward-compatible wrapper)."""
+    return ingest_hf_sources(
+        conn,
+        HF_PILOT_SOURCES,
+        max_tokens,
+        seed,
+        token_counter=token_counter,
+        min_chars=min_chars,
+        resume=resume,
+        shuffle_buffer=shuffle_buffer,
+        workers=workers,
+    )
 
 
 def maybe_embed(
@@ -736,10 +1056,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--hf-pilot",
         action="store_true",
-        help="stream fixed-seed 1M-token HF pilot mix (requires `datasets`)",
+        help="stream fixed-seed 1M-token HF pilot mix (requires `datasets`; "
+             "100%% backward-compatible alias for --profile hf-pilot)",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["hf-pilot", "pro-curriculum"],
+        default="hf-pilot",
+        help="source profile: hf-pilot (1M-token mix) or pro-curriculum "
+             "(65M-100M tokens, near-dedup on by default)",
     )
     parser.add_argument("--max-tokens", type=int, default=1_000_000,
-                        help="token budget for --hf-pilot (default 1000000)")
+                        help="token budget for --hf-pilot / --profile "
+                             "pro-curriculum (default 1000000)")
     parser.add_argument("--seed", type=int, default=42,
                         help="deterministic split/shuffle seed (default 42)")
     parser.add_argument(
@@ -792,6 +1121,18 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="HF streaming shuffle buffer size (0 = adaptive: min(10000, max(256, max_tokens // 25)))",
     )
+    parser.add_argument(
+        "--include-self-repo",
+        metavar="PATH",
+        help="also ingest this repo's own src/**/*.rs and docs/**/*.md "
+             "(license MIT)",
+    )
+    parser.add_argument(
+        "--no-near-dedup",
+        action="store_true",
+        help="disable stdlib SimHash near-duplicate filtering in the "
+             "pro-curriculum profile (exact SHA-256 dedup always stays on)",
+    )
     args = parser.parse_args(argv)
     hash_seed = args.seed
     eff_workers = args.workers if args.workers > 0 else min(8, os.cpu_count() or 2)
@@ -799,6 +1140,14 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.time()
     token_counter, token_count_mode = make_token_counter(args.tokenizer)
     conn = open_db(args.db)
+
+    # --hf-pilot stays a 100%% backward-compatible alias: it always wins over
+    # --profile so existing invocations behave exactly as before.
+    profile = (
+        "pro-curriculum"
+        if args.profile == "pro-curriculum" and not args.hf_pilot
+        else "hf-pilot"
+    )
 
     inserted = skipped = 0
     if args.local_dir:
@@ -808,7 +1157,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         inserted += i
         skipped += s
-    if args.hf_pilot:
+    near_dedup = None
+    if profile == "pro-curriculum":
+        near_dedup = None if args.no_near_dedup else NearDedupIndex()
+        hf_min = args.min_chars if args.min_chars is not None else 80
+        i, s = ingest_hf_sources(
+            conn,
+            PRO_CURRICULUM_SOURCES,
+            args.max_tokens,
+            args.seed,
+            token_counter=token_counter,
+            min_chars=hf_min,
+            resume=True,
+            shuffle_buffer=args.shuffle_buffer,
+            workers=eff_workers,
+            near_dedup=near_dedup,
+        )
+        inserted += i
+        skipped += s
+    elif args.hf_pilot:
         hf_min = args.min_chars if args.min_chars is not None else 80
         i, s = ingest_hf_pilot(
             conn,
@@ -822,8 +1189,27 @@ def main(argv: list[str] | None = None) -> int:
         )
         inserted += i
         skipped += s
-    if not args.local_dir and not args.hf_pilot:
-        parser.error("nothing to do: pass --local-dir <dir> and/or --hf-pilot")
+    if args.include_self_repo:
+        self_min = args.min_chars if args.min_chars is not None else 1
+        i, s = ingest_self_repo(
+            conn,
+            args.include_self_repo,
+            token_counter=token_counter,
+            near_dedup=near_dedup,
+            min_chars=self_min,
+        )
+        inserted += i
+        skipped += s
+    if not (
+        args.local_dir
+        or args.hf_pilot
+        or profile == "pro-curriculum"
+        or args.include_self_repo
+    ):
+        parser.error(
+            "nothing to do: pass --local-dir <dir>, --hf-pilot, "
+            "--profile pro-curriculum, and/or --include-self-repo <path>"
+        )
 
     rebuild_fts(conn)
     conn.commit()

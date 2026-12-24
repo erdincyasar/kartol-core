@@ -24,6 +24,10 @@ Examples:
   # Full cloud pilot on Kaggle/Colab:
   python3 tools/knowledge/cloud_pilot_runner.py \
       --mode hf-pilot --max-tokens 1000000 --with-embeddings --train-urchin
+
+  # Pro-curriculum build (~65M-100M tokens) on Kaggle/Colab:
+  python3 tools/knowledge/cloud_pilot_runner.py \
+      --mode pro-curriculum --profile kaggle-2xt4 --max-tokens 80000000
 """
 
 import argparse
@@ -36,6 +40,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "build_knowledge.py")
+REPO_ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 URCHIN_TRAINER = os.path.normpath(
     os.path.join(HERE, "..", "urchin", "train_urchin.py"))
 EMBED_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
@@ -144,14 +149,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--work-dir", default="./kartol_pilot_out",
                     help="output directory (default ./kartol_pilot_out)")
-    ap.add_argument("--mode", choices=["offline-dry-run", "hf-pilot"],
+    ap.add_argument("--mode", choices=["offline-dry-run", "hf-pilot",
+                                       "pro-curriculum"],
                     default="offline-dry-run",
                     help="offline-dry-run: stdlib-only local ingest; "
-                         "hf-pilot: streaming HuggingFace pilot mix")
+                         "hf-pilot: streaming HuggingFace pilot mix; "
+                         "pro-curriculum: 65M-100M token curriculum mix "
+                         "plus self-repo ingest")
     ap.add_argument("--local-dir",
                     help="corpus directory for --mode offline-dry-run")
-    ap.add_argument("--max-tokens", type=int, default=1_000_000,
-                    help="token budget for --mode hf-pilot (default 1000000)")
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="token budget for --mode hf-pilot (default 1000000) "
+                         "or --mode pro-curriculum (default 80000000)")
     ap.add_argument("--seed", type=int, default=42,
                     help="deterministic seed (default 42)")
     ap.add_argument("--profile",
@@ -187,6 +196,9 @@ def main(argv=None):
 
     if args.mode == "offline-dry-run" and not args.local_dir:
         ap.error("--mode offline-dry-run requires --local-dir <corpus>")
+    if args.max_tokens is None:
+        args.max_tokens = (80_000_000 if args.mode == "pro-curriculum"
+                           else 1_000_000)
 
     hw = resolve_hardware_profile(
         profile=args.profile,
@@ -215,6 +227,10 @@ def main(argv=None):
                  "--export-events", events_path]
     if args.mode == "offline-dry-run":
         build_cmd += ["--local-dir", os.path.abspath(args.local_dir)]
+    elif args.mode == "pro-curriculum":
+        build_cmd += ["--profile", "pro-curriculum",
+                      "--max-tokens", str(args.max_tokens),
+                      "--include-self-repo", REPO_ROOT]
     else:
         build_cmd += ["--hf-pilot", "--max-tokens", str(args.max_tokens)]
     if args.resume:
@@ -266,18 +282,34 @@ def main(argv=None):
         sys.path.insert(0, HERE)
     import build_knowledge as bk
     _, token_count_mode = bk.make_token_counter(args.tokenizer)
-    sources_meta = [
-        {
-            "share": share,
-            "lang": lang,
-            "label": label,
-            "repo_id": repo_id,
-            "config": config_name,
-            "split": "train",
-            "license": license_str,
-        }
-        for share, lang, label, repo_id, config_name, license_str in bk.HF_PILOT_SOURCES
-    ]
+    if args.mode == "pro-curriculum":
+        sources_meta = [
+            {
+                "share": share,
+                "lang": lang,
+                "label": label,
+                "repo_id": repo_id,
+                "config": config_name,
+                "split": "train",
+                "license": license_str,
+                "schema": schema_kind,
+            }
+            for share, lang, label, repo_id, config_name, license_str, schema_kind
+            in bk.PRO_CURRICULUM_SOURCES
+        ]
+    else:
+        sources_meta = [
+            {
+                "share": share,
+                "lang": lang,
+                "label": label,
+                "repo_id": repo_id,
+                "config": config_name,
+                "split": "train",
+                "license": license_str,
+            }
+            for share, lang, label, repo_id, config_name, license_str in bk.HF_PILOT_SOURCES
+        ]
     manifest = {
         "profile": hw["profile"],
         "resolved_device": hw["device"],

@@ -681,5 +681,163 @@ class DynamicKnowledgeTest(unittest.TestCase):
         self.assertNotIn("[DİNAMİK", out.stdout)
 
 
+class ProCurriculumTest(unittest.TestCase):
+    """Phase 17 Step 3A — pro-curriculum profile: sources, schema extraction,
+    near-dedup, self-repo ingest and cloud-runner wiring (all offline)."""
+
+    def setUp(self):
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import build_knowledge as bk
+        self.bk = bk
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    # 1. Source table: six weighted sources, valid licenses and schema kinds.
+    def test_pro_curriculum_sources_weights_licenses_and_schemas(self):
+        bk = self.bk
+        sources = bk.PRO_CURRICULUM_SOURCES
+        self.assertEqual(len(sources), 6)
+        total = sum(s[0] for s in sources)
+        self.assertAlmostEqual(total, 1.0, delta=1e-6)
+        repo_ids = {s[3] for s in sources}
+        self.assertEqual(len(repo_ids), 6)
+        for s in sources:
+            share, lang, label, repo_id, config_name, license_str, schema_kind = s
+            self.assertGreater(share, 0.0)
+            self.assertIn(lang, ("en", "tr"))
+            self.assertTrue(label)
+            self.assertTrue(license_str.strip())
+            self.assertIn(schema_kind, ("text", "qa_cot", "finqa", "messages"))
+        # Backward compatibility: the legacy pilot mix is untouched.
+        self.assertEqual(len(bk.HF_PILOT_SOURCES), 3)
+
+    # 2. Row extraction covers every curriculum schema kind.
+    def test_extract_row_text_handles_all_curriculum_schemas(self):
+        bk = self.bk
+        # text schema: text / content fallback, empty -> None
+        self.assertEqual(bk.extract_row_text({"text": "hello"}, "text"), "hello")
+        self.assertEqual(bk.extract_row_text({"content": "hi"}, "text"), "hi")
+        self.assertIsNone(bk.extract_row_text({"text": "   "}, "text"))
+        # qa_cot schema
+        cot = bk.extract_row_text(
+            {"problem": "2+2?", "solution": "4"}, "qa_cot")
+        self.assertIn("Problem:\n2+2?", cot)
+        self.assertIn("Solution:\n4", cot)
+        # finqa schema: pre_text list flattening + question + answer
+        fin = bk.extract_row_text(
+            {"pre_text": ["a", "b"], "question": "q?", "answer": "42"},
+            "finqa")
+        self.assertIn("a\nb", fin)
+        self.assertIn("q?", fin)
+        self.assertIn("42", fin)
+        # messages schema: role/from + content/value turns
+        msg = bk.extract_row_text(
+            {"messages": [{"role": "user", "content": "hi"},
+                          {"from": "gpt", "value": "hello"}]},
+            "messages")
+        self.assertIn("user: hi", msg)
+        self.assertIn("gpt: hello", msg)
+        # messages fallbacks: plain text, then prompt + response
+        self.assertEqual(bk.extract_row_text(
+            {"messages": [], "text": "plain"}, "messages"), "plain")
+        self.assertEqual(bk.extract_row_text(
+            {"prompt": "p", "response": "r"}, "messages"), "p\nr")
+
+    # 3. Near-dedup: minor edits caught, unrelated docs kept.
+    def test_near_dedup_catches_minor_edit_and_keeps_distinct_docs(self):
+        bk = self.bk
+        base = ("The quick brown fox jumps over the lazy dog near the "
+                "river bank. " * 12)
+        idx = bk.NearDedupIndex()
+        self.assertFalse(idx.is_duplicate(base))
+        edited = base.replace("quick brown fox", "quick-brown fox") \
+            + " small edit at the end."
+        self.assertTrue(idx.is_duplicate(edited))
+        self.assertFalse(idx.is_duplicate(TR_TEXT))
+        self.assertTrue(idx.is_duplicate(base))
+
+    # 4. Self-repo ingest with a real (whitespace) token counter.
+    def test_ingest_self_repo_and_real_token_counter(self):
+        bk = self.bk
+        repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(repo, "src"))
+        os.makedirs(os.path.join(repo, "docs"))
+        with open(os.path.join(repo, "src", "a.rs"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(f"fn main() {{ println!(\"{TR_TEXT}\"); }}\n")
+        with open(os.path.join(repo, "docs", "b.md"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(TR_TEXT)
+        db_path = os.path.join(self.tmp.name, "self.db")
+        conn = bk.open_db(db_path)
+        try:
+            inserted, skipped = bk.ingest_self_repo(
+                conn, repo, token_counter=lambda s: len(s.split()))
+            self.assertEqual((inserted, skipped), (2, 0))
+            rows = conn.execute(
+                "SELECT source, license FROM documents ORDER BY source").fetchall()
+            self.assertEqual(
+                [r[0] for r in rows],
+                ["kartol-self:docs/b.md", "kartol-self:src/a.rs"])
+            self.assertTrue(all(r[1] == "MIT" for r in rows))
+            # The custom counter must have been used: chunks.token_est equals
+            # the whitespace-split word count of each stored chunk.
+            chunks = conn.execute(
+                "SELECT text, token_est FROM chunks").fetchall()
+            self.assertTrue(chunks)
+            for text, est in chunks:
+                self.assertEqual(est, len(text.split()))
+        finally:
+            conn.close()
+
+    # 5. Cloud runner: pro-curriculum mode wiring and hf-pilot compatibility.
+    def test_cloud_pilot_runner_accepts_pro_curriculum_mode(self):
+        import cloud_pilot_runner as cpr
+        calls: list[tuple[str, list]] = []
+        original_run = cpr.run
+        try:
+            cpr.run = lambda cmd, what: calls.append((what, list(cmd)))
+            work = os.path.join(self.tmp.name, "pilot_out")
+            rc = cpr.main(["--mode", "pro-curriculum",
+                           "--profile", "kaggle-2xt4",
+                           "--work-dir", work])
+            self.assertEqual(rc, 0)
+            build_calls = [c for what, c in calls if what == "knowledge build"]
+            self.assertEqual(len(build_calls), 1)
+            cmd = build_calls[0]
+            self.assertIn("--profile", cmd)
+            self.assertIn("pro-curriculum", cmd)
+            self.assertIn("80000000", cmd)
+            self.assertIn("--include-self-repo", cmd)
+            self.assertNotIn("--hf-pilot", cmd)
+            manifest_path = os.path.join(work, "pilot_manifest.json")
+            self.assertTrue(os.path.exists(manifest_path))
+            with open(manifest_path, encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            self.assertEqual(manifest["mode"], "pro-curriculum")
+            self.assertEqual(manifest["max_tokens"], 80_000_000)
+            self.assertEqual(len(manifest["sources"]), 6)
+            repo_ids = {s["repo_id"] for s in manifest["sources"]}
+            self.assertIn("HuggingFaceFW/fineweb-2", repo_ids)
+            self.assertTrue(all("schema" in s for s in manifest["sources"]))
+
+            calls.clear()
+            rc = cpr.main(["--mode", "hf-pilot", "--work-dir", work])
+            self.assertEqual(rc, 0)
+            build_calls = [c for what, c in calls if what == "knowledge build"]
+            self.assertEqual(len(build_calls), 1)
+            cmd = build_calls[0]
+            self.assertIn("--hf-pilot", cmd)
+            self.assertIn("1000000", cmd)
+            with open(manifest_path, encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            self.assertEqual(manifest["mode"], "hf-pilot")
+            self.assertEqual(manifest["max_tokens"], 1_000_000)
+            self.assertEqual(len(manifest["sources"]), 3)
+        finally:
+            cpr.run = original_run
+
+
 if __name__ == "__main__":
     unittest.main()
