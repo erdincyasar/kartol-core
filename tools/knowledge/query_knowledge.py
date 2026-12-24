@@ -201,6 +201,31 @@ def embed_query(
         return None
 
 
+def embed_query_onnx(onnx_model: str, query: str) -> list[float] | None:
+    """Phase 18 Step 4B — embed the query with the exported ONNX semantic
+    eye (Qwen3-Embedding-0.6B, 1024-D) via CPUExecutionProvider only.
+
+    Lazy-imports `semantic_eye.CpuOnnxEmbedder` from the same directory and
+    clears `CUDA_VISIBLE_DEVICES` BEFORE any heavy import so the 0 MB VRAM
+    rule holds. Returns None on any failure (missing onnxruntime, missing
+    model file, load error) so the CLI degrades gracefully to FTS5-only
+    search."""
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from semantic_eye import CpuOnnxEmbedder  # lazy import
+
+        embedder = CpuOnnxEmbedder(onnx_model)
+        return embedder.embed(query)
+    except Exception as exc:  # missing package OR model load error
+        print(
+            f"warning: --onnx-model could not load '{onnx_model}' ({exc}); "
+            "falling back to FTS5-only search.",
+            file=sys.stderr,
+        )
+        return None
+
+
 def rrf_fuse(ranked_lists: list[list[tuple]]) -> list[tuple]:
     """Reciprocal Rank Fusion across ranked lists.
 
@@ -314,6 +339,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="precomputed query embedding as a JSON array of "
                              "floats (deterministic testing / sidecar calls "
                              "without loading a model)")
+    parser.add_argument("--onnx-model", metavar="PATH",
+                        help="Phase 18 Step 4B: exported ONNX semantic eye "
+                             "(Qwen3-Embedding-0.6B, 1024-D) used to embed "
+                             "the query on CPU only; ignored when "
+                             "--query-vec-json is given")
+    parser.add_argument("--embed-dim", type=int, default=1024, metavar="INT",
+                        help="expected query embedding dimension (default "
+                             "1024; legacy 384 also supported). DB rows with "
+                             "a different dim are skipped safely.")
     parser.add_argument("--embed-model", metavar="NAME",
                         help="sentence-transformer model used to embed the "
                              "query (lazy import; ignored when "
@@ -340,8 +374,28 @@ def main(argv: list[str] | None = None) -> int:
     qvec: list[float] | None = None
     if args.query_vec_json is not None:
         qvec = parse_query_vec(args.query_vec_json)
+    elif args.onnx_model is not None:
+        qvec = embed_query_onnx(args.onnx_model, args.query)
     elif args.embed_model is not None:
         qvec = embed_query(args.embed_model, args.query, device=args.device)
+
+    # Phase 18 Step 4B: dim guard — a MODEL-derived query vector whose width
+    # disagrees with --embed-dim cannot match DB rows of the target model;
+    # drop it so the CLI degrades to FTS5 instead of silently returning
+    # nothing semantic. Explicit --query-vec-json vectors are trusted as-is
+    # (deterministic testing / sidecar callers; semantic_search already
+    # skips dim-mismatched rows safely).
+    if (
+        qvec is not None
+        and args.query_vec_json is None
+        and len(qvec) != args.embed_dim
+    ):
+        print(
+            f"warning: query vector dim {len(qvec)} != --embed-dim "
+            f"{args.embed_dim}; falling back to FTS5-only search.",
+            file=sys.stderr,
+        )
+        qvec = None
 
     rows: list = []
     if os.path.exists(args.db):

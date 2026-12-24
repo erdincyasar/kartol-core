@@ -18,6 +18,10 @@ use super::population_encoder::{
 /// multilingual MiniLM-class models exported by the knowledge pipeline).
 pub const EMBEDDING_DIM: usize = 384;
 
+/// Phase 18 Step 4B: dimensionality of the full Qwen3-Embedding-0.6B rows
+/// produced by the 1024-D semantic eye export path.
+pub const EMBEDDING_DIM_1024: usize = 1024;
+
 /// Sparse signed random projection fan-in: each output bit sums this many
 /// deterministic `(input_idx, sign)` taps.
 const FAN_IN: usize = 16;
@@ -32,15 +36,84 @@ fn splitmix64(mut z: u64) -> u64 {
 
 /// Deterministic tap `(input_idx, sign)` for output bit `bit` and tap slot
 /// `tap`, derived purely from `(seed, bit, tap)` — no stored projection
-/// matrix, zero heap.
+/// matrix, zero heap. `dim` is the embedding width the index hashes into
+/// (384 legacy / 1024 Phase 18 Step 4B).
 #[inline]
-fn tap(seed: u64, bit: usize, tap: usize) -> (usize, f32) {
+fn tap(seed: u64, bit: usize, tap: usize, dim: usize) -> (usize, f32) {
     let h = splitmix64(
         seed ^ (bit as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (tap as u64).wrapping_mul(0xa076_1d64_78bd_642f),
     );
-    let idx = ((h >> 32) as usize) % EMBEDDING_DIM;
+    let idx = ((h >> 32) as usize) % dim;
     let sign = if h & 1 != 0 { 1.0 } else { -1.0 };
     (idx, sign)
+}
+
+/// Shared WTA projection core: sparse signed random projection into per-bit
+/// scores, then stack-only sorted top-k selection. `dim` parameterizes the
+/// tap width so the 384-D and 1024-D paths share one implementation while
+/// staying bit-identical to their respective constants.
+fn project_with_dim(seed: u64, active_bits: usize, emb: &[f32], dim: usize) -> Sdr2048 {
+    // Sparse signed random projection: scores[b] = sum_t sign * emb[idx].
+    let mut scores = [0f32; SDR_BITS];
+    for (b, row) in scores.iter_mut().enumerate() {
+        let mut acc = 0f32;
+        for t in 0..FAN_IN {
+            let (idx, sign) = tap(seed, b, t, dim);
+            acc += sign * emb[idx];
+        }
+        *row = acc;
+    }
+
+    // WTA: pick top `active_bits` (ties -> lower index). Stack-only sorted
+    // top-k with binary-search insertion; zero heap.
+    let mut sdr = Sdr2048::default();
+    let k = active_bits;
+    let mut top = [f32::MIN; MAX_SDR_ACTIVE_BITS];
+    let mut top_idx = [0usize; MAX_SDR_ACTIVE_BITS];
+    let mut count = 0usize;
+    for (i, &v) in scores.iter().enumerate() {
+        if count == k && v <= top[k - 1] {
+            continue;
+        }
+        if count < k {
+            // fill phase: append in sorted position within [0, count)
+            let mut lo = count;
+            while lo > 0 && top[lo - 1] < v {
+                lo -= 1;
+            }
+            for j in (lo + 1..=count).rev() {
+                top[j] = top[j - 1];
+                top_idx[j] = top_idx[j - 1];
+            }
+            top[lo] = v;
+            top_idx[lo] = i;
+            count += 1;
+        } else {
+            // binary search first position with top[pos] < v (descending
+            // array: v belongs just after the block of entries >= v).
+            let mut lo = 0usize;
+            let mut hi = k;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if top[mid] < v {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            // v > top[k-1] here, so lo <= k-1 and the entry at k-1 (the
+            // current minimum) is the one evicted by the shift below.
+            sdr.words[top_idx[k - 1] >> 6] &= !(1u64 << (top_idx[k - 1] & 63));
+            for j in (lo + 1..k).rev() {
+                top[j] = top[j - 1];
+                top_idx[j] = top_idx[j - 1];
+            }
+            top[lo] = v;
+            top_idx[lo] = i;
+        }
+        sdr.words[i >> 6] |= 1u64 << (i & 63);
+    }
+    sdr
 }
 
 /// FlyHash-style locality-sensitive projection of dense 384D embeddings into
@@ -79,73 +152,26 @@ impl SemanticProjector {
     /// 8 KiB score array plus the WTA taken-mask. Zero-score bits remain
     /// eligible so `popcount()` is always exactly `active_bits`.
     pub fn project_384(&self, emb: &[f32; EMBEDDING_DIM]) -> Sdr2048 {
-        // Sparse signed random projection: scores[b] = sum_t sign * emb[idx].
-        let mut scores = [0f32; SDR_BITS];
-        for (b, row) in scores.iter_mut().enumerate() {
-            let mut acc = 0f32;
-            for t in 0..FAN_IN {
-                let (idx, sign) = tap(self.seed, b, t);
-                acc += sign * emb[idx];
-            }
-            *row = acc;
-        }
-
-        // WTA: pick top `active_bits` (ties -> lower index). Stack-only sorted
-        // top-k with binary-search insertion; zero heap.
-        let mut sdr = Sdr2048::default();
-        let k = self.active_bits;
-        let mut top = [f32::MIN; MAX_SDR_ACTIVE_BITS];
-        let mut top_idx = [0usize; MAX_SDR_ACTIVE_BITS];
-        let mut count = 0usize;
-        for (i, &v) in scores.iter().enumerate() {
-            if count == k && v <= top[k - 1] {
-                continue;
-            }
-            if count < k {
-                // fill phase: append in sorted position within [0, count)
-                let mut lo = count;
-                while lo > 0 && top[lo - 1] < v {
-                    lo -= 1;
-                }
-                for j in (lo + 1..=count).rev() {
-                    top[j] = top[j - 1];
-                    top_idx[j] = top_idx[j - 1];
-                }
-                top[lo] = v;
-                top_idx[lo] = i;
-                count += 1;
-            } else {
-                // binary search first position with top[pos] < v (descending
-                // array: v belongs just after the block of entries >= v).
-                let mut lo = 0usize;
-                let mut hi = k;
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    if top[mid] < v {
-                        hi = mid;
-                    } else {
-                        lo = mid + 1;
-                    }
-                }
-                // v > top[k-1] here, so lo <= k-1 and the entry at k-1 (the
-                // current minimum) is the one evicted by the shift below.
-                sdr.words[top_idx[k - 1] >> 6] &= !(1u64 << (top_idx[k - 1] & 63));
-                for j in (lo + 1..k).rev() {
-                    top[j] = top[j - 1];
-                    top_idx[j] = top_idx[j - 1];
-                }
-                top[lo] = v;
-                top_idx[lo] = i;
-            }
-            sdr.words[i >> 6] |= 1u64 << (i & 63);
-        }
-        sdr
+        project_with_dim(self.seed, self.active_bits, emb, EMBEDDING_DIM)
     }
 
-    /// Project any embedding slice: delegates when `emb.len() == EMBEDDING_DIM`;
+    /// Project a dense 1024-D Qwen3-Embedding-0.6B embedding into an
+    /// `Sdr2048`. Same WTA core as [`project_384`](Self::project_384) but
+    /// taps hash into the 1024-wide input space. Stack-only, zero heap.
+    pub fn project_1024(&self, emb: &[f32; EMBEDDING_DIM_1024]) -> Sdr2048 {
+        project_with_dim(self.seed, self.active_bits, emb, EMBEDDING_DIM_1024)
+    }
+
+    /// Project any embedding slice: 384-D rows delegate to the legacy path,
+    /// 1024-D rows (Phase 18 Step 4B) delegate to [`project_1024`](Self::project_1024);
     /// otherwise wraps/pads safely into a stack buffer (shorter slices wrap
     /// modulo their length; empty input yields the default zero-score bits).
     pub fn project_slice(&self, emb: &[f32]) -> Sdr2048 {
+        if emb.len() == EMBEDDING_DIM_1024 {
+            let mut buf1024 = [0f32; EMBEDDING_DIM_1024];
+            buf1024.copy_from_slice(emb);
+            return self.project_1024(&buf1024);
+        }
         let mut buf = [0f32; EMBEDDING_DIM];
         if emb.is_empty() {
             return self.project_384(&buf);
@@ -164,6 +190,12 @@ impl SemanticProjector {
     /// indices by popcount (ties -> lower index). Zero heap.
     pub fn project_to_snn_top_k(&self, emb: &[f32; EMBEDDING_DIM]) -> [u32; TOP_K_SPIKES] {
         PopulationEncoder::project_to_snn_top_k(&self.project_384(emb))
+    }
+
+    /// 1024-D variant of [`project_to_snn_top_k`](Self::project_to_snn_top_k)
+    /// for the Phase 18 Step 4B semantic eye.
+    pub fn project_to_snn_top_k_1024(&self, emb: &[f32; EMBEDDING_DIM_1024]) -> [u32; TOP_K_SPIKES] {
+        PopulationEncoder::project_to_snn_top_k(&self.project_1024(emb))
     }
 }
 
@@ -188,6 +220,16 @@ mod tests {
         for (i, slot) in v.iter_mut().enumerate() {
             let h = splitmix64(seed ^ (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
             *slot = (((h >> 11) as f32 / ((1u64 << 52) as f32)) - 1.0) * 0.05;
+        }
+        v
+    }
+
+    /// Deterministic pseudo-random 1024-D vector (Phase 18 Step 4B helper).
+    fn pseudo_vector_1024(seed: u64) -> [f32; EMBEDDING_DIM_1024] {
+        let mut v = [0f32; EMBEDDING_DIM_1024];
+        for (i, slot) in v.iter_mut().enumerate() {
+            let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            *slot = ((h >> 11) as f32 / ((1u64 << 52) as f32)) - 1.0; // [-1, 1)
         }
         v
     }
@@ -270,6 +312,66 @@ mod tests {
 
         // SNN bridge path returns Top-8 in-range block indices.
         let topk = p.project_to_snn_top_k(&v);
+        assert_eq!(topk.len(), TOP_K_SPIKES);
+        for &blk in topk.iter() {
+            assert!((blk as usize) < SDR_BITS / 32);
+        }
+    }
+
+    #[test]
+    fn project_1024_preserves_cosine_overlap_and_keeps_384_compat() {
+        let p = SemanticProjector::default_projector();
+
+        // Same 1024-D vector -> identical SDR (determinism).
+        let a = p.project_1024(&pseudo_vector_1024(0x1111_2222_3333_4444));
+        let b = p.project_1024(&pseudo_vector_1024(0x1111_2222_3333_4444));
+        assert_eq!(a, b);
+
+        // Similar 1024-D vectors (small translation noise) -> high overlap;
+        // unrelated vectors -> low overlap.
+        let noise1024: [f32; EMBEDDING_DIM_1024] = {
+            let mut out = [0f32; EMBEDDING_DIM_1024];
+            for i in 0..EMBEDDING_DIM_1024 {
+                let h = splitmix64(0x5555_6666_7777_8888u64 ^ (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                out[i] = (((h >> 11) as f32 / ((1u64 << 52) as f32)) - 1.0) * 0.05;
+            }
+            out
+        };
+        let v_en = pseudo_vector_1024(0x1111_2222_3333_4444);
+        let v_sim: [f32; EMBEDDING_DIM_1024] = {
+            let mut out = [0f32; EMBEDDING_DIM_1024];
+            for i in 0..EMBEDDING_DIM_1024 {
+                out[i] = v_en[i] + noise1024[i];
+            }
+            out
+        };
+        let v_other = pseudo_vector_1024(0x9999_8888_7777_6666);
+
+        let s_sim = p.project_1024(&v_sim);
+        let s_other = p.project_1024(&v_other);
+        let j_similar = a.jaccard(&s_sim);
+        let j_orth = a.jaccard(&s_other);
+        assert!(
+            j_similar > 0.45,
+            "similar 1024-D embeddings must overlap heavily, jaccard={j_similar}"
+        );
+        assert!(
+            j_orth < 0.10,
+            "unrelated 1024-D embeddings must barely overlap, jaccard={j_orth}"
+        );
+        assert_eq!(a.popcount(), DEFAULT_SDR_ACTIVE_BITS as u32);
+        assert_eq!(s_sim.popcount(), DEFAULT_SDR_ACTIVE_BITS as u32);
+        assert_eq!(s_other.popcount(), DEFAULT_SDR_ACTIVE_BITS as u32);
+
+        // 384-D backward compatibility: project_slice routes 384-D rows to
+        // the untouched legacy path (bit-identical), and 1024-D rows to the
+        // new path (bit-identical to project_1024).
+        let v384 = pseudo_vector(42);
+        assert_eq!(p.project_slice(&v384), p.project_384(&v384));
+        assert_eq!(p.project_slice(&v_en), a);
+
+        // 1024-D SNN bridge path stays in range.
+        let topk = p.project_to_snn_top_k_1024(&v_en);
         assert_eq!(topk.len(), TOP_K_SPIKES);
         for &blk in topk.iter() {
             assert!((blk as usize) < SDR_BITS / 32);

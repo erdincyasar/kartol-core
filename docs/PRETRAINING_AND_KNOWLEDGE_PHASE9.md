@@ -200,6 +200,11 @@ Design (zero heap — `#[derive(Clone, Copy)]`, stack-only buffers, no
   safely for non-384 lengths), and `project_to_snn_top_k` (delegates to
   `PopulationEncoder::project_to_snn_top_k`) round out the API. Re-exported
   from `src/cognition/mod.rs` and `src/lib.rs`.
+- **Phase 18 Step 4B — 1024-D path**: `EMBEDDING_DIM_1024 = 1024`,
+  `project_1024(&[f32; 1024]) -> Sdr2048` (same WTA core, taps hash into the
+  1024-wide space via a dim-parameterized `tap`), `project_to_snn_top_k_1024`,
+  and `project_slice` routing 1024-D rows to the new path. The 384-D path is
+  bit-identical (unit-tested: `project_1024_preserves_cosine_overlap_and_keeps_384_compat`).
 
 Locality guarantee (unit-tested offline): cosine-similar embeddings (e.g. a
 "translation" pair `v_tr = v_en + small noise`) yield `jaccard > 0.45` SDR
@@ -589,3 +594,10 @@ python3 tools/knowledge/cloud_pilot_runner.py \
 ### 4. Evaluation & Automated Graduation Gate (`tools/eval/`, Step 4A)
 - `tools/eval/forecast_ledger.py`: dated probabilistic thesis ledger (`add`, `resolve`, `report`) computing Brier score and 5-bin ECE matching `MetacognitiveMonitor`.
 - `tools/eval/kcc_gate_1.py`: 5-metric `KCC-GATE-1` graduation gate (tool-call %, trap resistance %, error recovery %, Brier/ECE, and `llama-server` p50/p95/p99 latency) with offline `--mock-server` CI mode (`python3 -m unittest tools/eval/test_eval.py`: `4/4` passing; `tools/knowledge/test_knowledge.py`: `26/26` passing).
+
+### 5. Full 1024-D Semantic Eye (`tools/knowledge/semantic_eye.py`, Step 4B)
+- `tools/knowledge/semantic_eye.py` (stdlib-only at import time): blockwise INT8 quantization (`BLOCK_SIZE = 32`, per-block `scale = max_abs / 127`, clamp ±127) with a deterministic cosine gate — `verify_int8_cosine_gate` requires `mean_cosine > 0.99` AND `min_cosine > 0.98` over 32 mock 1024-D vectors before any export is accepted. Heavy deps (`torch`, `transformers`, `onnxruntime`) are lazy-imported ONLY inside `export_blockwise_int8_onnx` / `CpuOnnxEmbedder`, which clear `CUDA_VISIBLE_DEVICES` first and use `CPUExecutionProvider` only (0 MB VRAM). CLI: `verify-gate --mock`, `export-onnx`, `embed`.
+- `query_knowledge.py` gains `--onnx-model PATH` (CPU-only ONNX query embedding via lazy `semantic_eye.CpuOnnxEmbedder`, graceful FTS5 fallback on failure) and `--embed-dim INT` (default 1024, legacy 384 supported); explicit `--query-vec-json` vectors are trusted as-is and dim-mismatched DB rows are skipped safely by `semantic_search`.
+- `SemanticProjector` gains the bit-identical-compat 1024-D path (`project_1024`, `project_to_snn_top_k_1024`, `project_slice` routing) described in Step 2A above.
+
+Verification (Step 4B): `python3 tools/knowledge/semantic_eye.py verify-gate --mock` → `passed: true, mean_cosine ≈ 0.99999`; `python3 -m unittest tools/knowledge/test_knowledge.py` → `30/30`; `cargo test --lib cognition::semantic_projector` → `3/3`; `cargo test --test phase9_pretrain` → `3/3`; `cargo clippy --all-targets --all-features` → 0 new warnings in touched files.

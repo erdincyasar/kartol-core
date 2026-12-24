@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "build_knowledge.py")
 QUERY = os.path.join(HERE, "query_knowledge.py")
 DYNAMIC = os.path.join(HERE, "dynamic_knowledge.py")
+SEMANTIC = os.path.join(HERE, "semantic_eye.py")
 
 PY = sys.executable or "python3"
 
@@ -922,6 +923,73 @@ class ProCurriculumTest(unittest.TestCase):
             self.assertEqual(len(manifest["sources"]), 3)
         finally:
             cpr.run = original_run
+
+
+class SemanticEye1024Test(unittest.TestCase):
+    """Phase 18 Step 4B — 1024-D blockwise INT8 semantic eye contract."""
+
+    @staticmethod
+    def _load_semantic_eye():
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import importlib
+
+        import semantic_eye  # noqa: PLC0415 - lazy test import
+
+        return importlib.reload(semantic_eye)
+
+    def test_semantic_eye_1024d_blockwise_int8_passes_cosine_099_gate(self):
+        se = self._load_semantic_eye()
+        vecs = se.mock_fp32_vectors(count=32, dim=1024)
+        int8_vecs = [se.quantize_int8_blockwise(v) for v in vecs]
+        deq = [se.dequantize_int8_blockwise(q, s) for (q, s) in int8_vecs]
+        gate = se.verify_int8_cosine_gate(vecs, deq)
+        self.assertTrue(gate.passed, f"gate failed: {gate}")
+        self.assertGreater(gate.mean_cosine, 0.99)
+        self.assertGreater(gate.min_cosine, se.MIN_SAMPLE_COSINE)
+        self.assertEqual(gate.count, 32)
+
+    def test_semantic_eye_gate_rejects_corrupted_quantization(self):
+        se = self._load_semantic_eye()
+        vecs = se.mock_fp32_vectors(count=32, dim=1024)
+        int8_vecs = [se.quantize_int8_blockwise(v) for v in vecs]
+        # Corrupt every other quantized vector so the gate must reject.
+        corrupted = []
+        for i, (q, s) in enumerate(int8_vecs):
+            if i % 2 == 0:
+                q = list(q)
+                for j in range(0, len(q), 7):
+                    q[j] = -q[j]
+                corrupted.append((q, s))
+            else:
+                corrupted.append((q, s))
+        deq = [se.dequantize_int8_blockwise(q, s) for (q, s) in corrupted]
+        gate = se.verify_int8_cosine_gate(vecs, deq)
+        self.assertFalse(gate.passed)
+
+    def test_semantic_eye_cli_mock_gate_and_query_flag(self):
+        # CLI mock gate exits 0 and reports a passing cosine gate.
+        r = subprocess.run(
+            [PY, SEMANTIC, "verify-gate", "--mock"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertTrue(payload["passed"])
+        self.assertGreater(payload["mean_cosine"], 0.99)
+
+        # Query CLI exposes the Phase 18 Step 4B flags.
+        h = subprocess.run(
+            [PY, QUERY, "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(h.returncode, 0)
+        self.assertIn("--onnx-model", h.stdout)
+        self.assertIn("--embed-dim", h.stdout)
 
 
 if __name__ == "__main__":
