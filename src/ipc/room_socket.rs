@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 /// Fixed channel index reserved for social presence/utterances in `ContingencyTracker`.
 pub const SOCIAL_CHANNEL: usize = 63;
 pub const MAX_PEERS: usize = 8;
+/// Maximum accepted line length (in bytes) before the buffer overflow
+/// state machine kicks in: oversize lines are dropped, counted, and
+/// reported instead of silently leaking trailing garbage.
+pub const MAX_LINE_BYTES: usize = 8192;
 
 /// Compute default user-private Unix socket path (`$XDG_RUNTIME_DIR/kartol/kartol.sock`).
 pub fn default_socket_path() -> PathBuf {
@@ -52,6 +56,10 @@ pub enum RoomInbound {
 struct Peer {
     stream: UnixStream,
     buf: Vec<u8>,
+    /// Set while trailing bytes of a dropped oversize line are being
+    /// discarded up to the next `\n`, so multi-chunk oversize lines never
+    /// leak their tail as a fake utterance.
+    discarding_oversize: bool,
 }
 
 /// Non-blocking multi-peer Unix socket server + optional `insights.jsonl` sink.
@@ -60,6 +68,7 @@ pub struct RoomServer {
     listener: UnixListener,
     peers: Vec<Peer>,
     insights: Option<BufWriter<File>>,
+    dropped_oversize_lines: u64,
 }
 
 impl RoomServer {
@@ -96,6 +105,7 @@ impl RoomServer {
             listener,
             peers: Vec::with_capacity(MAX_PEERS),
             insights,
+            dropped_oversize_lines: 0,
         })
     }
 
@@ -109,6 +119,12 @@ impl RoomServer {
         &self.sock_path
     }
 
+    /// Total number of oversize (> `MAX_LINE_BYTES`) lines dropped so far.
+    #[inline]
+    pub fn dropped_oversize_lines(&self) -> u64 {
+        self.dropped_oversize_lines
+    }
+
     /// Non-blocking poll for newly arrived peers and newline-delimited utterances.
     pub fn poll_inbound(&mut self, out: &mut Vec<RoomInbound>) {
         // Accept newly entering peers
@@ -119,6 +135,7 @@ impl RoomServer {
                         self.peers.push(Peer {
                             stream,
                             buf: Vec::with_capacity(512),
+                            discarding_oversize: false,
                         });
                         out.push(RoomInbound::PeerEntered);
                     }
@@ -140,9 +157,35 @@ impl RoomServer {
                         break;
                     }
                     Ok(n) => {
-                        self.peers[idx].buf.extend_from_slice(&tmp[..n]);
+                        let mut slice: &[u8] = &tmp[..n];
+                        // Tail-discard state: drop everything up to the first
+                        // `\n` so a multi-chunk oversize line never leaks its
+                        // trailing garbage as a fake utterance.
+                        if self.peers[idx].discarding_oversize {
+                            match slice.iter().position(|&b| b == b'\n') {
+                                None => {
+                                    slice = &[];
+                                }
+                                Some(nl) => {
+                                    self.peers[idx].discarding_oversize = false;
+                                    slice = &slice[nl + 1..];
+                                }
+                            }
+                        }
+                        if !slice.is_empty() {
+                            self.peers[idx].buf.extend_from_slice(slice);
+                        }
                         // Extract complete lines
                         while let Some(nl) = self.peers[idx].buf.iter().position(|&b| b == b'\n') {
+                            if nl > MAX_LINE_BYTES {
+                                // Oversize line: drain and drop it without
+                                // emitting a `HumanUtterance`.
+                                self.peers[idx].buf.drain(..=nl);
+                                self.dropped_oversize_lines =
+                                    self.dropped_oversize_lines.saturating_add(1);
+                                self.notify_oversize_drop(idx, MAX_LINE_BYTES);
+                                continue;
+                            }
                             let line_bytes: Vec<u8> = self.peers[idx].buf.drain(..=nl).collect();
                             if let Ok(s) = std::str::from_utf8(&line_bytes) {
                                 let trimmed = s.trim();
@@ -151,8 +194,15 @@ impl RoomServer {
                                 }
                             }
                         }
-                        if self.peers[idx].buf.len() > 8192 {
+                        // Still no terminating `\n` and buffer exceeded the
+                        // limit: discard the partial line and enter the
+                        // tail-discard state until the next `\n` arrives.
+                        if self.peers[idx].buf.len() > MAX_LINE_BYTES {
                             self.peers[idx].buf.clear();
+                            self.peers[idx].discarding_oversize = true;
+                            self.dropped_oversize_lines =
+                                self.dropped_oversize_lines.saturating_add(1);
+                            self.notify_oversize_drop(idx, MAX_LINE_BYTES);
                         }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -235,6 +285,28 @@ impl RoomServer {
         }
     }
 
+    /// Notify the offending peer, `insights.jsonl`, and `stderr` that an
+    /// oversize line (> `limit` bytes) was dropped from peer `peer_idx`.
+    /// Never panics or disconnects solely on a warning write: transient
+    /// `WouldBlock`/write errors are ignored.
+    fn notify_oversize_drop(&mut self, peer_idx: usize, limit: usize) {
+        eprintln!(
+            "[room_socket] warning: dropped oversize line (> {} bytes) from peer #{} (total_dropped={})",
+            limit,
+            peer_idx,
+            self.dropped_oversize_lines
+        );
+        let frame = "{\"t_ms\":0,\"from\":\"system\",\"text\":\"warning: oversize line (>8192 bytes) dropped\"}\n";
+        if let Some(peer) = self.peers.get_mut(peer_idx) {
+            let _ = peer.stream.write_all(frame.as_bytes());
+            let _ = peer.stream.flush();
+        }
+        if let Some(ref mut w) = self.insights {
+            let _ = w.write_all(frame.as_bytes());
+            let _ = w.flush();
+        }
+    }
+
     /// Record a silent internal insight (endogenous observation) to
     /// `insights.jsonl` only; never broadcast to room peers.
     pub fn record_insight(&mut self, t_ms: u64, verdict: &str, confidence: f32, summary: &str) {
@@ -276,9 +348,9 @@ fn push_escaped(out: &mut String, raw: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::RoomServer;
+    use super::{RoomServer, RoomInbound, MAX_LINE_BYTES};
     use std::fs;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -347,6 +419,107 @@ mod tests {
 
         let log = fs::read_to_string(&insights).unwrap();
         assert!(log.contains("\"from\":\"kartol\""));
+
+        drop(server);
+        drop(peer);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversize_line_without_newline_increments_counter_notifies_peer_and_discards_tail() {
+        let base = temp_base("oversize-no-nl");
+        let sock = base.join("room.sock");
+        let insights = base.join("insights.jsonl");
+        let mut server = RoomServer::bind(&sock, Some(&insights)).unwrap();
+
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        let mut inbound = Vec::new();
+        server.poll_inbound(&mut inbound);
+        assert_eq!(server.peer_count(), 1);
+
+        // Send MAX_LINE_BYTES + 2048 bytes of 'a' with no terminating newline.
+        let payload = vec![b'a'; MAX_LINE_BYTES + 2048];
+        peer.write_all(&payload).unwrap();
+        peer.flush().unwrap();
+        server.poll_inbound(&mut inbound);
+
+        assert_eq!(server.dropped_oversize_lines(), 1);
+        assert!(
+            !inbound
+                .iter()
+                .any(|m| matches!(m, RoomInbound::HumanUtterance(_))),
+            "oversize line must not emit a HumanUtterance: {:?}",
+            inbound
+        );
+        // The offending peer must receive the system warning frame.
+        peer.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut rbuf = [0u8; 4096];
+        let n = peer.read(&mut rbuf).unwrap_or(0);
+        let frame = String::from_utf8_lossy(&rbuf[..n]);
+        assert!(frame.contains("\"from\":\"system\""), "frame: {}", frame);
+        assert!(frame.contains("oversize line"), "frame: {}", frame);
+
+        // insights.jsonl must log the same warning.
+        let log = fs::read_to_string(&insights).unwrap();
+        assert!(log.contains("\"from\":\"system\""), "log: {}", log);
+        assert!(log.contains("oversize line"), "log: {}", log);
+
+        // Tail garbage followed by a normal line: only the normal line survives.
+        inbound.clear();
+        peer.write_all(b"tail_garbage\nnormal_msg\n").unwrap();
+        peer.flush().unwrap();
+        server.poll_inbound(&mut inbound);
+
+        assert_eq!(
+            inbound.len(),
+            1,
+            "tail garbage must be discarded cleanly: {:?}",
+            inbound
+        );
+        assert!(
+            matches!(&inbound[0], RoomInbound::HumanUtterance(s) if s == "normal_msg"),
+            "expected only HumanUtterance(\"normal_msg\"), got: {:?}",
+            inbound
+        );
+
+        drop(server);
+        drop(peer);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversize_single_line_with_newline_is_dropped_without_breaking_next_line() {
+        let base = temp_base("oversize-with-nl");
+        let sock = base.join("room.sock");
+        let insights = base.join("insights.jsonl");
+        let mut server = RoomServer::bind(&sock, Some(&insights)).unwrap();
+
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        let mut inbound = Vec::new();
+        server.poll_inbound(&mut inbound);
+        assert_eq!(server.peer_count(), 1);
+
+        // One write: oversize line + newline + a normal line + newline.
+        inbound.clear();
+        let mut payload = vec![b'x'; MAX_LINE_BYTES + 500];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"ok_line\n");
+        peer.write_all(&payload).unwrap();
+        peer.flush().unwrap();
+        server.poll_inbound(&mut inbound);
+
+        assert_eq!(server.dropped_oversize_lines(), 1);
+        assert_eq!(
+            inbound.len(),
+            1,
+            "only the ok_line utterance must survive: {:?}",
+            inbound
+        );
+        assert!(
+            matches!(&inbound[0], RoomInbound::HumanUtterance(s) if s == "ok_line"),
+            "expected only HumanUtterance(\"ok_line\"), got: {:?}",
+            inbound
+        );
 
         drop(server);
         drop(peer);
