@@ -24,6 +24,7 @@ BUILD = os.path.join(HERE, "build_knowledge.py")
 QUERY = os.path.join(HERE, "query_knowledge.py")
 DYNAMIC = os.path.join(HERE, "dynamic_knowledge.py")
 SEMANTIC = os.path.join(HERE, "semantic_eye.py")
+RERANKER = os.path.join(HERE, "reranker.py")
 
 PY = sys.executable or "python3"
 
@@ -990,6 +991,78 @@ class SemanticEye1024Test(unittest.TestCase):
         self.assertEqual(h.returncode, 0)
         self.assertIn("--onnx-model", h.stdout)
         self.assertIn("--embed-dim", h.stdout)
+
+
+class RerankerGovernorTest(unittest.TestCase):
+    """Phase 18 Step 4C — governor gate + offline top-20 mock rerank."""
+
+    @staticmethod
+    def _load_reranker():
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import importlib
+
+        import reranker  # noqa: PLC0415 - lazy test import
+
+        return importlib.reload(reranker)
+
+    def test_reranker_governor_gate_and_mock_top20_rerank(self):
+        rk = self._load_reranker()
+
+        # 1. Deterministic HardwareGovernor gate.
+        self.assertFalse(rk.should_run_reranker("Braked", 0.10))
+        self.assertFalse(rk.should_run_reranker("Healthy", 0.75))  # >= 75% CPU
+        self.assertFalse(rk.should_run_reranker("Warning", 0.90))
+        self.assertTrue(rk.should_run_reranker("Healthy", 0.20))
+        self.assertTrue(rk.should_run_reranker("Warning", 0.74))
+
+        # 2. Mock top-20 rerank: 25 fused candidates where lexical coverage
+        #    order differs from the incoming (RRF) order; the reranker must
+        #    cap at RERANK_TOP_K and surface the best-covered chunk first.
+        query = "alpha beta gamma delta"
+        q_tokens = {"alpha", "beta", "gamma", "delta"}
+        fused = []
+        for cid in range(25):
+            if cid == 0:
+                text = "alpha beta gamma delta all four terms present"
+            else:
+                text = "alpha " + ("filler " * (cid + 1))  # only 1/4 coverage
+            fused.append((1.0 / (cid + 1), (cid + 100, "en", "src.md", 0.0, text)))
+        reranked = rk.mock_lexical_rerank(query, fused)
+        self.assertEqual(len(reranked), rk.RERANK_TOP_K)  # capped at top-20
+        self.assertEqual(reranked[0][1][0], 100)  # full-coverage chunk first
+        # Remaining slots keep RRF order among equal-coverage candidates.
+        self.assertEqual([row[0] for row in (r[1] for r in reranked[1:])],
+                         list(range(101, 120)))
+
+        # 3. CLI end-to-end: built DB, --mock rerank exits 0 with core rows;
+        #    Braked governor state skips the reranker (stderr note, exit 0).
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = os.path.join(tmp, "corpus")
+            os.makedirs(corpus)
+            with open(os.path.join(corpus, "doc.md"), "w", encoding="utf-8") as fh:
+                fh.write(TR_TEXT)
+            db = os.path.join(tmp, "kb.db")
+            b = run_build(corpus, db)
+            self.assertEqual(b.returncode, 0, b.stderr)
+
+            ok = subprocess.run(
+                [PY, RERANKER, "--db", db, "--query", "bilişsel sistem",
+                 "--mock", "--governor-state", "Healthy"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("[ÇEKİRDEK]", ok.stdout)
+            self.assertIn("lang=tr", ok.stdout)
+
+            braked = subprocess.run(
+                [PY, RERANKER, "--db", db, "--query", "bilişsel sistem",
+                 "--mock", "--governor-state", "Braked"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(braked.returncode, 0, braked.stderr)
+            self.assertIn("reranker skipped", braked.stderr)
+            self.assertIn("[ÇEKİRDEK]", braked.stdout)
 
 
 if __name__ == "__main__":

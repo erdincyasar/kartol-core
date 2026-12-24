@@ -601,37 +601,85 @@ impl HostToolBroker {
         // 0 MB VRAM red line: hide GPUs from the child process unconditionally,
         // even before the query CLI applies its own CPU default.
         cmd.env("CUDA_VISIBLE_DEVICES", "");
-        cmd.arg(&script)
-            .arg("--db")
-            .arg(db_path.to_string_lossy().as_ref())
-            .arg("--query")
-            .arg(query)
-            .arg("--limit")
-            .arg(limit.to_string());
-        if let Some(lang) = lang {
-            cmd.arg("--lang").arg(lang);
-        }
-        // Phase 17 Step 2B — forward the writable dynamic DB when it exists so
-        // the query CLI can merge `[DİNAMİK ...]` rows into the answer.
-        if dyn_path.exists() {
-            cmd.arg("--dynamic-db").arg(dyn_path.to_string_lossy().as_ref());
-        }
-        // Phase 17 Step 2A — hybrid RRF opt-in: embed the query with the
-        // configured sentence-transformer model on CPU only. A missing model
-        // degrades to FTS5-only inside the query CLI (exit 0), never here.
-        let embed_model = if hybrid {
-            std::env::var("KARTOL_KNOWLEDGE_EMBED_MODEL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+
+        // Phase 18 Step 4C — opt-in HNSW + CPU INT8 reranker cold path. When
+        // KARTOL_HNSW_INDEX or KARTOL_RERANKER_ONNX is set, delegate to the
+        // reranker CLI (HNSW + FTS5 RRF fusion, governor-gated top-20 rerank).
+        // With neither env var set, the default 0-VRAM FTS5 path below stays
+        // byte-identical.
+        let hnsw_index = std::env::var("KARTOL_HNSW_INDEX")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let reranker_onnx = std::env::var("KARTOL_RERANKER_ONNX")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut timeout_secs: u64 = 5;
+        if hnsw_index.is_some() || reranker_onnx.is_some() {
+            // Locate the reranker CLI relative to the broker root, with the
+            // same current-dir fallback used for the query CLI.
+            let reranker = self.root().join("tools/knowledge/reranker.py");
+            let reranker = if reranker.exists() {
+                reranker
+            } else {
+                PathBuf::from("tools/knowledge/reranker.py")
+            };
+            if !reranker.exists() {
+                return "error: reranker script not found (tools/knowledge/reranker.py)".to_string();
+            }
+            cmd.arg(&reranker)
+                .arg("--db")
+                .arg(db_path.to_string_lossy().as_ref())
+                .arg("--query")
+                .arg(query)
+                .arg("--limit")
+                .arg(limit.to_string());
+            if let Some(lang) = lang {
+                cmd.arg("--lang").arg(lang);
+            }
+            if let Some(ref p) = hnsw_index {
+                cmd.arg("--hnsw-index").arg(p);
+            }
+            if let Some(ref p) = reranker_onnx {
+                cmd.arg("--reranker-onnx").arg(p);
+            }
+            // ONNX model loading can be slow on a cold cache.
+            timeout_secs = 12;
         } else {
-            None
-        };
-        if let Some(ref model) = embed_model {
-            cmd.arg("--embed-model").arg(model).arg("--device").arg("cpu");
+            cmd.arg(&script)
+                .arg("--db")
+                .arg(db_path.to_string_lossy().as_ref())
+                .arg("--query")
+                .arg(query)
+                .arg("--limit")
+                .arg(limit.to_string());
+            if let Some(lang) = lang {
+                cmd.arg("--lang").arg(lang);
+            }
+            // Phase 17 Step 2B — forward the writable dynamic DB when it exists so
+            // the query CLI can merge `[DİNAMİK ...]` rows into the answer.
+            if dyn_path.exists() {
+                cmd.arg("--dynamic-db").arg(dyn_path.to_string_lossy().as_ref());
+            }
+            // Phase 17 Step 2A — hybrid RRF opt-in: embed the query with the
+            // configured sentence-transformer model on CPU only. A missing model
+            // degrades to FTS5-only inside the query CLI (exit 0), never here.
+            let embed_model = if hybrid {
+                std::env::var("KARTOL_KNOWLEDGE_EMBED_MODEL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if let Some(ref model) = embed_model {
+                cmd.arg("--embed-model").arg(model).arg("--device").arg("cpu");
+            }
+            // Model loading can be slow on a cold cache; pure FTS5 stays snappy.
+            timeout_secs = if embed_model.is_some() { 12 } else { 5 };
         }
-        // Model loading can be slow on a cold cache; pure FTS5 stays snappy.
-        let timeout_secs = if embed_model.is_some() { 12 } else { 5 };
         let mut child = match cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

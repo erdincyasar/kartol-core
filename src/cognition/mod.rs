@@ -35,6 +35,11 @@ pub use population_encoder::{
 };
 pub use sequence_organ::{SequencePrediction, SequencePredictionOrgan, URCHIN_NEURONS};
 pub use semantic_projector::{SemanticProjector, EMBEDDING_DIM};
+pub mod hnsw_int8;
+pub use hnsw_int8::{
+    HnswInt8Index, HnswSearchHit, HnswWorkerHandle, QuantizedVec1024, rrf_fuse, HNSW_DIM,
+    HNSW_EF_SEARCH, RERANK_TOP_K, RRF_K,
+};
 pub mod world_model;
 pub use world_model::{WorldModel, WorldModelError, WM_ACTION_DIM, WM_EVENT_DIM, WM_LATENT_DIM};
 pub use self_model::{

@@ -61,6 +61,8 @@ pub use cognition::{
     WorkspaceSource, GW_CAPACITY, GW_FEATURES,
     CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS,
     SemanticProjector, EMBEDDING_DIM,
+    HnswInt8Index, HnswSearchHit, HnswWorkerHandle, QuantizedVec1024, rrf_fuse,
+    HNSW_DIM, HNSW_EF_SEARCH, RERANK_TOP_K, RRF_K,
     SequencePrediction, SequencePredictionOrgan, URCHIN_NEURONS,
     WorldModel, WorldModelError, WM_ACTION_DIM, WM_EVENT_DIM, WM_LATENT_DIM,
     CapabilityState, GoalState, ResourceState, SelfModel, UncertaintyState, CAPABILITY_SLOTS,
