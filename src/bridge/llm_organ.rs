@@ -134,6 +134,16 @@ const RECENT_TURNS_CAP: usize = 6;
 /// (`INNER_THOUGHT_HISTORY` section, cold path only).
 const INNER_THOUGHTS_CAP: usize = 6;
 
+/// Phase 18 Step 4D: byte cap for the autobiographical summary line (`AUTOBIO`).
+/// The summary is rebuilt cold-path from the episodic SQLite store; the sidecar
+/// copy only carries the latest snapshot across restarts.
+const AUTOBIO_SUMMARY_CAP: usize = 4096;
+
+/// Phase 18 Step 4D: bounded number of unknown/legacy sidecar lines preserved
+/// verbatim across save/load roundtrips (forward compatibility: a future
+/// format never loses data an older build wrote).
+const PRESERVED_LINES_CAP: usize = 32;
+
 /// Phase 16 Step 2B: escape one sidecar field so `\`, `\n`, `\r`, `\t`
 /// survive the line/tab-delimited format. Pure; allocates only on the cold path.
 fn escape_sidecar_field(s: &str) -> String {
@@ -190,6 +200,13 @@ pub struct LlmOrgan {
     /// endogenous wake-up keeps continuity instead of starting with inner
     /// amnesia. Newest last.
     inner_thoughts: VecDeque<String>,
+    /// Phase 18 Step 4D: latest autobiographical summary snapshot (rebuilt
+    /// cold-path from the episodic SQLite store, persisted as the `AUTOBIO`
+    /// sidecar line). Empty when the episodic layer is disabled.
+    autobio_summary: String,
+    /// Phase 18 Step 4D: unknown/legacy sidecar lines kept verbatim so
+    /// save/load roundtrips never drop data this build does not understand.
+    preserved_lines: Vec<String>,
 }
 
 impl LlmOrgan {
@@ -200,6 +217,8 @@ impl LlmOrgan {
             window_start: Instant::now(),
             recent_turns: VecDeque::with_capacity(RECENT_TURNS_CAP),
             inner_thoughts: VecDeque::with_capacity(INNER_THOUGHTS_CAP),
+            autobio_summary: String::new(),
+            preserved_lines: Vec::new(),
         }
     }
 
@@ -277,6 +296,36 @@ impl LlmOrgan {
         self.inner_thoughts.iter().cloned().collect()
     }
 
+    /// Phase 18 Step 4D: install the latest autobiographical summary snapshot
+    /// (rebuilt cold-path from the episodic SQLite store by the daemon).
+    /// Trims surrounding whitespace; an empty/whitespace-only summary clears
+    /// the field so the `AUTOBIO` line disappears from the next save.
+    pub fn set_autobio_summary(&mut self, summary: &str) {
+        let trimmed = summary.trim();
+        self.autobio_summary = if trimmed.is_empty() {
+            String::new()
+        } else {
+            truncate_utf8(trimmed.to_string(), AUTOBIO_SUMMARY_CAP)
+        };
+    }
+
+    /// Phase 18 Step 4D: read-only view of the current autobiographical
+    /// summary snapshot. Cold path only; never in the hot loop.
+    pub fn autobio_summary(&self) -> &str {
+        &self.autobio_summary
+    }
+
+    /// Phase 18 Step 4D: append the `AUTOBIO_MEMORY` section to the user
+    /// content when a summary snapshot is present. No-op when unset, so
+    /// prompts stay byte-identical for organs without the episodic layer.
+    fn append_autobio_history(&self, user_content: &mut String) {
+        if self.autobio_summary.is_empty() {
+            return;
+        }
+        user_content.push_str("\nAUTOBIO_MEMORY:");
+        user_content.push_str(&self.autobio_summary);
+    }
+
     /// Phase 16 Step 2B: persist the autobiographical memory (`recent_turns` +
     /// `inner_thoughts`) into a simple line-delimited UTF-8 sidecar file.
     ///
@@ -288,7 +337,11 @@ impl LlmOrgan {
     /// ```text
     /// T\t<role>\t<text>      // a recent room turn (role: user|kartol)
     /// I\t<thought>           // an inner observation/hypothesis
+    /// AUTOBIO\t<summary>     // Phase 18 Step 4D: episodic-store summary snapshot
     /// ```
+    ///
+    /// Unknown/legacy lines are preserved verbatim (bounded by
+    /// `PRESERVED_LINES_CAP`) so a roundtrip never drops data.
     ///
     /// The write is atomic: content goes to `<path>.tmp`, is flushed with
     /// `sync_all`, then renamed over the target, so a crash never leaves a
@@ -305,6 +358,14 @@ impl LlmOrgan {
         }
         for thought in &self.inner_thoughts {
             let _ = writeln!(buf, "I\t{}", escape_sidecar_field(thought));
+        }
+        // Phase 18 Step 4D: autobiographical summary snapshot (if any).
+        if !self.autobio_summary.is_empty() {
+            let _ = writeln!(buf, "AUTOBIO\t{}", escape_sidecar_field(&self.autobio_summary));
+        }
+        // Phase 18 Step 4D: preserve unknown/legacy lines verbatim.
+        for line in &self.preserved_lines {
+            let _ = writeln!(buf, "{}", line);
         }
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
@@ -333,11 +394,15 @@ impl LlmOrgan {
                 // Corrupt/unreadable sidecar: continue with EMPTY history.
                 self.recent_turns.clear();
                 self.inner_thoughts.clear();
+                self.autobio_summary.clear();
+                self.preserved_lines.clear();
                 return Err(e);
             }
         };
         self.recent_turns.clear();
         self.inner_thoughts.clear();
+        self.autobio_summary.clear();
+        self.preserved_lines.clear();
         for line in content.lines() {
             if let Some(rest) = line.strip_prefix("T\t") {
                 if let Some(pos) = rest.find('\t') {
@@ -352,8 +417,21 @@ impl LlmOrgan {
                 if !t.trim().is_empty() {
                     self.inner_thoughts.push_back(t);
                 }
+            } else if let Some(summary) = line.strip_prefix("AUTOBIO\t") {
+                // Phase 18 Step 4D: autobiographical summary snapshot.
+                let t = unescape_sidecar_field(summary);
+                if !t.trim().is_empty() {
+                    self.autobio_summary = truncate_utf8(t, AUTOBIO_SUMMARY_CAP);
+                }
+            } else if !line.trim().is_empty() {
+                // Phase 18 Step 4D: unknown/legacy lines are preserved
+                // verbatim (bounded) instead of dropped, so a roundtrip
+                // never loses data this build does not understand.
+                if self.preserved_lines.len() < PRESERVED_LINES_CAP {
+                    self.preserved_lines.push(line.to_string());
+                }
             }
-            // Unknown or malformed lines are skipped (forward compatibility).
+            // Blank lines and malformed known-tag lines are skipped.
         }
         while self.recent_turns.len() > RECENT_TURNS_CAP {
             self.recent_turns.pop_front();
@@ -424,6 +502,9 @@ impl LlmOrgan {
         }
         self.append_recent_history(&mut user_content);
         self.append_inner_thoughts(&mut user_content);
+        // Phase 18 Step 4D: episodic-store autobiographical summary (no-op
+        // when the episodic layer is disabled or has no verified history).
+        self.append_autobio_history(&mut user_content);
         // The epistemic packet goes LAST: it is low-priority background state,
         // not the actionable request.
         let _ = write!(user_content, "\nEPISTEMIC_STATE={}", epistemic_packet_json);
@@ -974,6 +1055,43 @@ mod tests {
         assert_eq!(turns[0].0, "user");
         assert_eq!(turns[0].1, "valid satir\nsatir");
         assert_eq!(turns[1].0, "kartol");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sidecar_roundtrips_autobiographical_summary_and_legacy_lines() {
+        let path = temp_sidecar_path("autobio");
+        // A legacy-format sidecar with an AUTOBIO line and an unknown line.
+        std::fs::write(
+            &path,
+            b"T\tuser\tmerhaba\nI\t\xc3\xa7\xc3\xa7 gozlem\nAUTOBIO\t\xc3\xb6zet: 3 do\xc4\x9frulanm\xc4\xb1\xc5\x9f ba\xc5\x9far\xc4\xb1\nX\tbilinmeyen etiket\n",
+        )
+        .unwrap();
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        assert!(organ.load_memory_sidecar(&path).is_ok());
+        assert_eq!(organ.recent_turns_snapshot().len(), 1);
+        assert_eq!(organ.inner_thoughts_snapshot().len(), 1);
+        assert_eq!(organ.autobio_summary(), "özet: 3 doğrulanmış başarı");
+        assert_eq!(organ.preserved_lines, vec!["X\tbilinmeyen etiket".to_string()]);
+
+        // Update the summary with nasty separators; save; reload.
+        organ.set_autobio_summary("yeni özet\tsekme ve\nsatır");
+        assert!(organ.save_memory_sidecar(&path).is_ok());
+        let mut fresh = LlmOrgan::new(LlmConfig::default());
+        assert!(fresh.load_memory_sidecar(&path).is_ok());
+        assert_eq!(fresh.autobio_summary(), "yeni özet\tsekme ve\nsatır");
+        // Legacy turns/thoughts and the unknown line all survive verbatim.
+        assert_eq!(fresh.recent_turns_snapshot().len(), 1);
+        assert_eq!(fresh.inner_thoughts_snapshot().len(), 1);
+        assert_eq!(fresh.preserved_lines, vec!["X\tbilinmeyen etiket".to_string()]);
+
+        // Clearing the summary removes the AUTOBIO line on the next save.
+        fresh.set_autobio_summary("");
+        assert!(fresh.save_memory_sidecar(&path).is_ok());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("AUTOBIO\t"));
+        // The unknown line is still preserved.
+        assert!(content.contains("X\tbilinmeyen etiket"));
         let _ = std::fs::remove_file(&path);
     }
 

@@ -98,6 +98,10 @@ struct Config {
     no_desktop_sensory: bool,
     policy_path: Option<PathBuf>,
     urchin_weights: Option<PathBuf>,
+    /// Phase 18 Step 4D: episodic event store SQLite DB (three-layer memory).
+    /// When set, causally VERIFIED local action outcomes are recorded to
+    /// `tools/knowledge/episodic_store.py` via a non-blocking cold-path child.
+    episodic_db: Option<PathBuf>,
 }
 
 fn parse_args() -> Config {
@@ -122,6 +126,7 @@ fn parse_args() -> Config {
         no_desktop_sensory: false,
         policy_path: None,
         urchin_weights: None,
+        episodic_db: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -233,6 +238,11 @@ fn parse_args() -> Config {
                     cfg.urchin_weights = Some(PathBuf::from(p));
                 }
             }
+            "--episodic-db" => {
+                if let Some(p) = args.next() {
+                    cfg.episodic_db = Some(PathBuf::from(p));
+                }
+            }
             _ => {}
         }
     }
@@ -266,6 +276,7 @@ fn print_usage() {
     println!("  --sandbox-readonly      LLM araç politikasını salt-okunur yap");
     println!("  --policy <PATH>         policy.conf dosya yolu (varsayılan: ~/.config/kartol/policy.conf)");
     println!("  --urchin-weights <PATH> URCN1 ağırlık dosyası; verilirse bağımsız URCHIN dizi-tahmin organı yüklenir (varsayılan: kapalı)");
+    println!("  --episodic-db <PATH>     Epizodik olay veritabanı (SQLite); verilirse doğrulanmış yerel eylem sonuçları soğuk-yol alt süreciyle episodic_store.py'ye kaydedilir (varsayılan: kapalı)");
 }
 
 /// Pure predicate: the social-credit timeout timer is armed only when the
@@ -291,6 +302,79 @@ const DYN_PRUNE_INTERVAL_US: u64 = 300_000_000;
 /// `now_us` ever precedes `last_prune_us` (clock adjustments).
 fn dynamic_prune_ready(last_prune_us: u64, now_us: u64, interval_us: u64) -> bool {
     now_us.saturating_sub(last_prune_us) >= interval_us
+}
+
+/// Phase 18 Step 4D: locate `tools/knowledge/episodic_store.py` relative to
+/// the CWD first, then to the manifest dir (same resolution pattern as the
+/// dynamic-prune cold path). Returns `None` when the script is absent.
+fn episodic_store_script() -> Option<PathBuf> {
+    let rel = PathBuf::from("tools/knowledge/episodic_store.py");
+    if rel.exists() {
+        return Some(rel);
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/knowledge/episodic_store.py");
+    if manifest.exists() {
+        return Some(manifest);
+    }
+    None
+}
+
+/// Pure name mapping for episodic records: `ActionSelection::core_index` ->
+/// the action-core name written into the episodic event.
+fn episodic_action_name(core_idx: usize) -> &'static str {
+    match core_idx {
+        0 => "N_OBSERVE",
+        1 => "N_EXPLORE",
+        2 => "N_CONSOLIDATE",
+        _ => "N_SUMMON_LLM",
+    }
+}
+
+/// Phase 18 Step 4D: non-blocking cold-path record of ONE causally verified
+/// local action outcome into the episodic SQLite store (dyn-prune pattern:
+/// null stdio, GPU hidden — 0 MB VRAM red line). The caller owns exactly one
+/// in-flight child at a time; any failure is swallowed (best effort, never
+/// blocks the cognitive loop). WIREHEAD GUARD: only verified outcomes
+/// (`--verified 1`) are ever recorded; unverified LLM outputs never reach
+/// this path.
+fn spawn_episodic_record(
+    db: &std::path::Path,
+    core_idx: usize,
+    outcome: f32,
+    now_us: u64,
+    over_tension: f32,
+) -> Option<std::process::Child> {
+    let script = episodic_store_script()?;
+    let action = episodic_action_name(core_idx);
+    let outcome_name = if outcome >= 0.5 { "success" } else { "failure" };
+    let prediction_error = (1.0f32 - outcome).clamp(0.0, 1.0);
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg(script)
+        .arg("record")
+        .arg("--db")
+        .arg(db.to_string_lossy().as_ref())
+        .arg("--observation")
+        .arg(format!("dongu_{}.tension={:.3}", action, over_tension))
+        .arg("--prediction")
+        .arg(format!("{} eylemi nedensel sonuc uretecek", action))
+        .arg("--confidence")
+        .arg("1.0")
+        .arg("--action")
+        .arg(action)
+        .arg("--outcome")
+        .arg(outcome_name)
+        .arg("--prediction-error")
+        .arg(format!("{:.3}", prediction_error))
+        .arg("--verified")
+        .arg("1")
+        .arg("--t-us")
+        .arg(now_us.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // 0 MB VRAM red line: hide GPUs from the child.
+    cmd.env("CUDA_VISIBLE_DEVICES", "");
+    cmd.spawn().ok()
 }
 
 /// Pure predicate: refractory cooldown for endogenous (curiosity-driven) LLM
@@ -1195,6 +1279,9 @@ fn main() -> io::Result<()> {
     // child at a time, gated by the `DYN_PRUNE_INTERVAL_US` cooldown.
     let mut last_dyn_prune_us: u64 = 0;
     let mut dyn_prune_child: Option<std::process::Child> = None;
+    // Phase 18 Step 4D — episodic record state: one non-blocking child at a
+    // time (no cooldown needed; spawns are rare — only on verified outcomes).
+    let mut episodic_child: Option<std::process::Child> = None;
     // Emit the first heartbeat immediately on the first loop iteration (then
     // every `report_us`): even a very short-lived daemon must leave at least
     // one telemetry line in the JSONL log.
@@ -1667,6 +1754,16 @@ fn main() -> io::Result<()> {
             .unwrap_or(false);
         if dyn_prune_done {
             dyn_prune_child = None;
+        }
+
+        // Phase 18 Step 4D — reap a finished episodic record child
+        // (non-blocking; the next verified outcome may then spawn a new one).
+        let episodic_done = episodic_child
+            .as_mut()
+            .map(|c| matches!(c.try_wait(), Ok(Some(_)) | Err(_)))
+            .unwrap_or(false);
+        if episodic_done {
+            episodic_child = None;
         }
 
         // 3) Every 1000 ms: /proc + optional NVML -> HardwareGovernor (decoupled from serotonin).
@@ -2226,6 +2323,21 @@ fn main() -> io::Result<()> {
                 ) {
                     Some(outcome) => {
                         metacog.observe_action_outcome(pending.core_idx, outcome);
+                        // Phase 18 Step 4D — record the causally VERIFIED local
+                        // outcome into the episodic store (non-blocking cold
+                        // path; only when `--episodic-db` is set). WIREHEAD
+                        // GUARD: unverified LLM outputs never take this path.
+                        if let Some(ref db) = cfg.episodic_db {
+                            if episodic_child.is_none() {
+                                episodic_child = spawn_episodic_record(
+                                    db,
+                                    pending.core_idx,
+                                    outcome,
+                                    now_us,
+                                    over_tension,
+                                );
+                            }
+                        }
                     }
                     None => metacog.capability.record_suppressed(),
                 }

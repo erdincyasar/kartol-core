@@ -25,6 +25,12 @@ QUERY = os.path.join(HERE, "query_knowledge.py")
 DYNAMIC = os.path.join(HERE, "dynamic_knowledge.py")
 SEMANTIC = os.path.join(HERE, "semantic_eye.py")
 RERANKER = os.path.join(HERE, "reranker.py")
+EPISODIC = os.path.join(HERE, "episodic_store.py")
+
+# Phase 18 Step 4D: import the episodic store module directly (stdlib only).
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import episodic_store as episodic  # noqa: E402
 
 PY = sys.executable or "python3"
 
@@ -1063,6 +1069,121 @@ class RerankerGovernorTest(unittest.TestCase):
             self.assertEqual(braked.returncode, 0, braked.stderr)
             self.assertIn("reranker skipped", braked.stderr)
             self.assertIn("[ÇEKİRDEK]", braked.stdout)
+
+
+class EpisodicStoreTests(unittest.TestCase):
+    """Phase 18 Step 4D — episodic SQLite store + autobiographical summary."""
+
+    def test_episodic_store_record_delayed_reward_and_fts_query(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "episodic.db")
+            conn = episodic.open_episodic_db(db)
+            try:
+                t0 = 1_000_000
+                # Kaydet: doğrulanmış keşif olayı (daemon'ın yerel nedensel
+                # atıf yolu `--verified 1` ile yazar).
+                eid = episodic.record_event(
+                    conn,
+                    observation="oda sessiz, yeni pencere açıldı",
+                    prediction="keşif bilgilere yol açacak",
+                    confidence=0.7,
+                    action="N_EXPLORE",
+                    outcome="pending",
+                    prediction_error=0.3,
+                    t_us=t0,
+                    evidence_verified=True,
+                )
+                self.assertIsInstance(eid, int)
+                # ~45 sn sonra gecikmeli ödül: kullanıcı onayı geldi.
+                ok = episodic.resolve_delayed_reward(
+                    conn,
+                    event_id=eid,
+                    reward=0.8,
+                    user_correction="kullanıcı keşfi onayladı",
+                    verified=True,
+                    resolved_at_us=t0 + 45_000_000,
+                )
+                self.assertTrue(ok)
+                row = conn.execute(
+                    "SELECT * FROM episodic_events WHERE event_id = ?", (eid,)
+                ).fetchone()
+                self.assertEqual(row["delayed_reward"], 0.8)
+                self.assertEqual(row["resolved_at_us"], t0 + 45_000_000)
+                self.assertEqual(row["evidence_verified"], 1)
+                # FTS5 sorgusu olayı bulmalı (token tırnaklara sarılır).
+                hits = episodic.query_events(conn, "keşif", limit=5)
+                self.assertIn(eid, [h["event_id"] for h in hits])
+                # CLI uçtan uca: record `event_id=` basar, resolve-reward çalışır.
+                rec = subprocess.run(
+                    [PY, EPISODIC, "record", "--db", db,
+                     "--observation", "CLI olay", "--prediction", "CLI tahmin",
+                     "--confidence", "0.5", "--action", "N_OBSERVE",
+                     "--outcome", "success", "--prediction-error", "0.5",
+                     "--verified", "1"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(rec.returncode, 0, rec.stderr)
+                self.assertTrue(rec.stdout.startswith("event_id="), rec.stdout)
+                cli_eid = int(rec.stdout.strip().split("=", 1)[1])
+                res = subprocess.run(
+                    [PY, EPISODIC, "resolve-reward", "--db", db,
+                     "--event-id", str(cli_eid), "--reward", "0.9"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("resolved=1", res.stdout)
+            finally:
+                conn.close()
+
+    def test_episodic_store_autobiographical_summary_marks_unverified(self):
+        # WIREHEAD KORUMASI: doğrulanmamış girdiler `[unverified]` olarak
+        # işaretlenir ve doğrulanmış başarı sayacına katılmaz.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "episodic.db")
+            conn = episodic.open_episodic_db(db)
+            try:
+                episodic.record_event(
+                    conn,
+                    observation="gerçek doğrulanmış başarı",
+                    prediction="tahmin",
+                    confidence=0.9,
+                    action="N_CONSOLIDATE",
+                    outcome="success",
+                    prediction_error=0.1,
+                    t_us=100,
+                    evidence_verified=True,
+                )
+                episodic.record_event(
+                    conn,
+                    observation="ham doğrulanmamış LLM iddiası",
+                    prediction="tahmin",
+                    confidence=0.2,
+                    action="N_OBSERVE",
+                    outcome="failure",
+                    prediction_error=0.8,
+                    t_us=200,
+                    evidence_verified=False,
+                )
+                summary = episodic.build_autobiographical_summary(conn, limit=10)
+                self.assertIn("verified=1", summary)
+                self.assertIn("unverified=1", summary)
+                self.assertIn("- [verified]", summary)
+                self.assertIn("- [unverified]", summary)
+                # Doğrulanmamış metin YALNIZCA [unverified] satırında görünür;
+                # doğrulanmış satıra asla sızmaz (wirehead koruması).
+                verified_lines = [
+                    ln for ln in summary.splitlines() if ln.startswith("- [verified]")
+                ]
+                self.assertEqual(len(verified_lines), 1)
+                self.assertIn("gerçek doğrulanmış başarı", verified_lines[0])
+                self.assertNotIn("ham doğrulanmamış", verified_lines[0])
+                unverified_lines = [
+                    ln for ln in summary.splitlines() if ln.startswith("- [unverified]")
+                ]
+                self.assertEqual(len(unverified_lines), 1)
+                self.assertIn("ham doğrulanmamış", unverified_lines[0])
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":
