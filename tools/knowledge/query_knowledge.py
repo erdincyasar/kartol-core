@@ -170,23 +170,33 @@ def semantic_search(
     ]
 
 
-def embed_query(model_name: str, query: str) -> list[float] | None:
+def embed_query(
+    model_name: str, query: str, device: str = "cpu"
+) -> list[float] | None:
     """Embed the query with a sentence-transformer model (lazy import ONLY
-    when explicitly requested). Returns None on missing package so the CLI
-    degrades gracefully to FTS5-only search."""
+    when explicitly requested). Returns None on missing package or model
+    load failure so the CLI degrades gracefully to FTS5-only search.
+
+    0 MB VRAM guarantee: when `device == "cpu"`, `CUDA_VISIBLE_DEVICES` is
+    cleared BEFORE the lazy import so sentence-transformers can never
+    allocate GPU memory, regardless of host hardware."""
+    if device == "cpu":
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
     try:
         from sentence_transformers import SentenceTransformer  # lazy import
-    except ImportError:
+
+        model = SentenceTransformer(
+            model_name, device=None if device == "auto" else device
+        )
+        vec = model.encode([query], normalize_embeddings=True, show_progress_bar=False)
+        return [float(x) for x in vec[0]]
+    except Exception as exc:  # missing package OR offline model load error
         print(
-            "warning: --embed-model requires `sentence-transformers` "
-            "(pip install sentence-transformers); falling back to FTS5-only "
-            "search.",
+            f"warning: --embed-model could not load '{model_name}' ({exc}); "
+            "falling back to FTS5-only search.",
             file=sys.stderr,
         )
         return None
-    model = SentenceTransformer(model_name)  # CUDA automatically if available
-    vec = model.encode([query], normalize_embeddings=True, show_progress_bar=False)
-    return [float(x) for x in vec[0]]
 
 
 def rrf_fuse(ranked_lists: list[list[tuple]]) -> list[tuple]:
@@ -257,6 +267,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="sentence-transformer model used to embed the "
                              "query (lazy import; ignored when "
                              "--query-vec-json is given)")
+    parser.add_argument("--device", choices=["cpu", "auto"], default="cpu",
+                        help="device for --embed-model inference (default "
+                             "'cpu' for the 0 MB VRAM rule; 'auto' allows "
+                             "host GPU selection)")
     args = parser.parse_args(argv)
 
     limit = max(1, min(10, args.limit))
@@ -272,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.query_vec_json is not None:
         qvec = parse_query_vec(args.query_vec_json)
     elif args.embed_model is not None:
-        qvec = embed_query(args.embed_model, args.query)
+        qvec = embed_query(args.embed_model, args.query, device=args.device)
 
     conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
     try:

@@ -244,6 +244,43 @@ class KnowledgeBuildTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("lang=", out.stdout)
 
+    # 6b. Phase 17 Step 2A — --device defaults to cpu (0 MB VRAM red line)
+    # and an unloadable embed model degrades cleanly to FTS5-only, exit 0.
+    def test_query_embed_model_defaults_to_cpu_and_falls_back_cleanly(self):
+        r = run_build(self.corpus, self.db1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Import the query CLI in-process so the CUDA_VISIBLE_DEVICES side
+        # effect of embed_query() is observable (a subprocess would hide it).
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("query_knowledge", QUERY)
+        qk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(qk)
+
+        # Clear any inherited GPU visibility so the assertion below proves
+        # the CLI itself sets it, not the ambient environment.
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = qk.main(
+                ["--db", self.db1, "--query", "Kartol",
+                 "--embed-model", "nonexistent-local-model-xyz",
+                 "--device", "cpu"]
+            )
+        self.assertEqual(code, 0)
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertIn("warning:", stderr.getvalue())
+        # FTS5-only fallback still returns real results.
+        lines = [ln for ln in stdout.getvalue().splitlines() if ln.startswith("[")]
+        self.assertTrue(lines, stdout.getvalue())
+        # 0 MB VRAM guarantee: CPU mode must hide GPUs from the process.
+        self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "")
+
     # 7. Phase 9 Step 1C — --lang / --source filters (FTS-only fallback path).
     def test_lang_filter(self):
         r = run_build(self.corpus, self.db1)

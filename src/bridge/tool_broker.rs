@@ -186,6 +186,12 @@ impl HostToolBroker {
                 if query.trim().is_empty() {
                     return "error: empty 'query'".to_string();
                 }
+                // Phase 17 Step 2A — optional retrieval mode: "hybrid"
+                // (FTS5 BM25 + 384D cosine RRF, default) or "fts" (pure
+                // lexical). Any other value is treated as hybrid.
+                let hybrid = extract_json_str(args_json, "mode")
+                    .map(|m| !m.eq_ignore_ascii_case("fts"))
+                    .unwrap_or(true);
                 let limit =
                     extract_json_u64(args_json, "limit").unwrap_or(5).clamp(1, 10);
                 // Optional language filter (e.g. "tr"): alphanumerics + '-' only,
@@ -198,7 +204,7 @@ impl HostToolBroker {
                             .collect::<String>()
                     })
                     .filter(|l| !l.is_empty());
-                self.tool_search_knowledge(&query, limit, lang.as_deref())
+                self.tool_search_knowledge(&query, limit, lang.as_deref(), hybrid)
             }
             "write_file" | "append_file" | "run_command" | "fetch_url"
                 if self.policy == ToolPolicy::ReadOnlyJailed =>
@@ -514,8 +520,18 @@ impl HostToolBroker {
     /// thread; never touches the SNN hot loop. Reuses the same concurrent
     /// bounded pipe draining + hard timeout as [`Self::tool_run_command`] so
     /// pipes can never deadlock. `lang` is an optional ISO-style language
-    /// filter forwarded to the query CLI as `--lang`.
-    fn tool_search_knowledge(&self, query: &str, limit: u64, lang: Option<&str>) -> String {
+    /// filter forwarded to the query CLI as `--lang`. Phase 17 Step 2A —
+    /// `hybrid` enables the FTS5 BM25 + 384D cosine RRF path by forwarding
+    /// `--embed-model <model> --device cpu` when `KARTOL_KNOWLEDGE_EMBED_MODEL`
+    /// is set; `CUDA_VISIBLE_DEVICES` is ALWAYS cleared on the child so the
+    /// query can never allocate VRAM.
+    fn tool_search_knowledge(
+        &self,
+        query: &str,
+        limit: u64,
+        lang: Option<&str>,
+        hybrid: bool,
+    ) -> String {
         // DB path: explicit env override first, else the standard state dir.
         let db_path = match std::env::var("KARTOL_KNOWLEDGE_DB") {
             Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
@@ -541,6 +557,9 @@ impl HostToolBroker {
         }
 
         let mut cmd = Command::new("python3");
+        // 0 MB VRAM red line: hide GPUs from the child process unconditionally,
+        // even before the query CLI applies its own CPU default.
+        cmd.env("CUDA_VISIBLE_DEVICES", "");
         cmd.arg(&script)
             .arg("--db")
             .arg(db_path.to_string_lossy().as_ref())
@@ -551,6 +570,22 @@ impl HostToolBroker {
         if let Some(lang) = lang {
             cmd.arg("--lang").arg(lang);
         }
+        // Phase 17 Step 2A — hybrid RRF opt-in: embed the query with the
+        // configured sentence-transformer model on CPU only. A missing model
+        // degrades to FTS5-only inside the query CLI (exit 0), never here.
+        let embed_model = if hybrid {
+            std::env::var("KARTOL_KNOWLEDGE_EMBED_MODEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(ref model) = embed_model {
+            cmd.arg("--embed-model").arg(model).arg("--device").arg("cpu");
+        }
+        // Model loading can be slow on a cold cache; pure FTS5 stays snappy.
+        let timeout_secs = if embed_model.is_some() { 12 } else { 5 };
         let mut child = match cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -563,7 +598,7 @@ impl HostToolBroker {
         let stdout_reader = child.stdout.take().map(|p| spawn_bounded_reader(p));
         let stderr_reader = child.stderr.take().map(|p| spawn_bounded_reader(p));
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
@@ -577,7 +612,10 @@ impl HostToolBroker {
                         if let Some(h) = stderr_reader {
                             let _ = h.join();
                         }
-                        return "error: knowledge query timed out after 5s".to_string();
+                        return format!(
+                            "error: knowledge query timed out after {}s",
+                            timeout_secs
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -714,10 +752,10 @@ impl HostToolBroker {
 pub fn tools_schema_json(policy: ToolPolicy) -> &'static str {
     match policy {
         ToolPolicy::ReadOnlyJailed => {
-            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8}},"required":["query"],"additionalProperties":false}}}]"#
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8},"mode":{"type":"string","enum":["hybrid","fts"]}},"required":["query"],"additionalProperties":false}}}]"#
         }
         ToolPolicy::Autonomous => {
-            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8}},"required":["query"],"additionalProperties":false}}}]"#
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8},"mode":{"type":"string","enum":["hybrid","fts"]}},"required":["query"],"additionalProperties":false}}}]"#
         }
     }
 }
@@ -1111,6 +1149,77 @@ conn.close()
         );
 
         std::env::remove_var("KARTOL_KNOWLEDGE_DB");
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// Phase 17 Step 2A — hybrid mode must degrade gracefully to FTS5-only
+    /// when the configured embed model cannot load (missing package / no
+    /// cached weights), and the child process must never see a GPU.
+    #[test]
+    fn search_knowledge_hybrid_env_falls_back_gracefully_without_gpu() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db_path = std::env::temp_dir()
+            .join(format!("kartol_knowledge_hybrid_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+
+        // Same tiny FTS5 DB as the real-db test above (stdlib-only setup).
+        let setup = r#"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.executescript("""
+CREATE TABLE documents(id INTEGER PRIMARY KEY, source TEXT NOT NULL, lang TEXT NOT NULL, license TEXT NOT NULL, sha256 TEXT UNIQUE NOT NULL, title TEXT);
+CREATE TABLE chunks(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL, chunk_idx INTEGER NOT NULL, text TEXT NOT NULL, token_est INTEGER NOT NULL, split TEXT NOT NULL);
+CREATE VIRTUAL TABLE chunks_fts USING fts5(text, content='chunks', content_rowid='id', tokenize='unicode61');
+""")
+conn.execute("INSERT INTO documents(id, source, lang, license, sha256, title) VALUES (1, 'phase17_test.md', 'en', 'MIT', 'cafe0001', 'Phase 17 test')")
+text = "The snn telemetry pipeline reports spike rates every tick."
+conn.execute("INSERT INTO chunks(id, doc_id, chunk_idx, text, token_est, split) VALUES (1, 1, 0, ?, 12, 'train')", (text,))
+conn.execute("INSERT INTO chunks_fts(rowid, text) VALUES (1, ?)", (text,))
+conn.commit()
+conn.close()
+"#;
+        let status = Command::new("python3")
+            .arg("-c")
+            .arg(setup)
+            .arg(&db_path)
+            .status()
+            .expect("spawn python3 for hybrid test DB setup");
+        assert!(status.success(), "hybrid test DB setup failed");
+
+        std::env::set_var("KARTOL_KNOWLEDGE_DB", &db_path);
+        // A model name that can never resolve offline: the query CLI must
+        // warn on stderr and exit 0 with pure FTS5 results.
+        std::env::set_var("KARTOL_KNOWLEDGE_EMBED_MODEL", "nonexistent-model-xyz");
+
+        let mut b = broker(ToolPolicy::Autonomous);
+        let out = b.execute_tool(
+            "search_knowledge",
+            r#"{"query":"snn telemetry","mode":"hybrid"}"#,
+        );
+        assert!(
+            !out.starts_with("error:"),
+            "hybrid mode must degrade to FTS5-only, got: {}",
+            out
+        );
+        assert!(
+            out.contains("spike rates"),
+            "expected FTS5 snippet after fallback, got: {}",
+            out
+        );
+
+        // Explicit pure-FTS mode must keep working identically.
+        let out = b.execute_tool(
+            "search_knowledge",
+            r#"{"query":"snn telemetry","mode":"fts"}"#,
+        );
+        assert!(
+            out.contains("spike rates"),
+            "expected FTS5 results in fts mode, got: {}",
+            out
+        );
+
+        std::env::remove_var("KARTOL_KNOWLEDGE_DB");
+        std::env::remove_var("KARTOL_KNOWLEDGE_EMBED_MODEL");
         let _ = std::fs::remove_file(&db_path);
     }
 }
