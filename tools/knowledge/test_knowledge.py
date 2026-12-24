@@ -22,6 +22,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "build_knowledge.py")
 QUERY = os.path.join(HERE, "query_knowledge.py")
+DYNAMIC = os.path.join(HERE, "dynamic_knowledge.py")
 
 PY = sys.executable or "python3"
 
@@ -558,6 +559,126 @@ class Phase9BugfixRegressionTest(unittest.TestCase):
         )
         self.assertEqual(override_hw["device"], "cuda:1")
         self.assertEqual(override_hw["urchin_batch_size"], 64)
+
+
+class DynamicKnowledgeTest(unittest.TestCase):
+    """Phase 17 Step 2B — writable dynamic knowledge DB roundtrip.
+
+    Covers add / search / prune with deterministic `--now` overrides, TTL
+    expiry, supersession, FTS integrity after prune, and the unified
+    `[ÇEKİRDEK]` / `[DİNAMİK ...]` search output.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.db = os.path.join(self.tmp, "dynamic_knowledge.db")
+
+    def run_dyn(self, cmd: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [PY, DYNAMIC, cmd, "--db", self.db, *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    # 1. add -> search (TTL + supersession) -> prune roundtrip.
+    def test_add_search_prune_roundtrip(self):
+        now = 1_700_000_000
+
+        # id=1: already expired at `now` (created long ago, short TTL).
+        r = self.run_dyn("add", "--text", "kartol bayat notu",
+                         "--source", "unit_test", "--ttl-secs", "120",
+                         "--now", str(now - 100_000))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("added dynamic entry id=1", r.stdout)
+
+        # id=2: active for now, but superseded by id=3 right after.
+        r = self.run_dyn("add", "--text", "kartol eski notu",
+                         "--source", "unit_test", "--now", str(now))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("added dynamic entry id=2", r.stdout)
+
+        # id=3: the live replacement entry.
+        r = self.run_dyn("add", "--text", "kartol guncel notu",
+                         "--source", "unit_test", "--supersedes", "2",
+                         "--now", str(now))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("added dynamic entry id=3", r.stdout)
+
+        # Search at `now`: only the active, unexpired, un-superseded row.
+        r = self.run_dyn("search", "--query", "kartol", "--now", str(now))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("kartol guncel notu", r.stdout)
+        self.assertNotIn("kartol bayat notu", r.stdout)
+        self.assertNotIn("kartol eski notu", r.stdout)
+        self.assertIn("TTL=", r.stdout)
+        self.assertIn("güven=", r.stdout)
+
+        # Prune deletes exactly the expired (id=1) and superseded (id=2) rows.
+        r = self.run_dyn("prune", "--now", str(now))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pruned 2 dynamic entries", r.stdout)
+
+        conn = sqlite3.connect(self.db)
+        try:
+            ids = sorted(row[0] for row in conn.execute("SELECT id FROM dynamic_entries"))
+        finally:
+            conn.close()
+        self.assertEqual(ids, [3])
+
+        # FTS index must stay valid after the prune rebuild.
+        r = self.run_dyn("search", "--query", "kartol", "--now", str(now))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("kartol guncel notu", r.stdout)
+
+    # 2. Unified query CLI output tags core and dynamic rows separately.
+    def test_unified_search_tags_core_and_dynamic(self):
+        corpus = os.path.join(self.tmp, "corpus")
+        os.makedirs(corpus)
+        with open(os.path.join(corpus, "turkish.md"), "w", encoding="utf-8") as fh:
+            fh.write(TR_TEXT)
+        core_db = os.path.join(self.tmp, "knowledge.db")
+        r = run_build(corpus, core_db)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Seed the dynamic DB with the real clock (default TTL -> active).
+        r = self.run_dyn("add", "--text", "kartol dinamik hafiza birimi eklendi",
+                         "--source", "unit_test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        out = subprocess.run(
+            [PY, QUERY, "--db", core_db, "--dynamic-db", self.db,
+             "--query", "kartol", "--limit", "5"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("[ÇEKİRDEK]", out.stdout)
+        self.assertIn("[DİNAMİK · ", out.stdout)
+        self.assertIn("TTL=", out.stdout)
+        self.assertIn("güven=", out.stdout)
+        # Backward compatibility: attribution fields from Phase 9 remain.
+        self.assertIn("lang=", out.stdout)
+        self.assertIn("source=", out.stdout)
+
+    # 3. Missing dynamic DB contributes no rows and never errors.
+    def test_missing_dynamic_db_is_tolerated(self):
+        corpus = os.path.join(self.tmp, "corpus")
+        os.makedirs(corpus)
+        with open(os.path.join(corpus, "turkish.md"), "w", encoding="utf-8") as fh:
+            fh.write(TR_TEXT)
+        core_db = os.path.join(self.tmp, "knowledge.db")
+        r = run_build(corpus, core_db)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        missing = os.path.join(self.tmp, "no_such_dynamic.db")
+        out = subprocess.run(
+            [PY, QUERY, "--db", core_db, "--dynamic-db", missing,
+             "--query", "Kartol"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("[ÇEKİRDEK]", out.stdout)
+        self.assertNotIn("[DİNAMİK", out.stdout)
 
 
 if __name__ == "__main__":

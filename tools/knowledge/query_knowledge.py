@@ -27,6 +27,7 @@ Exit code is always 0 for a successful query; an empty result prints
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -34,6 +35,7 @@ import re
 import sqlite3
 import struct
 import sys
+import time
 
 DEFAULT_DB = os.path.join(
     os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
@@ -224,6 +226,51 @@ def format_snippet(text: str, max_chars: int) -> str:
     return flat
 
 
+def dynamic_search(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int,
+    lang: str | None = None,
+    now: int | None = None,
+):
+    """Phase 17 Step 2B — search ACTIVE rows of the writable dynamic DB.
+
+    Active = not superseded and not expired. Returns tuples
+    `(id, lang, source, score, text, created_at, ttl_secs, confidence)`
+    ranked by FTS5 BM25 with a LIKE fallback (same `sanitize_query` rules).
+    """
+    now = int(time.time()) if now is None else int(now)
+    terms = sanitize_query(query)
+    if not terms:
+        return []
+    filt = " AND lang = ?" if lang else ""
+    params: list = [lang] if lang else []
+    active = "e.superseded_by IS NULL AND (e.created_at + e.ttl_secs) > ?"
+    fts_expr = " ".join(terms)
+    try:
+        rows = conn.execute(
+            "SELECT e.id, e.lang, e.source, bm25(dynamic_fts) AS score, e.text, "
+            "       e.created_at, e.ttl_secs, e.confidence "
+            "FROM dynamic_fts f "
+            "JOIN dynamic_entries e ON e.id = f.rowid "
+            "WHERE dynamic_fts MATCH ? AND " + active + filt + " "
+            "ORDER BY score LIMIT ?",
+            (fts_expr, now, *params, limit),
+        ).fetchall()
+        if rows:
+            return rows
+    except sqlite3.OperationalError:
+        pass  # fall through to LIKE
+    like = "%" + "%".join(terms[:4]) + "%"
+    return conn.execute(
+        "SELECT e.id, e.lang, e.source, 0.0 AS score, e.text, "
+        "       e.created_at, e.ttl_secs, e.confidence "
+        "FROM dynamic_entries e "
+        "WHERE " + active + " AND e.text LIKE ?" + filt + " LIMIT ?",
+        (now, like, *params, limit),
+    ).fetchall()
+
+
 def parse_query_vec(raw: str) -> list[float] | None:
     """Parse `--query-vec-json`; None when malformed (caller degrades to FTS)."""
     try:
@@ -248,6 +295,10 @@ def main(argv: list[str] | None = None) -> int:
         "for the kartol knowledge DB."
     )
     parser.add_argument("--db", default=DEFAULT_DB, help="knowledge DB path")
+    parser.add_argument("--dynamic-db", metavar="PATH",
+                        help="optional writable dynamic knowledge DB "
+                             "(Phase 17 Step 2B); active rows are tagged "
+                             "[DİNAMİK ...] next to [ÇEKİRDEK] core rows")
     parser.add_argument("--query", required=True, help="search query text")
     parser.add_argument("--limit", type=int, default=5,
                         help="top-K results (default 5, clamped 1..10)")
@@ -276,7 +327,11 @@ def main(argv: list[str] | None = None) -> int:
     limit = max(1, min(10, args.limit))
     max_chars = max(40, min(2000, args.max_chars))
 
-    if not os.path.exists(args.db):
+    dyn_path = args.dynamic_db
+    if dyn_path is not None and not os.path.exists(dyn_path):
+        dyn_path = None  # absent dynamic DB simply contributes no rows
+
+    if not os.path.exists(args.db) and dyn_path is None:
         print(f"knowledge base not initialized at {args.db}")
         return 0
 
@@ -288,34 +343,65 @@ def main(argv: list[str] | None = None) -> int:
     elif args.embed_model is not None:
         qvec = embed_query(args.embed_model, args.query, device=args.device)
 
-    conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
-    try:
-        if qvec is not None and has_embeddings(conn):
-            # Hybrid mode: fuse FTS5 BM25 top-K and semantic cosine top-K
-            # with Reciprocal Rank Fusion.
-            lexical = fts_search(
-                conn, args.query, CANDIDATE_K, max_chars, args.lang, args.source
-            )
-            semantic = semantic_search(
-                conn, qvec, CANDIDATE_K, args.lang, args.source
-            )
-            rows = rrf_fuse([lexical, semantic])[:limit]
-        else:
-            # Zero-dependency fallback: pure FTS5 BM25 (+ LIKE fallback),
-            # with --lang / --source filters applied.
-            rows = fts_search(
-                conn, args.query, limit, max_chars, args.lang, args.source
-            )
-    finally:
-        conn.close()
+    rows: list = []
+    if os.path.exists(args.db):
+        conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+        try:
+            if qvec is not None and has_embeddings(conn):
+                # Hybrid mode: fuse FTS5 BM25 top-K and semantic cosine top-K
+                # with Reciprocal Rank Fusion.
+                lexical = fts_search(
+                    conn, args.query, CANDIDATE_K, max_chars, args.lang, args.source
+                )
+                semantic = semantic_search(
+                    conn, qvec, CANDIDATE_K, args.lang, args.source
+                )
+                rows = rrf_fuse([lexical, semantic])[:limit]
+            else:
+                # Zero-dependency fallback: pure FTS5 BM25 (+ LIKE fallback),
+                # with --lang / --source filters applied.
+                rows = fts_search(
+                    conn, args.query, limit, max_chars, args.lang, args.source
+                )
+        finally:
+            conn.close()
 
-    if not rows:
+    # Phase 17 Step 2B — unified search: append active dynamic entries after
+    # the core list, each capped at --limit, numbered sequentially. The
+    # dynamic DB is opened strictly read-only (`?mode=ro`).
+    dyn_rows: list = []
+    if dyn_path is not None:
+        try:
+            dconn = sqlite3.connect(f"file:{dyn_path}?mode=ro", uri=True)
+        except sqlite3.Error:
+            dconn = None
+        if dconn is not None:
+            try:
+                dyn_rows = dynamic_search(dconn, args.query, limit, args.lang)
+            except sqlite3.OperationalError:
+                dyn_rows = []  # dynamic DB without the 2B schema: skip
+            finally:
+                dconn.close()
+
+    if not rows and not dyn_rows:
         print("no matching knowledge chunks")
         return 0
 
-    for i, (_cid, lang, source, score, text) in enumerate(rows, 1):
+    now_epoch = int(time.time())
+    idx = 0
+    for (_cid, lang, source, score, text) in rows:
+        idx += 1
         snippet = format_snippet(text, max_chars)
-        print(f"[{i}] (lang={lang}, source={source}, score={score:.4f}) {snippet}")
+        print(f"[{idx}] [ÇEKİRDEK] (lang={lang}, source={source}, score={score:.4f}) {snippet}")
+    for (eid, dlang, source, score, text, created_at, ttl, conf) in dyn_rows:
+        idx += 1
+        day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime("%Y-%m-%d")
+        rem = max(0, created_at + ttl - now_epoch)
+        snippet = format_snippet(text, max_chars)
+        print(
+            f"[{idx}] [DİNAMİK · {day} · TTL={rem}s · güven={conf:.2f}] "
+            f"(lang={dlang}, source={source}, score={score:.4f}) {snippet}"
+        )
     return 0
 
 

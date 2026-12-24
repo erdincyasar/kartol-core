@@ -206,16 +206,50 @@ impl HostToolBroker {
                     .filter(|l| !l.is_empty());
                 self.tool_search_knowledge(&query, limit, lang.as_deref(), hybrid)
             }
-            "write_file" | "append_file" | "run_command" | "fetch_url"
+            // Phase 17 Step 2B — writable dynamic memory append. Allowed only
+            // under Autonomous AND when policy.conf allow_write is true; the
+            // guard arms below reject it before this point (they must precede
+            // the unconditional arm, since the first matching arm wins).
+            "write_file" | "append_file" | "run_command" | "fetch_url" | "record_dynamic_knowledge"
                 if self.policy == ToolPolicy::ReadOnlyJailed =>
             {
                 "error: tool disabled in ReadOnlyJailed mode".to_string()
             }
-            "write_file" | "append_file" if !self.policy_config.allow_write => {
+            "write_file" | "append_file" | "record_dynamic_knowledge"
+                if !self.policy_config.allow_write =>
+            {
                 "error: blocked by policy.conf allow_write=false".to_string()
             }
             "run_command" if !self.policy_config.allow_exec => {
                 "error: blocked by policy.conf allow_exec=false".to_string()
+            }
+            "record_dynamic_knowledge" => {
+                let Some(text) = extract_json_str(args_json, "text") else {
+                    return "error: missing required 'text'".to_string();
+                };
+                if text.trim().is_empty() {
+                    return "error: empty 'text'".to_string();
+                }
+                let source =
+                    extract_json_str(args_json, "source").unwrap_or_else(|| "agent".to_string());
+                // TTL floor 60s mirrors the CLI's MIN_TTL_SECS clamp; ceiling
+                // 1 year keeps stale memories from living forever.
+                let ttl_secs =
+                    extract_json_u64(args_json, "ttl_secs").unwrap_or(86_400).clamp(60, 31_536_000);
+                let confidence = extract_json_f64(args_json, "confidence")
+                    .unwrap_or(0.7)
+                    .clamp(0.0, 1.0);
+                // Same alnum+'-' sanitization as search_knowledge's lang.
+                let lang = extract_json_str(args_json, "lang")
+                    .map(|l| {
+                        l.chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                            .take(8)
+                            .collect::<String>()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| "tr".to_string());
+                self.tool_record_dynamic_knowledge(&text, &source, ttl_secs, confidence, &lang)
             }
             "write_file" => {
                 let Some(rel) = extract_json_str(args_json, "path") else {
@@ -540,8 +574,15 @@ impl HostToolBroker {
                 PathBuf::from(home).join(".local/state/kartol/knowledge.db")
             }
         };
-        if !db_path.exists() {
-            return format!("knowledge base not initialized at {}", db_path.display());
+        // Phase 17 Step 2B — a writable dynamic sidecar may exist on its own;
+        // search is allowed if EITHER the core or the dynamic DB exists.
+        let dyn_path = resolve_dynamic_db_path();
+        if !db_path.exists() && !dyn_path.exists() {
+            return format!(
+                "knowledge base not initialized at {} (no dynamic DB at {} either)",
+                db_path.display(),
+                dyn_path.display()
+            );
         }
 
         // Locate the stdlib-only query CLI relative to the broker root, with a
@@ -569,6 +610,11 @@ impl HostToolBroker {
             .arg(limit.to_string());
         if let Some(lang) = lang {
             cmd.arg("--lang").arg(lang);
+        }
+        // Phase 17 Step 2B — forward the writable dynamic DB when it exists so
+        // the query CLI can merge `[DİNAMİK ...]` rows into the answer.
+        if dyn_path.exists() {
+            cmd.arg("--dynamic-db").arg(dyn_path.to_string_lossy().as_ref());
         }
         // Phase 17 Step 2A — hybrid RRF opt-in: embed the query with the
         // configured sentence-transformer model on CPU only. A missing model
@@ -646,6 +692,82 @@ impl HostToolBroker {
         } else {
             trimmed.to_string()
         }
+    }
+
+    /// Phase 17 Step 2B — append a TTL-bound memory to the writable dynamic
+    /// knowledge DB via the stdlib CLI. Bounded spawn + hard timeout, GPU
+    /// hidden; a failed add is reported as a string, never a panic.
+    fn tool_record_dynamic_knowledge(
+        &mut self,
+        text: &str,
+        source: &str,
+        ttl_secs: u64,
+        confidence: f64,
+        lang: &str,
+    ) -> String {
+        let db_path = resolve_dynamic_db_path();
+        // The CLI creates the parent dir itself, but pre-create here too so a
+        // read-only home still fails with a clear message.
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                return format!("error: cannot create dynamic DB dir {}", parent.display());
+            }
+        }
+        // Locate the stdlib-only dynamic CLI relative to the broker root, with
+        // a current-dir fallback (tests anchor the broker in a temp dir).
+        let script = self.root().join("tools/knowledge/dynamic_knowledge.py");
+        let script = if script.exists() {
+            script
+        } else {
+            PathBuf::from("tools/knowledge/dynamic_knowledge.py")
+        };
+        if !script.exists() {
+            return "error: dynamic knowledge script not found (tools/knowledge/dynamic_knowledge.py)".to_string();
+        }
+
+        let mut cmd = Command::new("python3");
+        // 0 MB VRAM red line: hide GPUs from the child unconditionally.
+        cmd.env("CUDA_VISIBLE_DEVICES", "");
+        cmd.arg(&script)
+            .arg("add")
+            .arg("--db")
+            .arg(db_path.to_string_lossy().as_ref())
+            .arg("--text")
+            .arg(text)
+            .arg("--source")
+            .arg(source)
+            .arg("--ttl-secs")
+            .arg(ttl_secs.to_string())
+            .arg("--confidence")
+            .arg(format!("{:.3}", confidence))
+            .arg("--lang")
+            .arg(lang);
+
+        let mut child = match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(c) => c,
+            Err(e) => return format!("error: failed to spawn python3: {}", e),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return "error: dynamic knowledge add timed out after 5s".to_string();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return format!("error: wait failed: {}", e),
+            }
+        };
+        let code = status.code().unwrap_or(-1);
+        if code != 0 {
+            return format!("error: dynamic knowledge add failed (exit_code={})", code);
+        }
+        self.write_or_exec_count = self.write_or_exec_count.saturating_add(1);
+        format!("recorded dynamic knowledge at {}", db_path.display())
     }
 
     fn tool_search_code(&self, rel: &str, pattern: &str) -> String {
@@ -755,7 +877,7 @@ pub fn tools_schema_json(policy: ToolPolicy) -> &'static str {
             r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a bounded slice of lines from a file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8},"mode":{"type":"string","enum":["hybrid","fts"]}},"required":["query"],"additionalProperties":false}}}]"#
         }
         ToolPolicy::Autonomous => {
-            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8},"mode":{"type":"string","enum":["hybrid","fts"]}},"required":["query"],"additionalProperties":false}}}]"#
+            r#"[{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories anywhere accessible.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256}},"additionalProperties":false}}},{"type":"function","function":{"name":"read_file_slice","description":"Read a slice of lines from any accessible file.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_code","description":"Search UTF-8 text files for an exact pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":256}},"required":["pattern"],"additionalProperties":false}}},{"type":"function","function":{"name":"read_telemetry_summary","description":"Read the current SNN telemetry and hardware governor snapshot.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 file anywhere accessible to the host user.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"append_file","description":"Append UTF-8 text to a file (creating it if missing).","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":256},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},{"type":"function","function":{"name":"run_command","description":"Execute a shell command on the host (bounded timeout) and inspect exit_code/stdout/stderr.","parameters":{"type":"object","properties":{"command":{"type":"string","maxLength":512},"cwd":{"type":"string","maxLength":256},"timeout_secs":{"type":"integer"}},"required":["command"],"additionalProperties":false}}},{"type":"function","function":{"name":"record_dynamic_knowledge","description":"Append a TTL-bound memory to the writable dynamic knowledge DB (dynamic_knowledge.db, stdlib CLI, 0 MB VRAM).","parameters":{"type":"object","properties":{"text":{"type":"string","maxLength":2048},"source":{"type":"string","maxLength":256},"ttl_secs":{"type":"integer"},"confidence":{"type":"number"},"lang":{"type":"string","maxLength":8}},"required":["text","source"],"additionalProperties":false}}},{"type":"function","function":{"name":"fetch_url","description":"Fetch a URL read-only over http:// or https:// (direct curl, 256 KiB cap) and inspect exit_code/body/stderr.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":512},"timeout_secs":{"type":"integer"}},"required":["url"],"additionalProperties":false}}},{"type":"function","function":{"name":"search_knowledge","description":"Search the local SQLite FTS5 knowledge base read-only via an isolated Python CLI (0 MB VRAM).","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"limit":{"type":"integer"},"lang":{"type":"string","maxLength":8},"mode":{"type":"string","enum":["hybrid","fts"]}},"required":["query"],"additionalProperties":false}}}]"#
         }
     }
 }
@@ -855,6 +977,52 @@ pub(crate) fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
         idx = next_search_pos_after_value(json, val_start);
     }
     None
+}
+
+/// Phase 17 Step 2B — float variant of [`extract_json_u64`] for numeric
+/// JSON values (e.g. `confidence`). Accepts an optional leading `-`, digits,
+/// and at most one decimal point; anything else parses to `None`.
+pub(crate) fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
+    let mut idx = 0usize;
+    let bytes = json.as_bytes();
+    while let Some((found_key, val_start)) = next_json_key(json, idx) {
+        if found_key == key {
+            let mut j = skip_ws(bytes, val_start);
+            let start = j;
+            if bytes.get(j) == Some(&b'-') {
+                j += 1;
+            }
+            let mut dots = 0usize;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                if bytes[j] == b'.' {
+                    dots += 1;
+                    if dots > 1 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if j > start {
+                return json[start..j].parse::<f64>().ok();
+            }
+            return None;
+        }
+        idx = next_search_pos_after_value(json, val_start);
+    }
+    None
+}
+
+/// Phase 17 Step 2B — resolve the writable dynamic knowledge DB path: the
+/// `KARTOL_DYNAMIC_KNOWLEDGE_DB` env override first, else the standard state
+/// dir next to the core `knowledge.db`.
+pub(crate) fn resolve_dynamic_db_path() -> PathBuf {
+    match std::env::var("KARTOL_DYNAMIC_KNOWLEDGE_DB") {
+        Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home).join(".local/state/kartol/dynamic_knowledge.db")
+        }
+    }
 }
 
 pub(crate) fn parse_json_string_at(json: &str, quote_pos: usize) -> Option<(String, usize)> {
@@ -1065,12 +1233,80 @@ mod tests {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn record_and_search_dynamic_knowledge_end_to_end() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dyn_db = std::env::temp_dir()
+            .join(format!("kartol_dynamic_e2e_test_{}.db", std::process::id()));
+        let missing_core =
+            std::env::temp_dir().join("kartol_dynamic_e2e_missing_core.db");
+        for p in [
+            &dyn_db,
+            &dyn_db.with_extension("db-wal"),
+            &dyn_db.with_extension("db-shm"),
+            &missing_core,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+        std::env::set_var("KARTOL_DYNAMIC_KNOWLEDGE_DB", &dyn_db);
+        std::env::set_var("KARTOL_KNOWLEDGE_DB", &missing_core);
+
+        // ReadOnlyJailed: the write tool must be refused and nothing created.
+        let mut rb = broker(ToolPolicy::ReadOnlyJailed);
+        let out = rb.execute_tool(
+            "record_dynamic_knowledge",
+            r#"{"text":"kartol dinamik hafiza testi","source":"unit_test"}"#,
+        );
+        assert_eq!(out, "error: tool disabled in ReadOnlyJailed mode");
+        assert!(!dyn_db.exists(), "ReadOnlyJailed must not create the DB");
+
+        // Autonomous: record succeeds and creates the DB.
+        let mut b = broker(ToolPolicy::Autonomous);
+        let out = b.execute_tool(
+            "record_dynamic_knowledge",
+            r#"{"text":"kartol dinamik hafiza testi","source":"unit_test"}"#,
+        );
+        assert!(
+            out.starts_with("recorded dynamic knowledge at "),
+            "unexpected output: {}",
+            out
+        );
+        assert!(dyn_db.exists(), "dynamic DB was not created");
+
+        // Unified search now finds the dynamic row even with no core DB.
+        let out = b.execute_tool("search_knowledge", r#"{"query":"dinamik hafiza"}"#);
+        assert!(
+            !out.contains("not initialized"),
+            "search should proceed with dynamic DB only: {}",
+            out
+        );
+        assert!(out.contains("[DİNAMİK"), "missing dynamic tag: {}", out);
+        assert!(out.contains("unit_test"), "missing source tag: {}", out);
+
+        // Cleanup.
+        for p in [
+            &dyn_db,
+            &dyn_db.with_extension("db-wal"),
+            &dyn_db.with_extension("db-shm"),
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+        std::env::remove_var("KARTOL_DYNAMIC_KNOWLEDGE_DB");
+        std::env::remove_var("KARTOL_KNOWLEDGE_DB");
+    }
+
+    #[test]
     fn search_knowledge_handles_missing_db_gracefully() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let missing =
             std::env::temp_dir().join("kartol_knowledge_missing_test.db");
         let _ = std::fs::remove_file(&missing);
         std::env::set_var("KARTOL_KNOWLEDGE_DB", &missing);
+        // Also point the dynamic DB at a guaranteed-missing path so a real
+        // dynamic DB on the host cannot make this search proceed.
+        let missing_dyn =
+            std::env::temp_dir().join("kartol_dynamic_missing_test.db");
+        let _ = std::fs::remove_file(&missing_dyn);
+        std::env::set_var("KARTOL_DYNAMIC_KNOWLEDGE_DB", &missing_dyn);
 
         // Strictly read-only: must work under BOTH policies and never panic.
         for policy in [ToolPolicy::Autonomous, ToolPolicy::ReadOnlyJailed] {
@@ -1083,6 +1319,8 @@ mod tests {
             );
             assert!(out.contains("kartol_knowledge_missing_test.db"));
         }
+
+        std::env::remove_var("KARTOL_DYNAMIC_KNOWLEDGE_DB");
 
         // Missing / whitespace-only query must be rejected cleanly too.
         let mut b = broker(ToolPolicy::Autonomous);

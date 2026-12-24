@@ -278,6 +278,18 @@ fn social_timeout_expired(emitted_t_us: u64, now_us: u64, timeout_us: u64) -> bo
     now_us.saturating_sub(emitted_t_us) >= timeout_us
 }
 
+/// Phase 17 Step 2B — cooldown between dynamic knowledge DB prune spawns
+/// (5 minutes). Pruning is a best-effort cold path, so a coarse interval is
+/// plenty and keeps the cognitive loop free of subprocess churn.
+const DYN_PRUNE_INTERVAL_US: u64 = 300_000_000;
+
+/// Pure predicate: a dynamic prune is ready when at least `interval_us`
+/// have elapsed since the last prune. `saturating_sub` keeps this safe if
+/// `now_us` ever precedes `last_prune_us` (clock adjustments).
+fn dynamic_prune_ready(last_prune_us: u64, now_us: u64, interval_us: u64) -> bool {
+    now_us.saturating_sub(last_prune_us) >= interval_us
+}
+
 /// Pure predicate: refractory cooldown for endogenous (curiosity-driven) LLM
 /// summons. `None` (no endogenous summon yet) is always ready, so the very
 /// first awakening discovery still happens within ~3-5 s. Once an endogenous
@@ -1170,6 +1182,10 @@ fn main() -> io::Result<()> {
     let checkpoint_period_us = cfg.checkpoint_secs.saturating_mul(1_000_000);
 
     let mut next_proc_us = t_offset_us + proc_period_us;
+    // Phase 17 Step 2B — dynamic knowledge prune state: one non-blocking
+    // child at a time, gated by the `DYN_PRUNE_INTERVAL_US` cooldown.
+    let mut last_dyn_prune_us: u64 = 0;
+    let mut dyn_prune_child: Option<std::process::Child> = None;
     // Emit the first heartbeat immediately on the first loop iteration (then
     // every `report_us`): even a very short-lived daemon must leave at least
     // one telemetry line in the JSONL log.
@@ -1624,6 +1640,16 @@ fn main() -> io::Result<()> {
                     }
                 }
             }
+        }
+
+        // Phase 17 Step 2B — reap a finished dynamic prune child (non-blocking;
+        // the next N_CONSOLIDATE may then spawn a fresh prune).
+        let dyn_prune_done = dyn_prune_child
+            .as_mut()
+            .map(|c| c.try_wait().ok().flatten().is_some())
+            .unwrap_or(false);
+        if dyn_prune_done {
+            dyn_prune_child = None;
         }
 
         // 3) Every 1000 ms: /proc + optional NVML -> HardwareGovernor (decoupled from serotonin).
@@ -2249,6 +2275,40 @@ fn main() -> io::Result<()> {
                     // Phase 11 Step 2A: consolidation also retires weak unused
                     // synapses (pacemaker fan-out is never touched).
                     let _ = slabs.prune_weak_plastic_synapses(&arena, 0.05);
+                    // Phase 17 Step 2B — best-effort TTL pruning of the writable
+                    // dynamic knowledge DB. Non-blocking spawn gated by the
+                    // 300 s cooldown; GPU hidden; any failure is swallowed
+                    // (cold-path best effort, never blocks the loop).
+                    if dyn_prune_child.is_none()
+                        && dynamic_prune_ready(last_dyn_prune_us, now_us, DYN_PRUNE_INTERVAL_US)
+                    {
+                        let dyn_db = match std::env::var("KARTOL_DYNAMIC_KNOWLEDGE_DB") {
+                            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+                            _ => {
+                                let home =
+                                    std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                                PathBuf::from(home)
+                                    .join(".local/state/kartol/dynamic_knowledge.db")
+                            }
+                        };
+                        let script = PathBuf::from("tools/knowledge/dynamic_knowledge.py");
+                        if dyn_db.exists() && script.exists() {
+                            let mut cmd = std::process::Command::new("python3");
+                            cmd.arg(script)
+                                .arg("prune")
+                                .arg("--db")
+                                .arg(dyn_db.to_string_lossy().as_ref())
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null());
+                            // 0 MB VRAM red line: hide GPUs from the child.
+                            cmd.env("CUDA_VISIBLE_DEVICES", "");
+                            if let Ok(child) = cmd.spawn() {
+                                dyn_prune_child = Some(child);
+                                last_dyn_prune_us = now_us;
+                            }
+                        }
+                    }
                 }
                 ActionCore::N_SUMMON_LLM => {
                     llm_summon_requests += 1;
@@ -2649,6 +2709,19 @@ fn combine_bg_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_prune_cooldown_predicate_respects_interval() {
+        const I: u64 = DYN_PRUNE_INTERVAL_US;
+        // One microsecond short of the interval: not ready.
+        assert!(!dynamic_prune_ready(1_000, 1_000 + I - 1, I));
+        // Exactly at the interval: ready.
+        assert!(dynamic_prune_ready(1_000, 1_000 + I, I));
+        // Long after: ready.
+        assert!(dynamic_prune_ready(1_000, 1_000 + 7 * I, I));
+        // Backwards clock: saturating_sub never wraps, so never spuriously ready.
+        assert!(!dynamic_prune_ready(5_000, 1_000, I));
+    }
 
     #[test]
     fn signed_efe_priors_boost_and_suppress_bg_competition() {
