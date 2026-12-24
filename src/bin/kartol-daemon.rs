@@ -463,6 +463,56 @@ fn feed_urchin_utf8_bytes(organ: &mut SequencePredictionOrgan, bytes: &[u8]) -> 
     peak_err
 }
 
+/// Phase 17 Step 1B: efference copy — advances URCHIN context with Kartol's
+/// own utterance and evidence summary while intentionally discarding
+/// `prediction_error` so self-generated output never triggers external
+/// surprise, workspace salience, or noradrenaline spikes.
+/// Zero heap allocation; no-op for legacy non-256 organs and empty inputs.
+fn feed_urchin_efference_copy(
+    organ: &mut SequencePredictionOrgan,
+    utterance: &str,
+    evidence_summary: &str,
+) {
+    if organ.vocab_size != 256 {
+        return;
+    }
+    let utt = utterance.trim();
+    if !utt.is_empty() {
+        let _ = feed_urchin_utf8_bytes(organ, utt.as_bytes());
+    }
+    let ev = evidence_summary.trim();
+    if !ev.is_empty() {
+        let _ = feed_urchin_utf8_bytes(organ, ev.as_bytes());
+    }
+}
+
+/// Phase 17 Step 1B: floor for external URCHIN surprise coupling — prediction
+/// errors at or below this level are routine low-level noise and never reach
+/// the cognitive alerting channels.
+const URCHIN_SURPRISE_FLOOR: f32 = 0.20;
+
+/// Phase 17 Step 1B: bounded external URCHIN surprise coupling. Routes an
+/// external `prediction_error` peak into `last_epistemic_err` and
+/// `bus.noradrenaline` (Boundary 1: cognitive alerting ONLY — `serotonin`
+/// and `HardwareGovernor` are never touched). Pure, zero-heap; non-finite
+/// inputs and sub-floor noise are ignored. The `epistemic_term` cap of 0.35
+/// ensures a single URCHIN spike cannot unilaterally trigger runaway
+/// neurogenesis, and `.max(...)` never lowers a pre-existing epistemic error.
+fn apply_external_urchin_surprise(
+    peak_err: f32,
+    last_epistemic_err: &mut f32,
+    bus: &mut NeuromodulatorBus,
+) {
+    if !peak_err.is_finite() || peak_err <= URCHIN_SURPRISE_FLOOR {
+        return;
+    }
+    let clamped = peak_err.clamp(0.0, 1.0);
+    let epistemic_term = ((clamped - URCHIN_SURPRISE_FLOOR) * 0.45).clamp(0.0, 0.35);
+    *last_epistemic_err = last_epistemic_err.max(epistemic_term);
+    let ne_boost = ((clamped - URCHIN_SURPRISE_FLOOR) * 0.18).clamp(0.0, 0.15);
+    bus.noradrenaline = (bus.noradrenaline + ne_boost).clamp(0.0, 1.0);
+}
+
 /// Pure helper: endogenous curiosity drive term of the D1/D2 evidence vector.
 /// The full `N_SUMMON_LLM` evidence is `0.05 + intrinsic_curiosity_drive(c)`.
 fn intrinsic_curiosity_drive(curiosity_evidence: f32) -> f32 {
@@ -1270,6 +1320,14 @@ fn main() -> io::Result<()> {
                         let peak_err = feed_urchin_utf8_bytes(organ, ev.label_str().as_bytes());
                         if peak_err > 0.0 {
                             workspace.submit(WorkspaceChannel::EpistemicTransition, peak_err * 0.4);
+                            // Phase 17 Step 1B: bounded external surprise
+                            // coupling — epistemic error + noradrenaline only
+                            // (Boundary 1: never serotonin / HardwareGovernor).
+                            apply_external_urchin_surprise(
+                                peak_err,
+                                &mut last_epistemic_err,
+                                &mut bus,
+                            );
                         }
                     }
                 }
@@ -1353,6 +1411,13 @@ fn main() -> io::Result<()> {
                                 workspace.submit(
                                     WorkspaceChannel::EpistemicTransition,
                                     peak_err * 0.4,
+                                );
+                                // Phase 17 Step 1B: bounded external surprise
+                                // coupling for human utterances.
+                                apply_external_urchin_surprise(
+                                    peak_err,
+                                    &mut last_epistemic_err,
+                                    &mut bus,
                                 );
                             }
                         }
@@ -1475,6 +1540,14 @@ fn main() -> io::Result<()> {
                     // prefix the evidence summary with the tool-call count.
                     let evidence = tool_prefixed_summary(&v.evidence_summary, v.tool_calls_made);
                     let mut utterance_broadcasted = false;
+                    // Phase 17 Step 1B: efference copy payload — the sanitized
+                    // self-utterance ("" when empty or degenerate-filtered by
+                    // `sanitize_room_utterance`).
+                    let efference_utt = if v.utterance.trim().is_empty() {
+                        String::new()
+                    } else {
+                        sanitize_room_utterance(&v.utterance)
+                    };
                     if v.utterance.trim().is_empty() {
                         // Silent endogenous observation: log to insights.jsonl
                         // only, never broadcast to the room.
@@ -1487,7 +1560,7 @@ fn main() -> io::Result<()> {
                             );
                         }
                     } else {
-                        let clean = sanitize_room_utterance(&v.utterance);
+                        let clean = efference_utt.as_str();
                         if let Some(ref mut room) = room_server {
                             if clean.is_empty() {
                                 room.broadcast_system(
@@ -1499,12 +1572,26 @@ fn main() -> io::Result<()> {
                                     now_us / 1_000,
                                     v.verdict.as_str(),
                                     v.confidence,
-                                    &clean,
+                                    clean,
                                     &evidence,
                                 );
                                 utterance_broadcasted = true;
                             }
                         }
+                    }
+                    // Phase 17 Step 1B: efference copy — advance the URCHIN
+                    // membrane context with Kartol's own completed utterance
+                    // and evidence summary. Self-speech must never count as
+                    // external surprise: `feed_urchin_efference_copy`
+                    // discards `prediction_error`, so workspace salience,
+                    // `last_epistemic_err` and `bus.noradrenaline` stay
+                    // untouched by self-generated output.
+                    if let Some(organ) = seq_organ.as_mut() {
+                        feed_urchin_efference_copy(
+                            organ,
+                            efference_utt.as_str(),
+                            &v.evidence_summary,
+                        );
                     }
                     // Arm the social-credit timeout only for human-initiated
                     // summons whose utterance actually reached the room, and
@@ -1734,6 +1821,13 @@ fn main() -> io::Result<()> {
                                     workspace.submit(
                                         WorkspaceChannel::EpistemicTransition,
                                         organ_pred.prediction_error * 0.4,
+                                    );
+                                    // Phase 17 Step 1B: legacy FeatureId path —
+                                    // bounded external surprise coupling.
+                                    apply_external_urchin_surprise(
+                                        organ_pred.prediction_error,
+                                        &mut last_epistemic_err,
+                                        &mut bus,
                                     );
                                 }
                             }
@@ -2709,6 +2803,67 @@ mod tests {
         // the organ must report a real (nonzero) peak prediction error.
         let peak = feed_urchin_utf8_bytes(&mut byte_organ, "İstanbul".as_bytes());
         assert!(peak > 0.0, "byte-level organ must report real prediction error, got {peak}");
+    }
+
+    #[test]
+    fn efference_copy_advances_urchin_context_without_external_surprise() {
+        // Phase 17 Step 1B: self-speech must advance the URCHIN membrane
+        // context but never count as external surprise — prediction_error is
+        // discarded, so the epistemic error and the modulator bus stay
+        // untouched.
+        let mut organ = SequencePredictionOrgan::new_small_deterministic(256, 42);
+        let last_epistemic_err: f32 = 0.0;
+        let bus = NeuromodulatorBus::default();
+        let ne_before = bus.noradrenaline;
+        let ser_before = bus.serotonin;
+        feed_urchin_efference_copy(
+            &mut organ,
+            "System operating normally",
+            "telemetry ok",
+        );
+        assert!(
+            organ.last_predicted.is_some(),
+            "efference copy must advance the URCHIN context"
+        );
+        assert_eq!(last_epistemic_err, 0.0);
+        assert_eq!(bus.noradrenaline, ne_before);
+        assert_eq!(bus.serotonin, ser_before);
+    }
+
+    #[test]
+    fn external_urchin_surprise_modulates_epistemic_err_and_ne_boundedly() {
+        // Phase 17 Step 1B: external URCHIN surprise couples into epistemic
+        // error + noradrenaline with a strict floor and upper clamps;
+        // serotonin is never touched (Boundary 1).
+        let mut bus = NeuromodulatorBus::default();
+        let ser_before = bus.serotonin;
+
+        // Below the 0.20 floor: routine prediction noise is filtered out.
+        let mut err = 0.0f32;
+        apply_external_urchin_surprise(0.15, &mut err, &mut bus);
+        assert_eq!(err, 0.0);
+        assert_eq!(bus.noradrenaline, 0.0);
+
+        // Strong surprise: epistemic term stays <= 0.35, NE boost <= 0.15.
+        apply_external_urchin_surprise(0.95, &mut err, &mut bus);
+        assert!(err > 0.0 && err <= 0.35, "epistemic term out of bounds: {err}");
+        assert!(
+            bus.noradrenaline > 0.0 && bus.noradrenaline <= 0.15,
+            "NE boost out of bounds: {}",
+            bus.noradrenaline
+        );
+        assert_eq!(bus.serotonin, ser_before);
+
+        // Non-finite inputs: no panic, no state corruption.
+        apply_external_urchin_surprise(f32::NAN, &mut err, &mut bus);
+        apply_external_urchin_surprise(f32::INFINITY, &mut err, &mut bus);
+        assert!(err.is_finite());
+
+        // A pre-existing high epistemic error is preserved via .max(...) —
+        // a weaker spike never lowers it.
+        let mut high = 0.80f32;
+        apply_external_urchin_surprise(0.95, &mut high, &mut bus);
+        assert_eq!(high, 0.80);
     }
 
     #[test]
