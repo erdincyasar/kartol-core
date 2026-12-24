@@ -737,6 +737,15 @@ class ProCurriculumTest(unittest.TestCase):
         self.assertAlmostEqual(total, 1.0, delta=1e-6)
         repo_ids = {s[3] for s in sources}
         self.assertEqual(len(repo_ids), 6)
+        # Phase 18 Step 4A: healthy 6/6 source set (broken rLLM-FinQA and
+        # convfinqa replaced; Toucan pinned to its "SFT" config).
+        self.assertIn("Josephgflowers/Finance-Instruct-500k", repo_ids)
+        self.assertIn("sujet-ai/Sujet-Finance-Instruct-177k", repo_ids)
+        self.assertNotIn("rLLM/rLLM-FinQA-Dataset", repo_ids)
+        self.assertNotIn("sharick008/convfinqa", repo_ids)
+        toucan = [s for s in sources if s[3] == "Agent-Ark/Toucan-1.5M"]
+        self.assertEqual(len(toucan), 1)
+        self.assertEqual(toucan[0][4], "SFT")
         for s in sources:
             share, lang, label, repo_id, config_name, license_str, schema_kind = s
             self.assertGreater(share, 0.0)
@@ -778,6 +787,47 @@ class ProCurriculumTest(unittest.TestCase):
             {"messages": [], "text": "plain"}, "messages"), "plain")
         self.assertEqual(bk.extract_row_text(
             {"prompt": "p", "response": "r"}, "messages"), "p\nr")
+
+    # 2b. Phase 18 Step 4A: instruct-style user/assistant columns in both
+    # "finqa" and "messages" schemas.
+    def test_extract_row_text_supports_instruct_user_assistant_columns(self):
+        bk = self.bk
+        # finqa schema: user/assistant pair
+        fin = bk.extract_row_text(
+            {"user": "What was Apple's 2023 revenue?", "assistant": "383 billion USD"},
+            "finqa")
+        self.assertIn("What was Apple's 2023 revenue?", fin)
+        self.assertIn("383 billion USD", fin)
+        # finqa schema: user_prompt/output pair
+        fin = bk.extract_row_text(
+            {"user_prompt": "Define EBITDA.", "output": "Earnings before interest, taxes, depreciation and amortization."},
+            "finqa")
+        self.assertIn("Define EBITDA.", fin)
+        self.assertIn("Earnings before interest", fin)
+        # finqa schema: instruction/input/output triple
+        fin = bk.extract_row_text(
+            {"instruction": "Summarize.", "input": "Some quarterly report text.", "output": "A concise summary."},
+            "finqa")
+        self.assertIn("Summarize.", fin)
+        self.assertIn("Some quarterly report text.", fin)
+        self.assertIn("A concise summary.", fin)
+        # messages schema: same three shapes without a turn list
+        msg = bk.extract_row_text(
+            {"user": "hi", "assistant": "hello"}, "messages")
+        self.assertEqual(msg, "hi\nhello")
+        msg = bk.extract_row_text(
+            {"user_prompt": "Define EBITDA.", "output": "A profitability metric."},
+            "messages")
+        self.assertEqual(msg, "Define EBITDA.\nA profitability metric.")
+        msg = bk.extract_row_text(
+            {"instruction": "Summarize.", "input": "Report text.", "output": "Summary."},
+            "messages")
+        self.assertEqual(msg, "Summarize.\nSummary.")
+        # Legacy precedence preserved: real messages turns win over flat pairs.
+        msg = bk.extract_row_text(
+            {"messages": [{"role": "user", "content": "turn"}], "user": "flat"},
+            "messages")
+        self.assertEqual(msg, "user: turn")
 
     # 3. Near-dedup: minor edits caught, unrelated docs kept.
     def test_near_dedup_catches_minor_edit_and_keeps_distinct_docs(self):

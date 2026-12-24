@@ -107,19 +107,19 @@ PRO_CURRICULUM_SOURCES = [
     (
         0.12,
         "en",
-        "rllm-finqa",
-        "rLLM/rLLM-FinQA-Dataset",
+        "finance-instruct-500k",
+        "Josephgflowers/Finance-Instruct-500k",
         None,
-        "MIT",
+        "Apache-2.0",
         "finqa",
     ),
     (
         0.10,
         "en",
-        "convfinqa",
-        "sharick008/convfinqa",
+        "sujet-finance-instruct",
+        "sujet-ai/Sujet-Finance-Instruct-177k",
         None,
-        "MIT",
+        "Apache-2.0",
         "finqa",
     ),
     (
@@ -127,7 +127,7 @@ PRO_CURRICULUM_SOURCES = [
         "en",
         "toucan-tool",
         "Agent-Ark/Toucan-1.5M",
-        None,
+        "SFT",
         "Apache-2.0",
         "messages",
     ),
@@ -548,9 +548,12 @@ def extract_row_text(row, schema_kind: str) -> str | None:
     Supported kinds (see ``PRO_CURRICULUM_SOURCES``):
       * ``"text"``: ``text`` or ``content`` field (fineweb-style).
       * ``"qa_cot"``: ``problem``/``question`` + ``solution``/``answer``.
-      * ``"finqa"``: flattened context + question + answer.
+      * ``"finqa"``: flattened context + question + answer; also supports
+        instruct columns (``system``, ``instruction``, ``user``,
+        ``user_prompt``, ``input``, ``assistant``, ``output``, ``response``).
       * ``"messages"``: ``messages``/``conversations`` turn list, falling
-        back to ``text`` or ``prompt`` + ``response``.
+        back to ``text`` or a flat instruct pair (``user``/``user_prompt``/
+        ``instruction``/``prompt`` + ``assistant``/``output``/``response``).
     """
     if not isinstance(row, dict):
         return None
@@ -566,12 +569,25 @@ def extract_row_text(row, schema_kind: str) -> str | None:
             val = _flatten_field(row.get(key)).strip()
             if val:
                 parts.append(val)
+        system = _flatten_field(row.get("system")).strip()
+        if system:
+            parts.append(system)
         question = _flatten_field(row.get("question") or row.get("query")).strip()
         if question:
             parts.append(question)
+        # Phase 18 Step 4A: instruct-style prompt columns (Finance-Instruct,
+        # Sujet-Finance-Instruct) alongside the legacy finqa fields.
+        for key in ("instruction", "user", "user_prompt", "input"):
+            val = _flatten_field(row.get(key)).strip()
+            if val:
+                parts.append(val)
         answer = _flatten_field(row.get("answer") or row.get("final_answer")).strip()
         if answer:
             parts.append(answer)
+        for key in ("assistant", "output", "response"):
+            val = _flatten_field(row.get(key)).strip()
+            if val:
+                parts.append(val)
         return "\n".join(parts) if parts else None
     if schema_kind == "messages":
         turns = row.get("messages") or row.get("conversations") or []
@@ -588,10 +604,22 @@ def extract_row_text(row, schema_kind: str) -> str | None:
         text = row.get("text") or row.get("content")
         if text:
             return str(text)
-        prompt = _flatten_field(row.get("prompt")).strip()
-        response = _flatten_field(row.get("response")).strip()
-        if prompt or response:
-            return "\n".join(p for p in (prompt, response) if p)
+        # Phase 18 Step 4A: flat instruct pairs (user/user_prompt/instruction/
+        # prompt + assistant/output/response) when no turn list is present.
+        user = ""
+        for key in ("user", "user_prompt", "instruction", "prompt"):
+            val = _flatten_field(row.get(key)).strip()
+            if val:
+                user = val
+                break
+        assistant = ""
+        for key in ("assistant", "output", "response"):
+            val = _flatten_field(row.get(key)).strip()
+            if val:
+                assistant = val
+                break
+        if user or assistant:
+            return "\n".join(p for p in (user, assistant) if p)
         return None
     # Default: plain "text" schema.
     text = row.get("text")

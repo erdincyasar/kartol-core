@@ -574,7 +574,7 @@ python3 tools/knowledge/cloud_pilot_runner.py \
 
 ### 2. 65M–100M Token `pro-curriculum` Profile (Step 3A)
 - Preserves `--hf-pilot` / `--mode hf-pilot` unchanged while adding `--profile pro-curriculum` (`build_knowledge.py`) and `--mode pro-curriculum` (`cloud_pilot_runner.py`, default `80_000_000` tokens; avoids colliding with `--profile auto|local-gpu|kaggle-2xt4|cpu`).
-- License-clean 6-dataset streaming mix (`HuggingFaceFW/fineweb-edu` 28%, `HuggingFaceFW/fineweb-2` `tur_Latn` 24%, `project-numina/NuminaMath-CoT` 16%, `rLLM/rLLM-FinQA-Dataset` 12%, `sharick008/convfinqa` 10%, `Agent-Ark/Toucan-1.5M` 10%) with multi-schema `extract_row_text`, Kartol `src/` + `docs/` self-repo ingestion (`--include-self-repo`), stdlib 64-bit SimHash near-duplicate filtering (`NearDedupIndex`), and real `token_counter` counts persisted in `chunks.token_est`.
+- License-clean 6-dataset streaming mix (`HuggingFaceFW/fineweb-edu` 28%, `HuggingFaceFW/fineweb-2` `tur_Latn` 24%, `project-numina/NuminaMath-CoT` 16%, `Josephgflowers/Finance-Instruct-500k` 12%, `sujet-ai/Sujet-Finance-Instruct-177k` 10%, `Agent-Ark/Toucan-1.5M` 10% with `config_name="SFT"`) with multi-schema `extract_row_text` (incl. instruct columns `user`/`user_prompt`/`instruction`/`assistant`/`output`), Kartol `src/` + `docs/` self-repo ingestion (`--include-self-repo`), stdlib 64-bit SimHash near-duplicate filtering (`NearDedupIndex`), and real `token_counter` counts persisted in `chunks.token_est`.
 
 ```bash
 python3 tools/knowledge/cloud_pilot_runner.py \
