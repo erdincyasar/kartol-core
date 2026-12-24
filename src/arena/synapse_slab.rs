@@ -60,6 +60,14 @@ pub struct SynapseSlabAllocator {
     /// Runtime-only state: NOT part of the KRTLCHK binary layout.
     pub last_elig_us: Vec<u64>,
     pub metaplasticity: Vec<f32>,
+    /// Phase 18 Step 3C: per-slot importance score `F_ij` (0.0..=10.0)
+    /// accumulating with `|dw|` on every successful three-factor update.
+    /// Drives the importance-protected effective learning rate
+    /// (`ThreeFactorStdp::effective_eta`) so high-importance synapses resist
+    /// catastrophic forgetting. Pre-allocated once in `new` (~4 MiB at
+    /// 1M slots); runtime-only state: NOT part of the KRTLCHK binary layout
+    /// (always 0.0 after checkpoint load).
+    pub importance: Vec<f32>,
     pub delays_us: Vec<u32>,
     pub alive: Vec<bool>,
 
@@ -92,6 +100,7 @@ impl SynapseSlabAllocator {
             eligibility: vec![0.0; cap],
             last_elig_us: vec![0u64; cap],
             metaplasticity: vec![0.0; cap],
+            importance: vec![0.0; cap],
             delays_us: vec![0; cap],
             alive: vec![false; cap],
             first_out: vec![SYNAPSE_NONE; NEURON_CAPACITY],
@@ -175,6 +184,7 @@ impl SynapseSlabAllocator {
         self.eligibility[slot] = 0.0;
         self.last_elig_us[slot] = 0;
         self.metaplasticity[slot] = 0.0;
+        self.importance[slot] = 0.0;
         self.delays_us[slot] = delay_us;
         self.alive[slot] = true;
         self.alive_count += 1;
@@ -190,6 +200,9 @@ impl SynapseSlabAllocator {
             // Phase 18 Step 3A: a freed slot must never carry stale
             // lazy-decay state into its next life.
             self.last_elig_us[slot] = 0;
+            // Phase 18 Step 3C: importance score is runtime-only state and
+            // must not leak into the slot's next life.
+            self.importance[slot] = 0.0;
             self.alive_count -= 1;
             self.free_slots.push(slot as u32);
         }

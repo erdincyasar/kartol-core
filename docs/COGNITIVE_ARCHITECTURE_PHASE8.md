@@ -670,3 +670,24 @@ sequences, chunker generation state, and `RuleTable` transitions.
 > Channel caveat: parity covers the **lexical representation channel only**. The 384D
 > semantic embedding channel (`SemanticProjector`) is train-only today; the live daemon
 > does not embed text, so no embedding parity is claimed.
+
+## Phase 18 Step 3C — Prioritized 1024-Pair DMN Sleep Replay (complete)
+
+Sleep consolidation (`N_CONSOLIDATE` in
+[`kartol-daemon.rs`](../src/bin/kartol-daemon.rs)) now replays **prioritized**
+episodic pairs instead of consuming the DMN buffer linearly:
+
+- Each `EpisodicTrace` carries four runtime-only scoring fields — `novelty`,
+  `prediction_error`, `importance`, `correction` (checkpoint-restored as `0.0`;
+  the `KRTLCHK` layout is unchanged).
+- `select_top_priority_traces` (in
+  [`episodic_replay.rs`](../src/dmn/episodic_replay.rs)) ranks the whole buffer by
+  `ReplayPriorityWeights` (defaults `0.25 / 0.35 / 0.25 / 0.15`) and fills a fixed
+  `REPLAY_PAIR_BUFFER = 1024` caller slice with the top trace indices — zero heap
+  per consolidation tick.
+- Each replayed pair strengthens its live `a→b` synapses with
+  `dw = replay_eta * protect * (1 - w/w_max)`, where `replay_eta` is the online
+  `ThreeFactorStdp` eta scaled by `0.10` and clamped to `[0.05, 0.20]`, and
+  `protect = 1 / (1 + kappa_importance * importance)` shields heavily-used synapses
+  from catastrophic forgetting (the same `F_ij` importance protection used by the
+  live three-factor path).

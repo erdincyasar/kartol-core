@@ -221,6 +221,11 @@ pub struct ThreeFactorStdp {
     pub prediction_error_threshold: f32,
     /// Eligibility contribution required to mature a young neuron.
     pub contribution_threshold: f32,
+    /// Phase 18 Step 3C: importance-protection gain in the effective
+    /// learning rate `eta_eff = eta / (1 + kappa_importance * max(F_ij, 0))`.
+    /// High-importance synapses learn slower, which bounds how far
+    /// conflicting updates can erase them (catastrophic-forgetting guard).
+    pub kappa_importance: f32,
 }
 
 impl Default for ThreeFactorStdp {
@@ -232,11 +237,21 @@ impl Default for ThreeFactorStdp {
             tau_mu_ms: 5_000.0,
             prediction_error_threshold: 0.5,
             contribution_threshold: 0.1,
+            kappa_importance: 4.0,
         }
     }
 }
 
 impl ThreeFactorStdp {
+    /// Phase 18 Step 3C: importance-protected effective learning rate.
+    /// `F_ij` (slab importance) in `[0, 10]` divides `eta` by
+    /// `1 + kappa_importance * F_ij`, so a fully-protected synapse
+    /// (`F_ij = 10`, `kappa = 4`) learns at `eta / 41`. Zero-heap, O(1).
+    #[inline]
+    pub fn effective_eta(&self, importance: f32) -> f32 {
+        self.eta / (1.0 + self.kappa_importance * importance.max(0.0))
+    }
+
     /// Apply the soft-bounded three-factor update to one synapse and relax its
     /// metaplasticity lock (zero heap allocation).
     pub fn apply(
@@ -286,13 +301,19 @@ impl ThreeFactorStdp {
         let m_gate = if e_ij < 0.0 { m_eff.max(0.0) } else { m_eff };
         let mu = slabs.metaplasticity[s];
         let w = slabs.weights[s];
-        let raw = self.eta * m_gate * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0);
+        // Phase 18 Step 3C: importance-protected learning rate.
+        let eta = self.effective_eta(slabs.importance[s]);
+        let raw = eta * m_gate * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0);
         let dw = if raw >= 0.0 {
             raw * (1.0 - (w / self.w_max)).max(0.0)
         } else {
             raw * (w / self.w_max).max(0.0)
         };
         slabs.weights[s] = (w + dw).clamp(0.0, self.w_max);
+        // Phase 18 Step 3C: successful updates accumulate the importance
+        // score F_ij (capped at 10.0), making the synapse progressively
+        // harder to overwrite.
+        slabs.importance[s] = (slabs.importance[s] + 0.05 * dw.abs()).min(10.0);
         // Meaningful reinforcement locks metaplasticity before relaxation.
         let mu = if dw.abs() > 0.002 {
             (mu + 0.08).min(0.95)
@@ -328,13 +349,19 @@ impl ThreeFactorStdp {
         // 2) Soft-bounded three-factor update with the clipped reward.
         let mu = slabs.metaplasticity[s];
         let w = slabs.weights[s];
-        let raw = self.eta * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0);
+        // Phase 18 Step 3C: importance-protected learning rate.
+        let eta = self.effective_eta(slabs.importance[s]);
+        let raw = eta * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0);
         let dw = if raw >= 0.0 {
             raw * (1.0 - (w / self.w_max)).max(0.0)
         } else {
             raw * (w / self.w_max).max(0.0)
         };
         slabs.weights[s] = (w + dw).clamp(0.0, self.w_max);
+        // Phase 18 Step 3C: successful updates accumulate the importance
+        // score F_ij (capped at 10.0), making the synapse progressively
+        // harder to overwrite.
+        slabs.importance[s] = (slabs.importance[s] + 0.05 * dw.abs()).min(10.0);
     }
 
     /// True temporal causal STDP (Phase 11 Step 1B): invoked when
@@ -808,5 +835,40 @@ mod tests {
         // is stamped at `now_us` (lazy materialisation, zero heap).
         assert_eq!(slabs.last_elig_us[syn as usize], now_us);
         assert!((slabs.eligibility[syn as usize] - e_decayed).abs() < 1e-6);
+    }
+    #[test]
+    fn importance_protected_eta_limits_catastrophic_forgetting_below_5_percent() {
+        // Phase 18 Step 3C: a high-importance synapse must retain >= 95% of
+        // its weight under sustained conflicting (negative) training.
+        let stdp = ThreeFactorStdp::default();
+        let mut slabs = SynapseSlabAllocator::new(64);
+        let protected = slabs.add_synapse(1, 2, 1.0, 0).expect("slot protected");
+        let plain = slabs.add_synapse(3, 4, 1.0, 0).expect("slot plain");
+        // Pre-seed the protected synapse with a high importance score.
+        slabs.importance[protected as usize] = 5.0;
+
+        // effective_eta formula: eta / (1 + kappa * max(F_ij, 0)).
+        let eta_prot = stdp.effective_eta(5.0);
+        assert!((eta_prot - 0.01 / 21.0).abs() < 1e-9);
+        assert!((stdp.effective_eta(-2.0) - stdp.eta).abs() < 1e-9);
+
+        // 1000 conflicting updates (e_ij = -1, full dopamine, full astro gate).
+        for _ in 0..1000 {
+            stdp.apply_astrocyte_gated(&mut slabs, protected, 0.0, 1.0, 0.0, -1.0, 1.0);
+            stdp.apply_astrocyte_gated(&mut slabs, plain, 0.0, 1.0, 0.0, -1.0, 1.0);
+        }
+
+        let loss_prot = 1.0 - slabs.weights[protected as usize];
+        let loss_plain = 1.0 - slabs.weights[plain as usize];
+        // Forgetting target: protected loss stays below 5%.
+        assert!(loss_prot <= 0.05, "protected loss {loss_prot} exceeded 5%");
+        // ... and the unprotected synapse forgets dramatically faster.
+        assert!(
+            loss_plain > 5.0 * loss_prot,
+            "plain loss {loss_plain} vs protected {loss_prot}"
+        );
+        // Importance accumulated monotonically from the updates, capped at 10.
+        assert!(slabs.importance[protected as usize] >= 5.0);
+        assert!(slabs.importance[protected as usize] <= 10.0);
     }
 }

@@ -240,3 +240,50 @@ cargo test --release --lib modulator::bus
 cargo test --release --lib cognition::epistemic_bridge
 cargo test --release --test plasticity_phase7
 ```
+
+## Phase 18 Step 3C — `F_ij` Importance-Protected `η_eff` and 1024-Pair Prioritized DMN Sleep Replay
+
+Phase 18 Step 3C protects heavily-used synapses from catastrophic forgetting during
+DMN sleep replay and prioritizes which episodic pairs get replayed, without touching
+the `KRTLCHK` binary layout or Boundary 1 / Boundary 7:
+
+1. **Runtime-only importance field** (`src/arena/synapse_slab.rs`):
+   `SynapseSlab` gains `pub importance: Vec<f32>` (~4 MiB @ 1M slots), reset to `0.0`
+   in `add_synapse` / `free_slot`. It is **not** part of the `KRTLCHK` layout —
+   checkpoints restore it as `0.0`.
+2. **Importance-protected effective learning rate** (`src/plasticity/stdp_three_factor.rs`):
+   `ThreeFactorStdp` gains `kappa_importance: 4.0` and
+   `effective_eta(importance) = eta / (1 + kappa_importance * max(importance, 0))`.
+   Both `apply_astrocyte_gated` and `apply_r_stdp_lazy` use `effective_eta` and then
+   accumulate `importance += 0.05 * |dw|` capped at `10.0`. The plain `apply` path is
+   intentionally untouched. A synapse at `importance = 5.0` learns at `1/21` of the
+   base rate, bounding its per-update loss to well under 5% over 1000 updates while an
+   unprotected synapse loses far more.
+3. **Prioritized 1024-pair replay selection** (`src/dmn/episodic_replay.rs`):
+   `EpisodicTrace` gains four runtime-only fields (`novelty`, `prediction_error`,
+   `importance`, `correction`, restored as `0.0` from checkpoints).
+   `ReplayPriorityWeights { 0.25, 0.35, 0.25, 0.15 }` (defaults) feed
+   `replay_priority(trace, weights)`, and `select_top_priority_traces` fills a
+   caller-provided `REPLAY_PAIR_BUFFER = 1024` slice with the globally top-ranked
+   trace indices via insertion-sorted top-k — **zero heap** in the hot path.
+   `replay_learning_rate(online_eta, scale) = scale.clamp(0.05, 0.20) * online_eta`.
+4. **Daemon consolidation reinforcement** (`src/bin/kartol-daemon.rs`):
+   the `N_CONSOLIDATE` arm selects the top-1024 traces with a hoisted fixed
+   `replay_idx_buf`, walks each trace's node pairs and the source's outgoing
+   intrusive chain (fan-out capped 64, bounds-checked), and for each alive `a→b`
+   synapse applies `dw = replay_eta * protect * (1 - w/w_max)` with
+   `protect = 1 / (1 + kappa_importance * importance)`, clamped to `[0, w_max]`.
+
+### Tests
+
+| Test | Proves |
+|---|---|
+| `importance_protected_eta_limits_catastrophic_forgetting_below_5_percent` | `effective_eta(5.0) = eta/21`; 1000 astrocyte-gated updates cost the protected synapse ≤ 5% of its weight (~2.35%) vs > 5× more for an unprotected one; importance accumulates and caps at 10.0. |
+| `prioritized_dmn_replay_1024_buffer_ranks_and_clamps_eta` | Over a 1500-trace buffer the selection returns exactly 1024 indices in descending priority with the global best first; `replay_learning_rate` clamps the scale to `[0.05, 0.20]`. |
+
+```bash
+cargo test --release --lib plasticity::stdp_three_factor
+cargo test --release --lib dmn::episodic_replay
+cargo test --release --test plasticity_phase7 --test phase8_replay_ablation
+cargo test --release --lib persistence
+```

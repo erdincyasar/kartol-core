@@ -24,6 +24,11 @@ pub const REPLAY_MIN_SOURCE_CONF_Q8: u8 = 153;
 pub const REPLAY_MIN_QUIET_WINDOWS: u32 = 2;
 /// Phase 8 Step 3A — maximum consolidated pairs per consolidation window.
 pub const MAX_REPLAY_PER_WINDOW: usize = 2;
+/// Phase 18 Step 3C — capacity of the prioritized sleep-replay index
+/// buffer. The daemon pre-allocates one fixed `Vec<usize>` of this size
+/// once and reuses it for every consolidation window (zero heap in the
+/// replay hot path).
+pub const REPLAY_PAIR_BUFFER: usize = 1024;
 
 /// One episodic trace: an ordered node sequence with an optional reward.
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +43,20 @@ pub struct EpisodicTrace {
     /// Phase 8 Step 3A — number of consolidation windows that already
     /// consumed this trace (Lock 1: never re-consolidate).
     pub replay_count: u8,
+    /// Phase 18 Step 3C — novelty score of the episode (0.0 = fully
+    /// familiar). Feeds [`replay_priority`]; runtime-only, NOT part of the
+    /// KRTLCHK binary layout (restored traces start at 0.0).
+    pub novelty: f32,
+    /// Phase 18 Step 3C — prediction error observed during the episode.
+    /// Runtime-only; NOT part of the KRTLCHK binary layout.
+    pub prediction_error: f32,
+    /// Phase 18 Step 3C — aggregate synaptic importance `F_ij` gathered
+    /// along the episode's node chain. Runtime-only; NOT part of the
+    /// KRTLCHK binary layout.
+    pub importance: f32,
+    /// Phase 18 Step 3C — correction signal (how much the episode forced a
+    /// belief revision). Runtime-only; NOT part of the KRTLCHK binary layout.
+    pub correction: f32,
 }
 
 impl EpisodicTrace {
@@ -49,6 +68,11 @@ impl EpisodicTrace {
             reward,
             source_conf_q8: 204,
             replay_count: 0,
+            // Phase 18 Step 3C: prioritized-replay signals start neutral.
+            novelty: 0.0,
+            prediction_error: 0.0,
+            importance: 0.0,
+            correction: 0.0,
         }
     }
 
@@ -163,6 +187,100 @@ impl RingBuffer<EpisodicTrace, 4096> {
 
 /// DMN ring buffer over episodic traces (spec capacity: 4096).
 pub type EpisodicBuffer = RingBuffer<EpisodicTrace, 4096>;
+
+/// Phase 18 Step 3C — weighting vector of the prioritized replay score
+/// `P(e) = l_novelty*Novelty + l_pe*PE + l_importance*F_ij + l_correction*Correction`.
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayPriorityWeights {
+    pub l_novelty: f32,
+    pub l_pe: f32,
+    pub l_importance: f32,
+    pub l_correction: f32,
+}
+
+impl Default for ReplayPriorityWeights {
+    fn default() -> Self {
+        ReplayPriorityWeights {
+            l_novelty: 0.25,
+            l_pe: 0.35,
+            l_importance: 0.25,
+            l_correction: 0.15,
+        }
+    }
+}
+
+/// Phase 18 Step 3C — prioritized replay score of one trace (zero heap).
+/// Higher means the trace deserves sleep replay sooner.
+#[inline]
+pub fn replay_priority(tr: &EpisodicTrace, w: ReplayPriorityWeights) -> f32 {
+    w.l_novelty * tr.novelty
+        + w.l_pe * tr.prediction_error
+        + w.l_importance * tr.importance
+        + w.l_correction * tr.correction
+}
+
+#[inline]
+fn replay_priority_at(buf: &EpisodicBuffer, idx: usize, w: ReplayPriorityWeights) -> f32 {
+    match buf.get(idx) {
+        Some(tr) => replay_priority(&tr, w),
+        None => f32::NEG_INFINITY,
+    }
+}
+
+/// Phase 18 Step 3C — select the top-priority traces of `buf` for sleep
+/// replay (zero heap): writes the logical indices of the `k =
+/// min(buf.len(), out_indices.len())` highest-priority traces, in
+/// descending priority order, into the caller's fixed slice (capacity
+/// [`REPLAY_PAIR_BUFFER`]) and returns `k`. Insertion-sorted top-k over
+/// the whole buffer via its `get` accessor; cold path (sleep
+/// consolidation), so the O(n*k) scan is acceptable and no allocation ever
+/// happens.
+pub fn select_top_priority_traces(
+    buf: &EpisodicBuffer,
+    w: ReplayPriorityWeights,
+    out_indices: &mut [usize],
+) -> usize {
+    let k = out_indices.len().min(buf.len());
+    if k == 0 {
+        return 0;
+    }
+    let total = buf.len();
+    for c in 0..total {
+        let p = replay_priority_at(buf, c, w);
+        // Ranked candidates held in out_indices[0..r] before this insert.
+        let r = c.min(k);
+        // Insertion point for `c` among the already-ranked candidates.
+        let mut j = r;
+        while j > 0 && replay_priority_at(buf, out_indices[j - 1], w) < p {
+            j -= 1;
+        }
+        if j == r && r == k {
+            // Candidate is lower priority than the entire ranked list:
+            // evict it without touching the slice.
+            continue;
+        }
+        // Shift candidates at j..r one slot right; when the slice is full
+        // (r == k) the write to slot k is skipped, evicting the
+        // lowest-priority candidate.
+        let mut t = r;
+        while t > j {
+            if t < k {
+                out_indices[t] = out_indices[t - 1];
+            }
+            t -= 1;
+        }
+        out_indices[j] = c;
+    }
+    k
+}
+
+/// Phase 18 Step 3C — sleep-replay learning rate: the online three-factor
+/// `eta` scaled by `scale`, clamped to `[0.05, 0.20]` so replay never
+/// exceeds a gentle fraction of the online rate (zero heap).
+#[inline]
+pub fn replay_learning_rate(online_eta: f32, scale: f32) -> f32 {
+    scale.clamp(0.05, 0.20) * online_eta
+}
 
 /// One associative link produced by a replay step.
 #[derive(Clone, Copy, Debug, Default)]
@@ -530,5 +648,47 @@ mod tests {
         rules.record_outcome(1, 2, false, 300);
         assert_eq!(rules.rules[0].replay_support, 0);
         assert_eq!(rules.rules[0].effective_confidence(), rules.rules[0].confidence());
+    }
+    #[test]
+    fn prioritized_dmn_replay_1024_buffer_ranks_and_clamps_eta() {
+        // Phase 18 Step 3C: the 1024-pair replay buffer selects the
+        // highest-priority traces in descending order (zero heap) and the
+        // replay learning rate is clamped to [0.05, 0.20] * online eta.
+        let mut buf = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        for i in 0..1500u64 {
+            let mut tr = trace(i, 1 + (i % 7) as u32, 100 + (i % 5) as u32, 0.9);
+            tr.novelty = (i % 13) as f32 / 13.0;
+            tr.prediction_error = (i % 7) as f32 / 7.0;
+            tr.importance = (i % 11) as f32 / 11.0;
+            tr.correction = (i % 3) as f32 / 3.0;
+            buf.push(tr);
+        }
+        assert_eq!(buf.len(), 1500);
+
+        let w = ReplayPriorityWeights::default();
+        let mut idx = vec![usize::MAX; REPLAY_PAIR_BUFFER];
+        let n = select_top_priority_traces(&buf, w, &mut idx);
+        assert_eq!(n, REPLAY_PAIR_BUFFER); // 1024 of 1500 selected
+
+        // Descending priority order over unique, valid indices.
+        let mut prev = f32::INFINITY;
+        for k in 0..n {
+            assert!(idx[k] < buf.len());
+            let p = replay_priority(&buf.get(idx[k]).expect("valid index"), w);
+            assert!(p <= prev + 1e-6, "priority order broken at {k}");
+            prev = p;
+        }
+        // The globally highest-priority trace ranks first.
+        let mut best_p = f32::NEG_INFINITY;
+        for i in 0..buf.len() {
+            best_p = best_p.max(replay_priority(&buf.get(i).expect("valid"), w));
+        }
+        let first_p = replay_priority(&buf.get(idx[0]).expect("valid"), w);
+        assert!((first_p - best_p).abs() < 1e-6);
+
+        // Replay eta clamped to [0.05, 0.20] * online eta.
+        assert!((replay_learning_rate(0.01, 0.10) - 0.001).abs() < 1e-9);
+        assert!((replay_learning_rate(0.01, 0.001) - 0.0005).abs() < 1e-9); // clamped to 0.05
+        assert!((replay_learning_rate(0.01, 1.0) - 0.002).abs() < 1e-9); // clamped to 0.20
     }
 }

@@ -1173,6 +1173,13 @@ fn load_core_payload(
             // replay_count = 0) so a restored buffer never consolidates twice.
             source_conf_q8: 204,
             replay_count: 0,
+            // Phase 18 Step 3C: prioritized-replay signals are runtime-only
+            // (NOT part of the KRTLCHK binary layout); restored traces start
+            // neutral so replay priority re-accumulates after load.
+            novelty: 0.0,
+            prediction_error: 0.0,
+            importance: 0.0,
+            correction: 0.0,
         });
     }
 

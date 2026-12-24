@@ -30,8 +30,10 @@ use kartol_core::cognition::{
     IntrinsicMotivation, DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
-    apply_dmn_synaptogenesis, consolidate_replay_into_rules, run_dmn_replay_step, AssocLink,
-    EpisodicBuffer, EpisodicTrace, MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
+    apply_dmn_synaptogenesis, consolidate_replay_into_rules, replay_learning_rate,
+    run_dmn_replay_step, select_top_priority_traces, AssocLink, EpisodicBuffer,
+    EpisodicTrace, ReplayPriorityWeights, MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
+    REPLAY_PAIR_BUFFER,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::governor::{HardwareGovernor, SafetyMachine};
@@ -1025,6 +1027,9 @@ fn main() -> io::Result<()> {
     // Pre-allocated DMN replay scratch buffers (zero heap in loop).
     let mut dmn_links = [AssocLink::default(); MAX_LINKS];
     let mut dmn_hypo = [0.0f32; 512];
+    // Phase 18 Step 3C: fixed index buffer for prioritized sleep replay
+    // (allocated once; `select_top_priority_traces` writes into it).
+    let mut replay_idx_buf = vec![0usize; REPLAY_PAIR_BUFFER];
 
     // Phase 4: optional shared room socket & non-blocking LLM organ.
     let mut last_promoted_feat: Option<u16> = None;
@@ -2324,6 +2329,51 @@ fn main() -> io::Result<()> {
                     // Phase 11 Step 2A: consolidation also retires weak unused
                     // synapses (pacemaker fan-out is never touched).
                     let _ = slabs.prune_weak_plastic_synapses(&arena, 0.05);
+                    // Phase 18 Step 3C — prioritized sleep replay: reinforce the
+                    // node chains of the top-priority DMN traces at a gentle
+                    // fraction of the online rate (zero heap; the fixed
+                    // `replay_idx_buf` was pre-allocated once before the loop).
+                    // High-importance synapses are protected by the same
+                    // `1 / (1 + kappa * F_ij)` factor as online updates, so
+                    // replay never erases them.
+                    {
+                        let replay_eta = replay_learning_rate(stdp.eta, 0.10);
+                        let prio_w = ReplayPriorityWeights::default();
+                        let n_sel = select_top_priority_traces(&dmn, prio_w, &mut replay_idx_buf);
+                        for k in 0..n_sel {
+                            let Some(tr) = dmn.get(replay_idx_buf[k]) else {
+                                continue;
+                            };
+                            let nn = tr.n_nodes as usize;
+                            for i in 1..nn {
+                                let a = tr.nodes[i - 1];
+                                let b = tr.nodes[i];
+                                if (a as usize) >= slabs.first_out.len() {
+                                    continue;
+                                }
+                                // Walk a's outgoing intrusive chain for the a->b
+                                // synapse (fan-out capped at 64, zero heap).
+                                let mut s = slabs.first_out[a as usize];
+                                let mut steps = 0u32;
+                                while s != SYNAPSE_NONE && steps < 64 {
+                                    let si = s as usize;
+                                    steps += 1;
+                                    if slabs.alive[si] && slabs.targets[si] == b {
+                                        let w = slabs.weights[si];
+                                        // Importance-protected gentle reinforcement.
+                                        let protect = 1.0
+                                            / (1.0 + stdp.kappa_importance
+                                                * slabs.importance[si].max(0.0));
+                                        let dw = replay_eta
+                                            * protect
+                                            * (1.0 - (w / stdp.w_max)).max(0.0);
+                                        slabs.weights[si] = (w + dw).clamp(0.0, stdp.w_max);
+                                    }
+                                    s = slabs.next_out[si];
+                                }
+                            }
+                        }
+                    }
                     // Phase 17 Step 2B — best-effort TTL pruning of the writable
                     // dynamic knowledge DB. Non-blocking spawn gated by the
                     // 300 s cooldown; GPU hidden; any failure is swallowed
