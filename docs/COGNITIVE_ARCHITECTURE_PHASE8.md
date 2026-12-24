@@ -137,6 +137,43 @@ Deterministic unit tests (`src/cognition/global_workspace.rs`):
 - `agent_capability_model_reduces_action_outcome_error_on_stationary_regime`
   (action-outcome error strictly decreases over 30 deterministic trials).
 
+### 4.1 `GlobalWorkspaceV2` — zero-heap 64-slot / 512D workspace (Phase 18 Step 2A)
+
+`GlobalWorkspaceV2` (in `src/cognition/global_workspace.rs`) is the high-
+throughput successor of the daemon's 4-slot `SpikingGlobalWorkspace`. It is
+built for a continuous, zero-allocation hot loop:
+
+- **One-time allocation.** `Box<[WorkspaceItem; GW_CAPACITY]>` with
+  `GW_CAPACITY = 64` is allocated once in `new()` (~134 KiB for
+  `WorkspaceItem { features: [f32; 512], .. }`); `submit_item` and
+  `compete_and_broadcast` never allocate on the heap afterwards.
+- **512D shared space.** `GW_FEATURES = 512` and
+  `broadcast_state: [f32; 512]` are the common representation all
+  subsystems write into and read from.
+- **Acetylcholine-modulated ignition.** The effective threshold
+  `θ(ACh) = θ₀ · (1 − κ · clamp(ACh, 0, 1))` with defaults
+  `θ₀ = 0.25`, `κ = 0.50` is floored at `0.05`
+  (`effective_threshold`). High ACh (attention / novelty) lowers the
+  ignition bar; `ACh = 0` yields the default `0.25`.
+- **Softmax competition.** `compete_and_broadcast(ach)` scores each
+  candidate slot with `salience + 0.35·|prediction_error| + 0.20·novelty`,
+  runs a temperature-`0.35` softmax over the candidates, and ignites the
+  winner when its score clears `θ(ACh)`. Ignition writes the softmax-
+  weighted feature mixture into `broadcast_state`, increments
+  `broadcast_count`, applies `salience *= 0.65` to the losers (lateral
+  inhibition) and `active *= 0.90` to all slots. Below-threshold rounds
+  decay `broadcast_state *= 0.85` and return `None`.
+- **Slot policy.** `submit_item` fills the first free slot; when all 64
+  are occupied it evicts the lowest-salience item.
+- **Provenance.** `WorkspaceSource` (`Sensory` default, `WorldModel`,
+  `SelfModel`, `Episodic`, `Social`, `Internal`) tags every item.
+
+Deterministic unit tests (`cargo test --lib cognition::global_workspace`,
+7/7 green): ACh lowers the ignition threshold and enables broadcast;
+64 slots / 512D softmax competition is zero-heap (cosine > 0.85 against
+the expected mixture, eviction targets the lowest-salience slot);
+broadcast rate exceeds 95% under a salient stream (measured 100/100).
+
 ## 5. Daemon WTA wiring and telemetry (Step 2B — complete)
 
 `SpikingGlobalWorkspace` is wired into the daemon's cognitive loop in
