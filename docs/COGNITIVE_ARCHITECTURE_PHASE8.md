@@ -174,6 +174,48 @@ Deterministic unit tests (`cargo test --lib cognition::global_workspace`,
 the expected mixture, eviction targets the lowest-salience slot);
 broadcast rate exceeds 95% under a salient stream (measured 100/100).
 
+### 4.2 `SelfModel` — zero-heap live self-model (Phase 18 Step 2C)
+
+`SelfModel` (in `src/cognition/self_model.rs`) is the purely cognitive,
+zero-heap live self-model: every field is a fixed-size array (`Copy`, no
+heap allocation after construction), so it can be sampled and updated
+from the hot loop.
+
+- **64 Beta capabilities.** `CAPABILITY_SLOTS = 64` slots of
+  `CapabilityState { alpha, beta, observations, unverified_claims }`
+  (prior `α = β = 1`). `expected_success() = α / (α + β)` and
+  `uncertainty()` is the Beta distribution's standard deviation.
+- **Wireheading lock.** `observe_capability(slot, success, weight,
+  externally_verified)` only applies `α += w` / `β += w` (with
+  `w = weight.clamp(0.05, 1.0)`) when `externally_verified = true`;
+  unverified calls merely increment `unverified_claims` and can never
+  raise confidence. This blocks self-reported reward hacking of the
+  capability model.
+- **Soft forgetting.** Once `α + β > 200.0`, both parameters are scaled
+  by `0.95` (floor `1.0` preserved) to track non-stationarity.
+- **64 goal slots.** `GOAL_SLOTS = 64` `GoalState` entries (active,
+  priority, expected value, uncertainty, progress, persistence,
+  capability index) with clamped progress updates.
+- **Read-only resources (Boundary 1).** `ResourceState`
+  (`cpu_load`, `ram_load`, `metabolic_throttle`, `qwen_available`) is
+  purely observational via `sync_resources` (clamped to `0.0..=1.0`);
+  it has no coupling to serotonin or any neuromodulator.
+- **Calibration tracking.** `UncertaintyState` carries epistemic /
+  aleatoric uncertainty plus a 5-bin (`MODEL_ECE_BINS = 5`) ECE tracker:
+  verified observations record the pre-update `expected_success()`
+  against the binary outcome; `calibration_ece()` is the count-weighted
+  expected calibration error.
+- **Binary codec.** `KRTLSM01` little-endian `encode_binary` /
+  `decode_binary` roundtrip (truncated buffers return `Err`).
+
+Deterministic unit tests (`cargo test --lib cognition::self_model`,
+3/3 green): 20 externally verified successes drive
+`expected_success()` to `0.9545 > 0.85` while 50 unverified claims leave
+it at `0.5` (wireheading blocked); 64-goal lifecycle and resource
+clamping; a calibrated 100-observation stream keeps `calibration_ece()`
+below `0.10` (measured `0.0009`) and the binary roundtrip is bit-exact.
+No `SELF_*` constant or label exists anywhere in `src/`.
+
 ## 5. Daemon WTA wiring and telemetry (Step 2B — complete)
 
 `SpikingGlobalWorkspace` is wired into the daemon's cognitive loop in

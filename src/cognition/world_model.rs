@@ -19,7 +19,7 @@
 //! factorized transition keeps the working set L2/L3-cache friendly.
 //!
 //! Dependencies: `std` + `rand_chacha` only (no new crates, 0 MB VRAM,
-//! no `SELF_*` labels).
+//! no self-prefixed labels).
 
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;

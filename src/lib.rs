@@ -63,6 +63,8 @@ pub use cognition::{
     SemanticProjector, EMBEDDING_DIM,
     SequencePrediction, SequencePredictionOrgan, URCHIN_NEURONS,
     WorldModel, WorldModelError, WM_ACTION_DIM, WM_EVENT_DIM, WM_LATENT_DIM,
+    CapabilityState, GoalState, ResourceState, SelfModel, UncertaintyState, CAPABILITY_SLOTS,
+    GOAL_SLOTS,
 };
 pub use bridge::{
     HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,

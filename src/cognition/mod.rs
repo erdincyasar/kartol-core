@@ -6,6 +6,7 @@ pub mod global_workspace;
 pub mod metacognitive;
 pub mod population_encoder;
 pub mod sequence_organ;
+pub mod self_model;
 pub mod semantic_projector;
 
 pub use active_inference::{evaluate_expected_free_energy, EfeEvaluation};
@@ -36,3 +37,7 @@ pub use sequence_organ::{SequencePrediction, SequencePredictionOrgan, URCHIN_NEU
 pub use semantic_projector::{SemanticProjector, EMBEDDING_DIM};
 pub mod world_model;
 pub use world_model::{WorldModel, WorldModelError, WM_ACTION_DIM, WM_EVENT_DIM, WM_LATENT_DIM};
+pub use self_model::{
+    CapabilityState, GoalState, ResourceState, SelfModel, UncertaintyState, CAPABILITY_SLOTS,
+    GOAL_SLOTS,
+};
