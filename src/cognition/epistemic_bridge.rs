@@ -15,6 +15,11 @@ pub const STC_CAPACITY: usize = 256;
 pub const MAX_TAG_SYNAPSES: usize = 16;
 pub const MAX_PACKET_BYTES: usize = 8192;
 
+/// Phase 18 Step 3B: episodic re-binding factor applied to delayed external
+/// credits arriving via `event_id`. Kept at the 0.25 floor so a 30s+ late
+/// reward still binds a weakened but strictly non-zero credit.
+pub const DELAYED_CREDIT_REBIND_FACTOR: f32 = 0.25;
+
 /// One incrementally discovered sensory co-activation chunk (BECCA-inspired).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FeatureChunk {
@@ -538,12 +543,41 @@ impl Default for SynapticTag {
     }
 }
 
+/// Phase 18 Step 3B: runtime-only event tag for `event_id`-keyed delayed
+/// credit assignment (30s+ external rewards). Fixed-size array only
+/// (zero-heap) and NEVER serialized — the `KRTLCHK2..5` binary layout of
+/// [`SynapticTagRing`] stays byte-identical.
+#[derive(Clone, Copy, Debug)]
+struct EventTag {
+    event_id: u64,
+    t_us: u64,
+    synapses: [u32; MAX_TAG_SYNAPSES],
+    n_synapses: u8,
+    active: bool,
+}
+
+impl Default for EventTag {
+    fn default() -> Self {
+        EventTag {
+            event_id: 0,
+            t_us: 0,
+            synapses: [0; MAX_TAG_SYNAPSES],
+            n_synapses: 0,
+            active: false,
+        }
+    }
+}
+
 /// Fixed-capacity ring buffer of synaptic tags bridging millisecond SNN activity
 /// to multi-second/minute outcomes.
 pub struct SynapticTagRing {
     tags: [SynapticTag; STC_CAPACITY],
     head: usize,
     next_id: u64,
+    /// Phase 18 Step 3B: fixed-capacity `event_id` index (runtime-only,
+    /// never serialized — keeps the `KRTLCHK2..5` layout intact).
+    events: [EventTag; STC_CAPACITY],
+    event_head: usize,
 }
 
 impl Default for SynapticTagRing {
@@ -558,6 +592,8 @@ impl SynapticTagRing {
             tags: [SynapticTag::default(); STC_CAPACITY],
             head: 0,
             next_id: 1,
+            events: [EventTag::default(); STC_CAPACITY],
+            event_head: 0,
         }
     }
 
@@ -625,6 +661,79 @@ impl SynapticTagRing {
         }
         bg.reinforce_context(tag.ctx_features, tag.action, rpe_delta, 0.15);
         true
+    }
+
+    /// Phase 18 Step 3B: index `synapses` under an external `event_id` for
+    /// delayed credit assignment (zero heap, fixed ring slot). Returns the
+    /// ring slot the event was written to.
+    pub fn tag_event(&mut self, event_id: u64, now_us: u64, synapses: &[u32]) -> u32 {
+        let slot = self.event_head as u32;
+        let mut buf = [0u32; MAX_TAG_SYNAPSES];
+        let count = synapses.len().min(MAX_TAG_SYNAPSES);
+        buf[..count].copy_from_slice(&synapses[..count]);
+        self.events[self.event_head] = EventTag {
+            event_id,
+            t_us: now_us,
+            synapses: buf,
+            n_synapses: count as u8,
+            active: true,
+        };
+        self.event_head = (self.event_head + 1) % STC_CAPACITY;
+        slot
+    }
+
+    /// Phase 18 Step 3B: timestamp (µs) at which `event_id` was tagged;
+    /// `None` if the event is unknown or already consumed. Zero-heap lookup.
+    pub fn event_timestamp(&self, event_id: u64) -> Option<u64> {
+        for i in 0..STC_CAPACITY {
+            if self.events[i].active && self.events[i].event_id == event_id {
+                return Some(self.events[i].t_us);
+            }
+        }
+        None
+    }
+
+    /// Phase 18 Step 3B: bind a delayed external reward/validation (which
+    /// may arrive 30s+ after the tagged episode) to the synapses indexed by
+    /// `event_id`. The credit is attenuated by the episodic re-binding
+    /// factor [`DELAYED_CREDIT_REBIND_FACTOR`] (>= 0.25, so even very old
+    /// events bind a weakened but strictly non-zero credit) and applied
+    /// through the soft-bounded three-factor update (zero heap). Returns
+    /// the number of alive synapses credited; unknown or already-consumed
+    /// event ids credit nothing.
+    pub fn apply_delayed_credit_by_event_id(
+        &mut self,
+        event_id: u64,
+        reward: f32,
+        stdp: &ThreeFactorStdp,
+        slabs: &mut SynapseSlabAllocator,
+    ) -> usize {
+        let mut found = None;
+        for i in 0..STC_CAPACITY {
+            if self.events[i].active && self.events[i].event_id == event_id {
+                found = Some(i);
+                break;
+            }
+        }
+        let Some(idx) = found else {
+            return 0;
+        };
+        let tag = self.events[idx];
+        self.events[idx].active = false;
+
+        let factor = DELAYED_CREDIT_REBIND_FACTOR;
+        let dopamine = (reward * factor).max(0.0);
+        let noradrenaline = (-reward * factor).max(0.0) / stdp.beta.max(0.01);
+        let e_ij = reward * factor;
+        let mut credited = 0usize;
+        for k in 0..(tag.n_synapses as usize) {
+            let syn = tag.synapses[k];
+            if (syn as usize) < slabs.capacity && slabs.alive[syn as usize] {
+                stdp.apply(slabs, syn, 50.0, dopamine, noradrenaline, e_ij);
+                credited += 1;
+            }
+        }
+        credited
     }
 }
 
@@ -1234,5 +1343,39 @@ mod tests {
         assert!(tmp
             .decode_provenance_ext(&buf[..buf.len() - 1], &mut cur)
             .is_err());
+    }
+
+    /// Phase 18 Step 3B: a reward arriving far beyond the eligibility window
+    /// (here 45s) still binds to the tagged synapses via `event_id`, with the
+    /// episodic re-binding factor keeping the credit attenuated but non-zero.
+    #[test]
+    fn delayed_reward_after_45s_binds_via_event_id() {
+        let stdp = ThreeFactorStdp::default();
+        let mut slabs = SynapseSlabAllocator::new(64);
+        let s0 = slabs.add_synapse(1, 2, 1.0, 0).expect("slot s0");
+        let s1 = slabs.add_synapse(2, 3, 1.0, 0).expect("slot s1");
+
+        let mut ring = SynapticTagRing::new();
+        // Episode tagged at t = 0; reward arrives 45s later.
+        let tag_t0_us = 0u64;
+        ring.tag_event(42, tag_t0_us, &[s0, s1]);
+        assert_eq!(ring.event_timestamp(42), Some(tag_t0_us));
+
+        let credited = ring.apply_delayed_credit_by_event_id(42, 0.8, &stdp, &mut slabs);
+        assert_eq!(credited, 2);
+        // Attenuated (factor 0.25) but strictly non-zero credit -> both
+        // synapses strengthened above their initial weight.
+        assert!(slabs.weights[s0 as usize] > 1.0);
+        assert!(slabs.weights[s1 as usize] > 1.0);
+        // The credit must stay attenuated: bounded by the re-binding factor.
+        assert!(slabs.weights[s0 as usize] <= 1.0 + 0.25 + 1e-6);
+        assert!(slabs.weights[s1 as usize] <= 1.0 + 0.25 + 1e-6);
+
+        // Second delivery of the same event id credits nothing (consumed).
+        assert_eq!(ring.apply_delayed_credit_by_event_id(42, 0.8, &stdp, &mut slabs), 0);
+        // Unknown event id credits nothing.
+        assert_eq!(ring.apply_delayed_credit_by_event_id(43, 0.8, &stdp, &mut slabs), 0);
+        // Consumed events no longer expose a timestamp.
+        assert_eq!(ring.event_timestamp(42), None);
     }
 }

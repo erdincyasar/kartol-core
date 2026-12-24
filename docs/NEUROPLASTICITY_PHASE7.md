@@ -198,3 +198,45 @@ plasticity learned offline transfers exactly to the live organism.
 ```bash
 cargo test --release --test phase16_train_live_parity
 ```
+
+## Phase 18 Step 3B — Unified Clipped R-STDP, Decoupled PE Routing, and 30s+ `event_id` Credit
+
+Phase 18 Step 3B unifies the reward pathway and closes the long-delay credit gap
+without touching the `KRTLCHK2..5` binary layout or Boundary 1 (HardwareGovernor ↔
+serotonin exclusivity) / Boundary 7 (`select_contextual`):
+
+1. **Unified clipped R-STDP** (`src/plasticity/stdp_three_factor.rs`):
+   `RewardComponents { r_outcome, r_prediction, r_calibration, r_correction }` and
+   `RewardWeights { alpha, beta, gamma, delta }` (defaults 0.50 / 0.15 / 0.15 / 0.20)
+   combine via `compute_composite_reward` into a single signal clipped to
+   `[-1.0, 1.0]`. `apply_r_stdp_lazy` first flushes the lazy eligibility trace
+   (O(1) `flush_eligibility`, τ_e clamped [5 000, 30 000] ms), adds it to the
+   composite reward, then applies the soft-bounded three-factor update with the
+   astrocyte gate clamped to `[0.15, 1.0]` and metaplasticity damping `(1 - mu)`.
+2. **Decoupled prediction-error routing** (`src/modulator/bus.rs`):
+   `route_prediction_error(pe)` raises **only** acetylcholine (gain `PE_ACH_GAIN = 0.35`)
+   and noradrenaline (gain `PE_NE_GAIN = 0.25`), both clamped to `[0, 1]`, for `pe > 0`.
+   There is **no blind dopamine penalty** and serotonin is never touched (Boundary 1).
+3. **30s+ `event_id` delayed credit** (`src/cognition/epistemic_bridge.rs`):
+   `SynapticTagRing::tag_event` indexes an episode's synapses (≤ 16, zero heap, fixed
+   ring slot) under an external `event_id`; `apply_delayed_credit_by_event_id` binds a
+   reward that may arrive 30s+ later. The credit is attenuated by the episodic
+   re-binding factor `DELAYED_CREDIT_REBIND_FACTOR = 0.25` (≥ 0.25 floor), so even very
+   old events bind a weakened but **strictly non-zero** credit through the soft-bounded
+   three-factor update; unknown or already-consumed ids credit nothing. The
+   `encode_binary`/`decode_binary` codec is unchanged — the event ring is runtime-only.
+
+### Tests
+
+| Test | Proves |
+|---|---|
+| `composite_reward_clips_to_unit_interval_and_applies_lazy_r_stdp` | Extreme mixtures clip to ±1.0; the lazy path adds the τ_e-decayed eligibility trace to the composite reward and lands exactly on `w + eta·(r + e)·(1 − w/w_max)`. |
+| `prediction_error_routes_to_attention_without_blind_dopamine_penalty` | `pe > 0` raises ACh/NE only; dopamine is never penalized, serotonin is untouched, and repeated peaks saturate at 1.0. |
+| `delayed_reward_after_45s_binds_via_event_id` | A reward 45s after tagging still binds both synapses (attenuated ≤ 0.25 credit, strictly non-zero); the event is consumed once and unknown ids credit nothing. |
+
+```bash
+cargo test --release --lib plasticity::stdp_three_factor
+cargo test --release --lib modulator::bus
+cargo test --release --lib cognition::epistemic_bridge
+cargo test --release --test plasticity_phase7
+```

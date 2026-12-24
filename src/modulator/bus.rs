@@ -15,6 +15,11 @@ pub const TAU_SEROTONIN_MS: f32 = 20_000.0;
 /// (`d / s_count -> 0`) after 100k+ constant steps.
 const WELFORD_COUNT_CAP: f64 = 1024.0;
 
+/// Phase 18 Step 3B: attention/arousal gains of the decoupled prediction
+/// error routing (`route_prediction_error`).
+pub const PE_ACH_GAIN: f32 = 0.35;
+pub const PE_NE_GAIN: f32 = 0.25;
+
 /// Welford-style incremental surprise statistics (O(1), no allocation).
 pub struct NeuromodulatorBus {
     pub dopamine: f32,
@@ -145,11 +150,72 @@ impl NeuromodulatorBus {
     pub fn prefilter(&self, z: f32, z_thresh: f32) -> bool {
         z > z_thresh
     }
+
+    /// Phase 18 Step 3B: route a prediction-error (PE) signal to attention
+    /// (acetylcholine) and arousal (noradrenaline) WITHOUT a blind negative
+    /// dopamine penalty. A positive PE raises only `acetylcholine` and
+    /// `noradrenaline` (clamped to `[0.0, 1.0]`); `dopamine` is never
+    /// depressed by PE alone and `serotonin` is never touched here
+    /// (Boundary 1: hardware-bound serotonin stays exclusive to
+    /// `HardwareGovernor`). Zero heap allocation.
+    pub fn route_prediction_error(&mut self, pe: f32) {
+        if pe > 0.0 {
+            self.acetylcholine = (self.acetylcholine + pe * PE_ACH_GAIN).clamp(0.0, 1.0);
+            self.noradrenaline = (self.noradrenaline + pe * PE_NE_GAIN).clamp(0.0, 1.0);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::NeuromodulatorBus;
+
+    /// Phase 18 Step 3B: a positive prediction error raises attention
+    /// (acetylcholine) and arousal (noradrenaline) but must NOT apply a
+    /// blind negative dopamine penalty; serotonin is never touched.
+    #[test]
+    fn prediction_error_routes_to_attention_without_blind_dopamine_penalty() {
+        let mut bus = NeuromodulatorBus::default();
+        bus.dopamine = 0.5;
+        bus.serotonin = 0.3;
+
+        bus.route_prediction_error(0.8);
+
+        assert!(
+            bus.acetylcholine > 0.0 && bus.acetylcholine <= 1.0,
+            "PE must raise acetylcholine within [0, 1], got {}",
+            bus.acetylcholine
+        );
+        assert!(
+            bus.noradrenaline > 0.0 && bus.noradrenaline <= 1.0,
+            "PE must raise noradrenaline within [0, 1], got {}",
+            bus.noradrenaline
+        );
+        assert!(
+            bus.dopamine >= 0.5,
+            "PE must not apply a blind negative dopamine penalty, got {}",
+            bus.dopamine
+        );
+        assert!(
+            (bus.serotonin - 0.3).abs() < f32::EPSILON,
+            "serotonin must never be touched by PE routing"
+        );
+
+        // A non-positive PE routes nowhere (no blind punishment anywhere).
+        let mut bus2 = NeuromodulatorBus::default();
+        bus2.route_prediction_error(-0.9);
+        bus2.route_prediction_error(0.0);
+        assert_eq!(bus2.acetylcholine, 0.0);
+        assert_eq!(bus2.noradrenaline, 0.0);
+        assert_eq!(bus2.dopamine, 0.0);
+
+        // Saturation: repeated large PEs clamp at 1.0.
+        let mut bus3 = NeuromodulatorBus::default();
+        for _ in 0..10 {
+            bus3.route_prediction_error(1.0);
+        }
+        assert!(bus3.acetylcholine <= 1.0 && bus3.noradrenaline <= 1.0);
+    }
 
     /// Phase 16 Step 1A: after 100k constant samples the capped Welford
     /// estimator must still respond strongly to a regime shift and adapt its

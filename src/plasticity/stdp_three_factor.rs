@@ -150,6 +150,64 @@ impl AstrocyteGate {
     }
 }
 
+/// Phase 18 Step 3B: unified reward components feeding the three-factor
+/// R-STDP pathway. `Copy` + fixed fields only (zero-heap hot loop).
+#[derive(Clone, Copy, Debug)]
+pub struct RewardComponents {
+    /// External outcome reward `r_outcome`.
+    pub r_outcome: f32,
+    /// Prediction-error-derived reward `r_prediction`.
+    pub r_prediction: f32,
+    /// Calibration reward `r_calibration`.
+    pub r_calibration: f32,
+    /// Correction (human/external fix) reward `r_correction`.
+    pub r_correction: f32,
+}
+
+impl Default for RewardComponents {
+    fn default() -> Self {
+        RewardComponents {
+            r_outcome: 0.0,
+            r_prediction: 0.0,
+            r_calibration: 0.0,
+            r_correction: 0.0,
+        }
+    }
+}
+
+/// Phase 18 Step 3B: mixing weights of [`RewardComponents`]. Defaults:
+/// `(alpha, beta, gamma, delta) = (0.50, 0.15, 0.15, 0.20)`.
+#[derive(Clone, Copy, Debug)]
+pub struct RewardWeights {
+    pub alpha: f32,
+    pub beta: f32,
+    pub gamma: f32,
+    pub delta: f32,
+}
+
+impl Default for RewardWeights {
+    fn default() -> Self {
+        RewardWeights {
+            alpha: 0.50,
+            beta: 0.15,
+            gamma: 0.15,
+            delta: 0.20,
+        }
+    }
+}
+
+/// Phase 18 Step 3B: unified composite reward
+/// `r_t = clip(alpha * r_outcome + beta * r_prediction + gamma * r_calibration
+/// + delta * r_correction, -1.0, 1.0)`. The result is guaranteed to stay
+/// inside `[-1.0, 1.0]` for any finite input (zero heap).
+pub fn compute_composite_reward(c: RewardComponents, w: RewardWeights) -> f32 {
+    (w.alpha * c.r_outcome
+        + w.beta * c.r_prediction
+        + w.gamma * c.r_calibration
+        + w.delta * c.r_correction)
+    .clamp(-1.0, 1.0)
+}
+
 pub struct ThreeFactorStdp {
     /// Learning rate.
     pub eta: f32,
@@ -243,6 +301,40 @@ impl ThreeFactorStdp {
         };
         // Slow exponential unlock of the metaplasticity lock.
         slabs.metaplasticity[s] = mu * (-(dt_ms / self.tau_mu_ms)).exp();
+    }
+
+    /// Phase 18 Step 3B: lazy three-factor R-STDP update driven by the
+    /// unified clipped composite reward (zero heap, O(1) per synapse):
+    /// 1. Materialises the lazy eligibility trace via
+    ///    [`SynapseSlabAllocator::flush_eligibility`] (exponential decay to
+    ///    `now_us` under `tau_e_ms`) and folds the decayed trace into the
+    ///    update signal: `e_ij = composite_reward + e_decayed`.
+    /// 2. Applies the soft-bounded three-factor weight update with the
+    ///    4th-factor `astro_gate.clamp(0.15, 1.0)` (same formula as
+    ///    [`Self::apply_astrocyte_gated`]).
+    pub fn apply_r_stdp_lazy(
+        &self,
+        slabs: &mut SynapseSlabAllocator,
+        syn: u32,
+        now_us: u64,
+        tau_e_ms: f32,
+        composite_reward: f32,
+        astro_gate: f32,
+    ) {
+        let s = syn as usize;
+        // 1) Lazy eligibility decay folded into the update signal (O(1)).
+        let e = slabs.flush_eligibility(s, now_us, tau_e_ms);
+        let e_ij = composite_reward + e;
+        // 2) Soft-bounded three-factor update with the clipped reward.
+        let mu = slabs.metaplasticity[s];
+        let w = slabs.weights[s];
+        let raw = self.eta * e_ij * (1.0 - mu) * astro_gate.clamp(0.15, 1.0);
+        let dw = if raw >= 0.0 {
+            raw * (1.0 - (w / self.w_max)).max(0.0)
+        } else {
+            raw * (w / self.w_max).max(0.0)
+        };
+        slabs.weights[s] = (w + dw).clamp(0.0, self.w_max);
     }
 
     /// True temporal causal STDP (Phase 11 Step 1B): invoked when
@@ -456,7 +548,8 @@ pub fn mean_alive_metaplasticity(slabs: &SynapseSlabAllocator) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        mean_alive_metaplasticity, AstrocyteGate, ThreeFactorStdp, MAX_ASTROCYTE_NEURONS,
+        compute_composite_reward, mean_alive_metaplasticity, AstrocyteGate, RewardComponents,
+        RewardWeights, ThreeFactorStdp, MAX_ASTROCYTE_NEURONS,
     };
     use crate::arena::neuron_arena::NeuronArena;
     use crate::arena::synapse_slab::SynapseSlabAllocator;
@@ -659,5 +752,61 @@ mod tests {
             "apply_astrocyte_gated: anti-causal LTD must never potentiate (before={w1_before}, after={})",
             slabs.weights[s1 as usize]
         );
+    }
+
+    /// Phase 18 Step 3B: the composite reward is hard-clipped to
+    /// `[-1.0, 1.0]` for extreme inputs, and `apply_r_stdp_lazy` folds the
+    /// `tau_e`-decayed lazy eligibility trace into an exactly predictable
+    /// soft-bounded weight delta (zero heap, O(1)).
+    #[test]
+    fn composite_reward_clips_to_unit_interval_and_applies_lazy_r_stdp() {
+        // Clipping: extreme positive/negative mixtures stay in [-1.0, 1.0].
+        let w = RewardWeights::default();
+        let c_pos = RewardComponents {
+            r_outcome: 10.0,
+            r_prediction: -20.0,
+            r_calibration: 5.0,
+            r_correction: -3.0,
+        };
+        let r_pos = compute_composite_reward(c_pos, w);
+        assert!(r_pos >= -1.0 && r_pos <= 1.0, "composite reward must stay clipped");
+        // 0.5*10 + 0.15*(-20) + 0.15*5 + 0.2*(-3) = 2.15 -> clipped to 1.0.
+        assert!((r_pos - 1.0).abs() < f32::EPSILON);
+        let c_neg = RewardComponents {
+            r_outcome: -10.0,
+            r_prediction: 20.0,
+            r_calibration: -5.0,
+            r_correction: 3.0,
+        };
+        let r_neg = compute_composite_reward(c_neg, w);
+        assert!((r_neg + 1.0).abs() < f32::EPSILON);
+        // Zero components with default weights produce exactly 0.0.
+        assert_eq!(compute_composite_reward(RewardComponents::default(), w), 0.0);
+
+        // Lazy R-STDP: eligibility written at t0 decays by exp(-dt/tau_e)
+        // and folds into the update signal `e_ij = composite + e_decayed`.
+        let stdp = ThreeFactorStdp::default();
+        let mut slabs = SynapseSlabAllocator::new(64);
+        let syn = slabs.add_synapse(1, 2, 1.0, 0).expect("synapse");
+        let t0 = 1_000_000u64;
+        let tau_e_ms = 15_000.0;
+        slabs.touch_eligibility(syn as usize, t0, 0.8, tau_e_ms);
+        let now_us = t0 + 15_000_000; // +15 s = exactly one tau_e of decay.
+        let e_decayed = 0.8f32 * (-(15_000.0f32 / tau_e_ms)).exp();
+
+        let composite = 0.5f32;
+        stdp.apply_r_stdp_lazy(&mut slabs, syn, now_us, tau_e_ms, composite, 1.0);
+
+        // Exact soft-bounded dw: eta * e_ij * (1 - mu) * gate * (1 - w/w_max).
+        let expected_dw = stdp.eta * (composite + e_decayed) * (1.0 - 1.0 / stdp.w_max);
+        assert!(
+            (slabs.weights[syn as usize] - (1.0 + expected_dw)).abs() < 1e-6,
+            "lazy R-STDP must apply the tau_e-decayed composite update (got {})",
+            slabs.weights[syn as usize]
+        );
+        // The eligibility trace was flushed: slot holds the decayed trace and
+        // is stamped at `now_us` (lazy materialisation, zero heap).
+        assert_eq!(slabs.last_elig_us[syn as usize], now_us);
+        assert!((slabs.eligibility[syn as usize] - e_decayed).abs() < 1e-6);
     }
 }
