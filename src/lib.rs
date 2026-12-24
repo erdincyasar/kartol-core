@@ -65,6 +65,7 @@ pub use cognition::{
     WorldModel, WorldModelError, WM_ACTION_DIM, WM_EVENT_DIM, WM_LATENT_DIM,
     CapabilityState, GoalState, ResourceState, SelfModel, UncertaintyState, CAPABILITY_SLOTS,
     GOAL_SLOTS,
+    ActionUtilityInputs, ExtendedAction, IntrinsicMotivation, N_CORE_EVIDENCE, N_EXTENDED_ACTIONS,
 };
 pub use bridge::{
     HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,

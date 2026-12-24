@@ -18,15 +18,16 @@ use kartol_core::arena::neuron_arena::{
 };
 use kartol_core::arena::synapse_slab::{SynapseSlabAllocator, DEFAULT_SYNAPSE_CAPACITY, SYNAPSE_NONE};
 use kartol_core::bridge::{
-    sanitize_room_utterance, LlmConfig, LlmOutcome, LlmRequest, LlmWorkerHandle, PolicyConfig,
-    ToolPolicy, VerdictKind,
+    sanitize_room_utterance, LlmConfig, LlmOutcome, LlmRequest, LlmVerdict, LlmWorkerHandle,
+    PolicyConfig, ToolPolicy, VerdictKind,
 };
 use kartol_core::cognition::{
     format_epistemic_packet_json, ActionKind, CalibrationState, ContingencyTracker,
     EpistemicPredictionEngine, evaluate_expected_free_energy, FeatureChunker,
     InternalStateSummary, MetacognitiveMonitor, RuleStatus, RuleTable, SensoryLexicon,
     SequencePredictionOrgan, SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder,
-    WorkspaceBroadcast, WorkspaceChannel, WorkspaceFocus, DEFAULT_SDR_ACTIVE_BITS,
+    WorkspaceBroadcast, WorkspaceChannel, WorkspaceFocus, ActionUtilityInputs,
+    IntrinsicMotivation, DEFAULT_SDR_ACTIVE_BITS,
 };
 use kartol_core::dmn::episodic_replay::{
     apply_dmn_synaptogenesis, consolidate_replay_into_rules, run_dmn_replay_step, AssocLink,
@@ -677,6 +678,9 @@ const CURIOSITY_DECAY_COOLDOWN: f32 = 0.85;
 /// `1.093` evidence needed for `0.05 + intrinsic_curiosity_drive(c) > 0.95`
 /// to beat `N_OBSERVE` through strict D1/D2 competition.
 const EPISTEMIC_TRANSITION_GAIN: f32 = 0.70;
+/// Phase 18 Step 2D — gain of the IntrinsicMotivation 4-channel prior that
+/// enters the Basal Ganglia evidence as continuous scalars (Boundary 7).
+const IM_CORE_PRIOR_GAIN: f32 = 0.25;
 
 /// Curiosity spark per freshly replayed DMN association link (capped at 4
 /// links per cognitive cycle). `0.08` replaces the old `0.04` so sustained
@@ -1478,7 +1482,15 @@ fn main() -> io::Result<()> {
                     }
                     // Attentional prior (gamma_llm <= 0.25); full credit waits for world/social feedback.
                     bus.acetylcholine = (bus.acetylcholine + 0.15).min(1.0);
-                    if v.verdict == VerdictKind::Supported {
+                    // Phase 18 Step 2D — Qwen wireheading guard: a verdict
+                    // WITHOUT independent evidence (`tool_calls_made == 0` or
+                    // empty `evidence_summary`) is unverified self-talk and
+                    // must never earn a positive reward — no positive
+                    // `reinforce_context`, no positive delayed credit, and no
+                    // SelfModel confidence increase (the daemon has no live
+                    // SelfModel writes here; the guard simply keeps it that way).
+                    let verdict_verified = verdict_has_independent_evidence(&v);
+                    if v.verdict == VerdictKind::Supported && verdict_verified {
                         action_sel.reinforce_context(
                             last_ctx_features,
                             ActionCore::N_SUMMON_LLM,
@@ -1530,7 +1542,7 @@ fn main() -> io::Result<()> {
                         // human social reply via pending_vocal_tag.
                         if !was_human_initiated {
                             match v.verdict {
-                                VerdictKind::Supported => {
+                                VerdictKind::Supported if verdict_verified => {
                                     let _ = stc.apply_delayed_credit(
                                         resp.tag_id,
                                         0.35 * v.confidence.clamp(0.2, 1.0),
@@ -1548,7 +1560,7 @@ fn main() -> io::Result<()> {
                                         &mut action_sel,
                                     );
                                 }
-                                VerdictKind::Inconclusive => {}
+                                VerdictKind::Supported | VerdictKind::Inconclusive => {}
                             }
                         }
                     }
@@ -2261,6 +2273,33 @@ fn main() -> io::Result<()> {
                     + 0.25 * over_tension,
                 summon_evidence,
             ];
+            // Phase 18 Step 2D — IntrinsicMotivation: evaluate the extended
+            // 8-action utility catalog and project it onto the four core
+            // channels as a continuous prior. Boundary 7 intact: the prior
+            // only enters the evidence array; `select_contextual` remains the
+            // sole action selector. A braked governor deterministically raises
+            // the risk/cost of RunCommand / InvokeQwen.
+            let im = IntrinsicMotivation::default();
+            let governor_braked = governor.state == SafetyMachine::Braked;
+            let summon_risk = if governor_braked { 0.95 } else { 0.25 };
+            let summon_cost = if governor_braked { 0.90 } else { 0.35 };
+            let utility_inputs = ActionUtilityInputs {
+                v_goal: [
+                    0.30 + 0.40 * over_tension.min(1.0),         // Observe
+                    0.20 + 0.60 * curiosity_evidence.min(1.0),   // Explore
+                    0.20 + 0.30 * under_tension.min(1.0),        // Recall
+                    0.25 + 0.50 * over_tension.min(1.0),         // Consolidate
+                    0.15 + 0.35 * curiosity_evidence.min(1.0),   // SearchKnowledge
+                    0.10 + 0.30 * (action_pop_ema[3] / 0.55),    // RunCommand
+                    0.10 + 0.40 * intrinsic_summon.min(1.0),     // InvokeQwen
+                    0.20 + 0.30 * (1.0 - bus.dopamine).min(1.0), // Wait
+                ],
+                info_gain: [0.5, 0.6, 0.3, 0.4, 0.5, 0.2, 0.3, 0.1],
+                risk: [0.0, 0.05, 0.0, 0.0, 0.05, summon_risk, summon_risk, 0.0],
+                cost: [0.0, 0.10, 0.05, 0.10, 0.05, summon_cost, summon_cost, 0.0],
+            };
+            let (im_values, im_probs) = im.evaluate(&utility_inputs);
+            let im_core = IntrinsicMotivation::project_to_core_evidence(&im_probs, &im_values);
             let evidence = combine_bg_evidence(
                 base_evidence,
                 efe.policy_prior,
@@ -2268,7 +2307,17 @@ fn main() -> io::Result<()> {
                 summon_gate_open,
             );
             burst_evidence *= 0.88;
-            last_action = action_sel.select_contextual(last_ctx_features, evidence, bus.dopamine);
+            last_action = action_sel.select_contextual_with_motivation(
+                last_ctx_features,
+                evidence,
+                [
+                    IM_CORE_PRIOR_GAIN * im_core[0],
+                    IM_CORE_PRIOR_GAIN * im_core[1],
+                    IM_CORE_PRIOR_GAIN * im_core[2],
+                    IM_CORE_PRIOR_GAIN * im_core[3],
+                ],
+                bus.dopamine,
+            );
             match last_action {
                 ActionCore::N_CONSOLIDATE => {
                     let _ = apply_multiplicative_scaling(&arena, &mut slabs, 16.0);
@@ -2712,6 +2761,15 @@ fn combine_bg_evidence(
     ]
 }
 
+/// Phase 18 Step 2D — Qwen wireheading guard: a verdict counts as
+/// independently verified only when the organ actually executed at least one
+/// tool call AND produced a non-empty evidence summary. Unverified text
+/// (`tool_calls_made == 0`) must never yield positive reward.
+#[inline]
+pub(crate) fn verdict_has_independent_evidence(v: &LlmVerdict) -> bool {
+    v.tool_calls_made > 0 && !v.evidence_summary.trim().is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2756,13 +2814,59 @@ mod tests {
         preserve_curiosity_while_busy,
         reclaim_neuron_synapses, serotonin_exploration_noise,
         should_arm_social_credit_timer, social_quiet_allows_endogenous, social_timeout_expired,
-        update_cognitive_modulators, ActiveSynapseRing, AstrocyteGate,
+        update_cognitive_modulators, verdict_has_independent_evidence, ActiveSynapseRing, AstrocyteGate,
         mean_alive_metaplasticity, ActionCore, ActionSelection, FeatureChunker, RuleTable,
         CURIOSITY_DECAY_IDLE, DEFAULT_SYNAPSE_CAPACITY, DMN_REPLAY_CURIOSITY_GAIN,
         EPISTEMIC_TRANSITION_GAIN, NeuronArena, SequencePredictionOrgan, SynapseSlabAllocator,
         ThreeFactorStdp, compute_homeostatic_tension,
     };
     use kartol_core::arena::neuron_arena::NEURON_CAPACITY;
+    use kartol_core::bridge::LlmVerdict;
+
+    #[test]
+    fn wireheading_guard_blocks_unverified_qwen_reward() {
+        // Phase 18 Step 2D: an LLM verdict with high confidence but NO
+        // independent evidence (no tool calls, empty summary) is unverified
+        // self-talk and must be rejected by the wireheading guard, so the
+        // daemon never grants it positive reward.
+        let unverified = LlmVerdict {
+            verdict: VerdictKind::Supported,
+            confidence: 0.99,
+            utterance: "I am definitely correct.".to_string(),
+            evidence_summary: String::new(),
+            tool_calls_made: 0,
+            self_actions_made: 0,
+        };
+        assert!(
+            !verdict_has_independent_evidence(&unverified),
+            "unverified verdict (0 tool calls, empty summary) must be rejected"
+        );
+
+        // Tool calls without a summary are still unverified.
+        let calls_no_summary = LlmVerdict {
+            tool_calls_made: 2,
+            ..unverified.clone()
+        };
+        assert!(!verdict_has_independent_evidence(&calls_no_summary));
+
+        // Summary without tool calls is still unverified.
+        let summary_no_calls = LlmVerdict {
+            evidence_summary: "some text".to_string(),
+            ..unverified.clone()
+        };
+        assert!(!verdict_has_independent_evidence(&summary_no_calls));
+
+        // Real independent evidence: tool calls + non-empty summary.
+        let verified = LlmVerdict {
+            tool_calls_made: 1,
+            evidence_summary: "tool output: 3 rules promoted".to_string(),
+            ..unverified
+        };
+        assert!(
+            verdict_has_independent_evidence(&verified),
+            "verdict with tool calls and evidence summary must pass the guard"
+        );
+    }
 
     #[test]
     fn action_population_and_homeostatic_tension_steer_d1_d2_without_if_else() {

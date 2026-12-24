@@ -105,6 +105,28 @@ impl ActionSelection {
         Self::CORES[best]
     }
 
+    /// Phase 18 Step 2D — intrinsic-motivation bridge (Boundary 7 safe).
+    ///
+    /// Merges the continuous 4-channel evidence projected from the extended
+    /// 8-action utility policy ([`crate::cognition::IntrinsicMotivation`])
+    /// into the base evidence array and delegates to
+    /// [`ActionSelection::select_contextual`] unchanged. The extended policy
+    /// is only a *prior*: it can never override the D1/D2 competition with
+    /// a hard action choice — there is no central if/else action tree here.
+    pub fn select_contextual_with_motivation(
+        &mut self,
+        ctx_features: [f32; N_CONTEXTS],
+        base_evidence: [f32; N_CORES],
+        motivation_evidence: [f32; N_CORES],
+        dopamine: f32,
+    ) -> ActionCore {
+        let mut merged = [0.0f32; N_CORES];
+        for i in 0..N_CORES {
+            merged[i] = base_evidence[i] + motivation_evidence[i];
+        }
+        self.select_contextual(ctx_features, merged, dopamine)
+    }
+
     /// Soft-bounded contextual corticostriatal D1/D2 reinforcement from prediction error `rpe_delta`.
     pub fn reinforce_context(
         &mut self,

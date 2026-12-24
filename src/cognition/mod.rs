@@ -41,3 +41,8 @@ pub use self_model::{
     CapabilityState, GoalState, ResourceState, SelfModel, UncertaintyState, CAPABILITY_SLOTS,
     GOAL_SLOTS,
 };
+pub mod intrinsic_motivation;
+pub use intrinsic_motivation::{
+    ActionUtilityInputs, ExtendedAction, IntrinsicMotivation, N_CORE_EVIDENCE,
+    N_EXTENDED_ACTIONS,
+};
