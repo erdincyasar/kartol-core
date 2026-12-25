@@ -30,6 +30,7 @@ if HERE not in sys.path:
 import split_dataset as splitter  # noqa: E402
 import train_embedding_qwen3 as trainer  # noqa: E402
 import train_world_model_distill as wmdist  # noqa: E402
+import train_reward_critic as critic  # noqa: E402
 
 
 def _write_synthetic_events(path: str, n_projects: int = 60, per: int = 10):
@@ -342,6 +343,87 @@ class WorldModelDistillDryRunTests(unittest.TestCase):
             fh.write(bytes([b[0] ^ 0xFF]))
         with self.assertRaises(ValueError):
             wmdist.verify_student_weights_bin(bin_path)
+
+
+class RewardCriticDryRunTests(unittest.TestCase):
+    """Step 5D: offline dry-run + KCRIT01/KCALB01 verification."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kartol_critic_")
+        self.events = os.path.join(self.tmp, "train_events.jsonl")
+        _write_synthetic_events(self.events, n_projects=8, per=3)
+        self.manifest = os.path.join(self.tmp, "split_manifest.json")
+        shutil.copy(
+            splitter.build_shared_manifest(
+                self.events, out_dir=os.path.join(self.tmp, "splits")
+            )["manifest_path"],
+            self.manifest,
+        )
+        self.out = os.path.join(self.tmp, "critic")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_train_reward_critic_dry_run_exports_valid_bins_and_improves_brier(self):
+        """--dry-run exports valid KCRIT01/KCALB01 bins, meets the
+        KCC-GATE-2 targets (ECE <= 0.08, >= 15% Brier improvement)
+        and rejects a single corrupted byte via the checksum."""
+        proc = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(HERE, "train_reward_critic.py"),
+                "--manifest",
+                self.manifest,
+                "--out-dir",
+                self.out,
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        critic_path = os.path.join(self.out, "critic_weights.bin")
+        calib_path = os.path.join(self.out, "calibration_bins.bin")
+        report_path = os.path.join(self.out, "critic_eval_report.json")
+        for p in (critic_path, calib_path, report_path):
+            self.assertTrue(os.path.exists(p), p)
+
+        with open(critic_path, "rb") as fh:
+            self.assertEqual(fh.read(8), critic.CRITIC_MAGIC)
+        with open(calib_path, "rb") as fh:
+            self.assertEqual(fh.read(8), critic.CALIB_MAGIC)
+        info = critic.verify_critic_and_calib_bins(critic_path, calib_path)
+        self.assertEqual(info["critic"]["input_dim"], 512)
+        self.assertEqual(info["critic"]["hidden_dim"], 256)
+        self.assertEqual(info["critic"]["action_dim"], 8)
+        self.assertEqual(info["calib"]["num_bins"], 16)
+        self.assertEqual(len(info["calib"]["edges"]), 17)
+        self.assertEqual(len(info["calib"]["calibrated_probs"]), 16)
+        # Monotonicity guarantee of the exported mapping.
+        probs = info["calib"]["calibrated_probs"]
+        self.assertTrue(
+            all(probs[i] <= probs[i + 1] for i in range(len(probs) - 1))
+        )
+
+        with open(report_path, "r", encoding="utf-8") as fh:
+            report = json.load(fh)
+        self.assertTrue(report["dry_run"])
+        self.assertLessEqual(report["calibrated_ece"], 0.08)
+        self.assertGreaterEqual(report["brier_improvement_pct"], 15.0)
+        self.assertTrue(report["gate_passed"])
+
+        # Flip one payload byte in each bin -> checksum rejection.
+        for path, hdr in ((critic_path, critic.CRITIC_HEADER.size),
+                          (calib_path, critic.CALIB_HEADER.size)):
+            with open(path, "r+b") as fh:
+                fh.seek(hdr + 50)
+                b = fh.read(1)
+                fh.seek(hdr + 50)
+                fh.write(bytes([b[0] ^ 0xFF]))
+            with self.assertRaises(ValueError):
+                critic.verify_critic_and_calib_bins(critic_path, calib_path)
 
 
 if __name__ == "__main__":
