@@ -691,3 +691,25 @@ episodic pairs instead of consuming the DMN buffer linearly:
   `protect = 1 / (1 + kappa_importance * importance)` shields heavily-used synapses
   from catastrophic forgetting (the same `F_ij` importance protection used by the
   live three-factor path).
+
+## Phase 18 Step 6B — Mandatory 6-Component Cognitive Ablation Suite (complete)
+
+[`tests/phase18_ablation.rs`](../tests/phase18_ablation.rs) proves every Phase 18
+cognitive component contributes measurable functional value: each of the six
+components is disabled in isolation (fixed-seed `StdRng`, offline, 0 MB VRAM,
+bit-identical metrics across runs) and compared against the full stack.
+
+| Component ablated | Metric (full → ablated) | Gate | Verdict |
+|---|---|---|---|
+| `GlobalWorkspaceV2` | salient routing `1.000 → 0.125` (uniform fallback over 8 candidates) | measurable drop | ✅ |
+| `WorldModel` | next-event MSE `0.0464` vs persistence baseline `0.6576` → `92.9%` degradation | ≥ `15%` | ✅ |
+| `SelfModel` | selection success `0.875 → 0.435`, calibration ECE `0.007 → 0.515`, claim gap `0.214 → 0.558` | ECE advantage lost | ✅ |
+| `IntrinsicMotivation` | exploration utility `0.426 → −0.025`, exploration mass `0.156 → 0.125` | utility drop | ✅ |
+| Episodic DMN replay | retention `0.700 → 0.000`, forgetting `0.000 → 1.000` | retention drop | ✅ |
+| `R-STDP` (3-factor + `F_ij`) | 200-task learning gain `+24.47 → +4.19` puan, interference forgetting `0.72% → 1.61%` | ablated gain < `+10` puan | ✅ |
+
+The seventh test, `full_phase18_stack_200_task_learning_and_forgetting_limits`,
+verifies the full stack on the 200-task series: learning gain `≥ +10` puan
+(measured `+24.47`) and conflicting-task forgetting `≤ 5%` (measured `0.72%`).
+`cargo test --test phase18_ablation` passes `7/7` in debug and release;
+`cargo clippy --all-targets --all-features` reports 0 warnings for the file.
