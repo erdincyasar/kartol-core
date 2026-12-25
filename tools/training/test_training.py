@@ -29,6 +29,7 @@ if HERE not in sys.path:
 
 import split_dataset as splitter  # noqa: E402
 import train_embedding_qwen3 as trainer  # noqa: E402
+import train_world_model_distill as wmdist  # noqa: E402
 
 
 def _write_synthetic_events(path: str, n_projects: int = 60, per: int = 10):
@@ -269,6 +270,78 @@ class TrainEmbeddingDryRunTests(unittest.TestCase):
         self.assertEqual(len(vectors), report["count"])
         for vec in vectors:
             self.assertEqual(len(vec), 1024)
+
+
+class WorldModelDistillDryRunTests(unittest.TestCase):
+    """Step 5C: offline dry-run + KWMST01 student weights verification."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kartol_wmdist_")
+        self.events = os.path.join(self.tmp, "train_events.jsonl")
+        _write_synthetic_events(self.events, n_projects=8, per=3)
+        self.manifest = os.path.join(self.tmp, "split_manifest.json")
+        shutil.copy(
+            splitter.build_shared_manifest(
+                self.events, out_dir=os.path.join(self.tmp, "splits")
+            )["manifest_path"],
+            self.manifest,
+        )
+        self.out = os.path.join(self.tmp, "distill")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_train_world_model_distill_dry_run_writes_valid_student_weights_bin(self):
+        """--dry-run writes a valid KWMST01 bin; verify checks magic,
+        18-2B/18-3A capacities and the FNV-1a checksum; a single
+        corrupted byte must be rejected."""
+        proc = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(HERE, "train_world_model_distill.py"),
+                "--manifest",
+                self.manifest,
+                "--out-dir",
+                self.out,
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        bin_path = os.path.join(self.out, "student_weights.bin")
+        report_path = os.path.join(
+            self.out, "world_model_distill_report.json"
+        )
+        self.assertTrue(os.path.exists(bin_path))
+        self.assertTrue(os.path.exists(report_path))
+
+        with open(bin_path, "rb") as fh:
+            self.assertEqual(fh.read(8), wmdist.STUDENT_MAGIC)
+        info = wmdist.verify_student_weights_bin(bin_path)
+        self.assertEqual(info["latent_dim"], 512)
+        self.assertEqual(info["event_dim"], 256)
+        self.assertEqual(info["action_dim"], 64)
+        self.assertEqual(info["rank"], 64)
+        self.assertEqual(info["snn_neurons"], 65_536)
+        self.assertEqual(info["snn_synapses"], 1_048_576)
+        self.assertEqual(info["synapse_count"], 4096)
+
+        with open(report_path, "r", encoding="utf-8") as fh:
+            report = json.load(fh)
+        self.assertTrue(report["dry_run"])
+        self.assertEqual(report["checksum"], info["checksum"])
+
+        # Flip one payload byte -> checksum mismatch must raise.
+        with open(bin_path, "r+b") as fh:
+            fh.seek(wmdist.HEADER_STRUCT.size + 100)
+            b = fh.read(1)
+            fh.seek(wmdist.HEADER_STRUCT.size + 100)
+            fh.write(bytes([b[0] ^ 0xFF]))
+        with self.assertRaises(ValueError):
+            wmdist.verify_student_weights_bin(bin_path)
 
 
 if __name__ == "__main__":
