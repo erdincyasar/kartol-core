@@ -8,8 +8,54 @@
 # Every stage checkpoints to Google Drive (--resume safe) and syncs outputs immediately.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_URL="${REPO_URL:-https://github.com/erdincyasar/kartol-core.git}"
+AUTO_UNASSIGN="${AUTO_UNASSIGN:-1}"
+
+# Guaranteed cleanup & Colab hardware shutdown on ANY exit (success, error, Ctrl-C)
+# so 0 idle Compute Units are ever burned.
+cleanup_and_shutdown() {
+    local exit_code=$?
+    echo "=== [KARTOL] Flushing Drive buffers & releasing GPU/Colab hardware (exit=$exit_code) ==="
+    sync || true
+    if [[ "$AUTO_UNASSIGN" == "1" ]]; then
+        python3 - <<'PY' || true
+try:
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    from google.colab import runtime
+    print("[kartol] Calling google.colab.runtime.unassign() — shutting down A100 runtime now.")
+    runtime.unassign()
+except ImportError:
+    pass
+PY
+    fi
+}
+trap cleanup_and_shutdown EXIT
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -d "$SCRIPT_DIR/../.git" ]]; then
+    REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+    REPO_ROOT="${REPO_ROOT:-/content/kartol-core}"
+    if [[ ! -d "$REPO_ROOT/.git" ]]; then
+        echo "=== [0/6] Cloning $REPO_URL -> $REPO_ROOT ==="
+        git clone "$REPO_URL" "$REPO_ROOT"
+    fi
+fi
 cd "$REPO_ROOT"
+
+echo "=== [0/6] Pulling latest origin/main from $REPO_URL ==="
+git remote set-url origin "$REPO_URL" || true
+git fetch origin main
+git reset --hard origin/main
+git log -1 --oneline
 
 DRIVE_DATA_DIR="${DRIVE_DATA_DIR:-/content/drive/MyDrive/kartol_pro_v2_150m}"
 DRIVE_OUT_DIR="${DRIVE_OUT_DIR:-/content/drive/MyDrive/kartol_phase18_out}"
