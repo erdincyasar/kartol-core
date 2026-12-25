@@ -1185,6 +1185,51 @@ class EpisodicStoreTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_reranker_precomputed_rust_hnsw_hits_and_dynamic_db(self):
+        """Phase 18.2: reranker.py accepts precomputed Rust --hnsw-hits-json
+        (skipping Python KHNSW load) and merges active --dynamic-db rows."""
+        import dynamic_knowledge as dyn
+        with tempfile.TemporaryDirectory() as tmp:
+            core_db = os.path.join(tmp, "knowledge.db")
+            conn = sqlite3.connect(core_db)
+            conn.executescript("""
+                CREATE TABLE documents(id INTEGER PRIMARY KEY, source TEXT NOT NULL, lang TEXT NOT NULL, license TEXT NOT NULL, sha256 TEXT UNIQUE NOT NULL, title TEXT);
+                CREATE TABLE chunks(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL, chunk_idx INTEGER NOT NULL, text TEXT NOT NULL, token_est INTEGER NOT NULL, split TEXT NOT NULL);
+                CREATE VIRTUAL TABLE chunks_fts USING fts5(text, content='chunks', content_rowid='id', tokenize='unicode61');
+            """)
+            conn.execute("INSERT INTO documents VALUES (1, 'rust_hnsw.md', 'en', 'MIT', 'h1', 'HNSW')")
+            conn.execute("INSERT INTO chunks VALUES (42, 1, 0, 'pure rust semantic vector hit without lexical overlap', 8, 'train')")
+            conn.execute("INSERT INTO chunks_fts(rowid, text) VALUES (42, 'pure rust semantic vector hit without lexical overlap')")
+            conn.commit()
+            conn.close()
+
+            dyn_db = os.path.join(tmp, "dynamic_knowledge.db")
+            dconn = dyn.open_db(dyn_db)
+            try:
+                dyn.add_entry(dconn, "kartol phase18 live observation", source="daemon", ttl_secs=3600, confidence=0.95, lang="en")
+            finally:
+                dconn.close()
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(HERE, "reranker.py"),
+                    "--db", core_db,
+                    "--dynamic-db", dyn_db,
+                    "--query", "kartol phase18",
+                    "--hnsw-hits-json", "[[42, 0.9876]]",
+                    "--mock",
+                    "--limit", "5",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("[ÇEKİRDEK]", proc.stdout)
+            self.assertIn("pure rust semantic vector hit", proc.stdout)
+            self.assertIn("[DİNAMİK", proc.stdout)
+            self.assertIn("kartol phase18 live observation", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

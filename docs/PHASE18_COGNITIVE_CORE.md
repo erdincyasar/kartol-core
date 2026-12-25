@@ -62,9 +62,18 @@ The Phase 18.1 systems & QA audit resolved the following production blockers and
 3. **Training 2 (~30h A100, Drive resume):** `tools/training/train_world_model_distill.py` — `64M–128M` SSM/GRU World Model Teacher → `65K/1M` ALIF SNN + rank-64 `WorldModel` `KWMST01` (`student_weights.bin`).
 4. **Training 3 (~12h A100):** `tools/training/train_reward_critic.py` — `16M` Reward Critic & Calibration → `KCRIT01` (`critic_weights.bin`) + `KCALB01` (`calibration_bins.bin`).
 
-### One-Click Colab Pro A100 & Local RTX 4060 Runners
+### One-Click Colab Pro A100 & Local Pop!_OS Deployment Runners (Phase 18.2)
 
-- **Full Maximized A100 80 GB (All 3 Stages, ~100–130 CU, auto `runtime.unassign()`):** Open `colab/colab_phase18_full_a100.ipynb` in Colab Pro (runs `bash colab/run_colab_p18_all_a100.sh`).
-- **A100 Embedding-Only (Stage 1, auto `runtime.unassign()`):** Open `tools/training/colab_phase18.ipynb` in Colab Pro (runs `bash tools/training/run_colab_p18_embed.sh`).
-- **Local Pop!_OS RTX 4060 8 GB (Stages 2 & 3, 0 Colab CU):** `bash tools/training/run_local_p18_wm_critic.sh [DATA_DIR] [OUT_DIR]`.
+- **Full Maximized Single-Shot A100 80 GB (~1.1–1.7 h, ~15–24 CU / 200 CU, auto `runtime.unassign()`):** Open [colab/colab_phase18_full_a100.ipynb](../colab/colab_phase18_full_a100.ipynb) in Colab Pro (runs [colab/run_colab_p18_all_a100.sh](../colab/run_colab_p18_all_a100.sh)):
+  - **Stage 0:** Shared leakage-free split (`split_dataset.py`).
+  - **Stage 1A/1B:** `Qwen3-Embedding-0.6B` full `1024D` contrastive (`batch=128`, `4500` steps = `576K` triplets, 5% warmup + cosine LR, held-out `Recall@1`) → GPU-vectorized blockwise INT8 + C-speed streaming FNV-1a encoding of the ENTIRE `knowledge.db` (`KEMB1024` with real SQLite `chunks.id`, `cosine > 0.99` gate) + eager-attention `semantic_eye_1024d.onnx` INT8 export with `tokenizer.json` (0-PyTorch local CPU inference via `onnxruntime` + `tokenizers`).
+  - **Stage 2:** Single-pass fp16 pre-encoded overlapping trajectories (`seq_len=16, stride=4`, per-epoch shuffled) → `128M` 2-layer cuDNN GRU Teacher distilled into exact Rust 512D/256D/64D rank-64 `WorldModel` (`KWMST01`).
+  - **Stage 3:** `16M` `ResidualCritic` + `RewardCriticHead` (`KCRIT01`) + disjoint 16-bin monotonic `CalibrationTable` (`KCALB01`), **directly aligned to Stage 2's live Rust 512D `world_model.latent_state()` manifold** via `--student-weights`.
+- **A100 Embedding-Only (Stage 1, auto `runtime.unassign()`):** Open [tools/training/colab_phase18.ipynb](../tools/training/colab_phase18.ipynb) in Colab Pro (runs [tools/training/run_colab_p18_embed.sh](../tools/training/run_colab_p18_embed.sh)).
+- **Local Pop!_OS Deployment & Readiness Gate (0 MB VRAM):** After downloading `kartol_phase18_out` (and `knowledge.db`) from Google Drive, run:
+  ```bash
+  bash colab/deploy_local_phase18.sh ~/Downloads/kartol_phase18_out
+  ```
+  This builds `kartol-daemon`, `kartol-room`, and `kartol-hnsw`, converts `embeddings_1024d_int8.bin` (`KEMB1024`) into pure-Rust `knowledge_1024d.khnsw` (`KHNSW`, `M=32, efC=256`), installs `semantic_eye_1024d.onnx` + `tokenizer.json`, verifies all 4 Phase 18 binaries (`KHNSW` + `KWMST01` + `KCRIT01` + `KCALB01`) with `kartol-hnsw verify`, and prints the ready-to-launch `kartol-daemon` command (`KARTOL_HNSW_INDEX` uses an in-process pure-Rust `HnswInt8Index` RAM cache in `HostToolBroker` for `< 1 ms` lookup + `reranker.py --hnsw-hits-json --dynamic-db` RRF fusion at `0 MB VRAM`).
+- **Local Pop!_OS RTX 4060 8 GB Trainer (Stages 2 & 3, 0 Colab CU):** `bash tools/training/run_local_p18_wm_critic.sh [DATA_DIR] [OUT_DIR]`.
 

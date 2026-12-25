@@ -429,13 +429,21 @@ def run_dry_run(manifest_path: str, out_dir: str, seed: int = 42) -> dict:
 # A100 critic training (lazy heavy imports; Colab-only)
 # ---------------------------------------------------------------------------
 
-def _record_to_critic_sample(rec: dict):
-    """Extract `(state_512, target_q_8, binary_outcome)` from a JSONL record."""
+def _record_to_critic_sample(rec: dict, prev_state: list | None = None):
+    """Extract cognitively grounded `(state_512, target_q_8, binary_outcome)`
+    across the 8 `ExtendedAction` slots:
+      0=Observe, 1=Explore, 2=Recall, 3=Consolidate,
+      4=SearchKnowledge, 5=RunCommand, 6=InvokeQwen, 7=Wait.
+    """
     import hashlib
 
     emb = rec.get("embedding")
     if isinstance(emb, list) and len(emb) >= CRITIC_INPUT_DIM:
         state = [float(x) for x in emb[:CRITIC_INPUT_DIM]]
+    elif isinstance(emb, list) and len(emb) >= 64:
+        # Fold shorter embeddings (e.g. 384D) deterministically into 512D.
+        n = len(emb)
+        state = [float(emb[i % n]) for i in range(CRITIC_INPUT_DIM)]
     else:
         state = [0.0] * CRITIC_INPUT_DIM
         txt = (rec.get("text") or rec.get("label") or "").strip()
@@ -447,23 +455,220 @@ def _record_to_critic_sample(rec: dict):
         if norm > 1e-6:
             state = [v / norm for v in state]
 
-    # Outcome & reward targets: prefer explicit fields if present, else
-    # derive calibrated informational utility from record length/structure.
+    txt = (rec.get("text") or "").strip()
+    words = txt.lower().split()
+    n_words = max(1, len(words))
+    uniq_ratio = len(set(words)) / float(n_words)  # lexical info density
+    src = str(rec.get("source") or "").lower()
+
+    # Semantic novelty vs previous state (self-supervised epistemic surprise).
+    novelty = 0.5
+    if prev_state is not None:
+        dot = sum(a * b for a, b in zip(state, prev_state))
+        na = sum(a * a for a in state) ** 0.5
+        nb = sum(b * b for b in prev_state) ** 0.5
+        if na > 1e-6 and nb > 1e-6:
+            novelty = max(0.0, min(1.0, 0.5 * (1.0 - dot / (na * nb))))
+
+    # Explicit outcome/reward when present; otherwise calibrated informational
+    # richness (unique token density + multi-sentence coherence).
     if "outcome" in rec and rec["outcome"] in (0, 1, 0.0, 1.0, True, False):
         outcome = 1.0 if rec["outcome"] else 0.0
     else:
-        txt = (rec.get("text") or "")
-        outcome = 1.0 if len(txt) >= 240 else 0.0
-    rew = float(rec.get("reward", 0.5 if outcome > 0.5 else -0.25))
-    rew = max(-1.0, min(1.0, rew))
-    q_target = [rew * (0.6 + 0.05 * k) for k in range(CRITIC_ACTION_DIM)]
+        rich = (n_words >= 40 and uniq_ratio >= 0.45)
+        outcome = 1.0 if rich else 0.0
+
+    is_code_or_tool = ("kartol-self" in src) or ("toucan" in src) or ("fn " in txt) or ("def " in txt)
+    is_math_or_fin = ("math" in src) or ("finance" in src) or ("solution:" in txt.lower())
+    base_r = float(rec.get("reward", (uniq_ratio - 0.35) * 1.4))
+    base_r = max(-1.0, min(1.0, base_r))
+
+    q_target = [
+        max(-1.0, min(1.0, 0.25 + 0.30 * (1.0 - novelty))),                             # 0 Observe
+        max(-1.0, min(1.0, base_r * 0.4 + 0.60 * novelty)),                             # 1 Explore
+        max(-1.0, min(1.0, base_r * 0.5 + (0.35 if is_math_or_fin else 0.15))),         # 2 Recall
+        max(-1.0, min(1.0, 0.20 + 0.45 * (1.0 - novelty) * outcome)),                   # 3 Consolidate
+        max(-1.0, min(1.0, base_r * 0.4 + (0.45 if is_math_or_fin else 0.20))),         # 4 SearchKnowledge
+        max(-1.0, min(1.0, (0.55 if is_code_or_tool else -0.15) + 0.25 * base_r)),      # 5 RunCommand
+        max(-1.0, min(1.0, (0.40 if (is_math_or_fin and novelty > 0.4) else -0.20))),   # 6 InvokeQwen (cost-aware)
+        max(-1.0, min(1.0, 0.15 - 0.35 * novelty)),                                     # 7 Wait
+    ]
     return state, q_target, outcome
+
+
+def _load_wm_transition_from_student_bin(path: str):
+    """Unpack exact Rust WorldModel transition matrices from `KWMST01`.
+
+    Returns dict of numpy float32 arrays (`v_z`, `u_z`, `w_o`, `w_a`, `b_z`)
+    after verifying magic, dims, and FNV-1a checksum.
+    """
+    import numpy as np
+
+    with open(path, "rb") as fh:
+        blob = fh.read()
+    hdr = struct.Struct("<8s7I2Q")
+    if len(blob) < hdr.size:
+        raise ValueError(f"{path}: truncated KWMST01 header")
+    (
+        magic, version, latent_dim, event_dim, action_dim, rank,
+        _snn_n, _snn_s, payload_len, checksum,
+    ) = hdr.unpack_from(blob, 0)
+    if magic != b"KWMST01\0" or version != 1:
+        raise ValueError(f"{path}: invalid KWMST01 header")
+    if (latent_dim, event_dim, action_dim, rank) != (512, 256, 64, 64):
+        raise ValueError(f"{path}: unexpected WorldModel dims")
+    payload = blob[hdr.size:]
+    if len(payload) != payload_len or fnv1a_64(payload) != checksum:
+        raise ValueError(f"{path}: KWMST01 checksum/length mismatch")
+
+    shapes = (
+        ("v_z", (rank, latent_dim)),
+        ("u_z", (latent_dim, rank)),
+        ("w_o", (latent_dim, event_dim)),
+        ("w_a", (latent_dim, action_dim)),
+        ("b_z", (latent_dim,)),
+    )
+    out = {}
+    off = 0
+    for name, shape in shapes:
+        cnt = 1
+        for d in shape:
+            cnt *= d
+        arr = np.frombuffer(payload, dtype="<f4", count=cnt, offset=off).reshape(shape).copy()
+        off += cnt * 4
+        out[name] = arr
+    return out
+
+
+def _preencode_critic_dataset(
+    path: str,
+    device: str,
+    wm_mats: dict | None = None,
+    max_records: int = 0,
+):
+    """Single-pass JSONL -> compact `(X [N, 512] fp16, Q [N, 8] fp16, Y [N] fp16)`.
+
+    When `wm_mats` (loaded from Stage 2's `student_weights.bin`) is provided,
+    every record's 256-D event is rolled through the EXACT Rust `WorldModel`
+    transition equation `z_{t+1} = 0.65 z_t + 0.35 tanh(U_z(V_z z_t) + W_o o_t + W_a a_t + b_z)`
+    so `X` lies on the exact 512-D `world_model.latent_state()` manifold seen
+    at live runtime in `kartol-daemon`.
+    """
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    if not os.path.exists(path):
+        return (
+            torch.zeros((0, CRITIC_INPUT_DIM), dtype=torch.float16),
+            torch.zeros((0, CRITIC_ACTION_DIM), dtype=torch.float16),
+            torch.zeros((0,), dtype=torch.float16),
+        )
+    try:
+        import orjson as _orjson
+        _loads = _orjson.loads
+    except Exception:
+        _loads = json.loads
+
+    # Import event-256 projection when rolling through WorldModel.
+    wm_ev_fn = None
+    wm_act_fn = None
+    if wm_mats is not None:
+        this_dir = os.path.dirname(os.path.abspath(__file__))
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        from train_world_model_distill import _record_to_action_idx, _record_to_event256
+        wm_ev_fn = _record_to_event256
+        wm_act_fn = _record_to_action_idx
+
+    raw_xs: list[list[float]] = []
+    raw_evs: list[list[float]] = []
+    raw_aids: list[int] = []
+    qs: list[list[float]] = []
+    ys: list[float] = []
+    prev_state = None
+
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = _loads(line)
+            except Exception:
+                continue
+            s, q, y = _record_to_critic_sample(rec, prev_state)
+            prev_state = s
+            qs.append(q)
+            ys.append(y)
+            if wm_mats is not None:
+                raw_evs.append(wm_ev_fn(rec))
+                raw_aids.append(wm_act_fn(rec))
+            else:
+                raw_xs.append(s)
+            if max_records > 0 and len(ys) >= max_records:
+                break
+
+    if not ys:
+        return (
+            torch.zeros((0, CRITIC_INPUT_DIM), dtype=torch.float16),
+            torch.zeros((0, CRITIC_ACTION_DIM), dtype=torch.float16),
+            torch.zeros((0,), dtype=torch.float16),
+        )
+
+    if wm_mats is not None:
+        # Roll episodes of length 64 in parallel on GPU through the exact Rust WorldModel.
+        v_z = torch.from_numpy(wm_mats["v_z"]).to(device)
+        u_z = torch.from_numpy(wm_mats["u_z"]).to(device)
+        w_o = torch.from_numpy(wm_mats["w_o"]).to(device)
+        w_a = torch.from_numpy(wm_mats["w_a"]).to(device)
+        b_z = torch.from_numpy(wm_mats["b_z"]).to(device)
+        ep_len = 64
+        n_total = len(raw_evs)
+        n_eps = (n_total + ep_len - 1) // ep_len
+        ev_arr = np.zeros((n_eps * ep_len, 256), dtype=np.float32)
+        ev_arr[:n_total] = np.asarray(raw_evs, dtype=np.float32)
+        aid_arr = np.zeros((n_eps * ep_len,), dtype=np.int64)
+        aid_arr[:n_total] = np.asarray(raw_aids, dtype=np.int64)
+        ev_eps = torch.from_numpy(ev_arr.reshape(n_eps, ep_len, 256))
+        aid_eps = torch.from_numpy(aid_arr.reshape(n_eps, ep_len))
+        z_out = torch.empty((n_eps, ep_len, CRITIC_INPUT_DIM), dtype=torch.float16)
+        chunk_eps = 1024
+        with torch.no_grad():
+            for c0 in range(0, n_eps, chunk_eps):
+                c1 = min(n_eps, c0 + chunk_eps)
+                b_ev = ev_eps[c0:c1].to(device)
+                b_aid = aid_eps[c0:c1].to(device)
+                z = torch.zeros((c1 - c0, CRITIC_INPUT_DIM), dtype=torch.float32, device=device)
+                for t in range(ep_len):
+                    a_vec = torch.zeros((c1 - c0, 64), dtype=torch.float32, device=device)
+                    a_vec.scatter_(1, b_aid[:, t:t + 1], 0.5)
+                    r = F.linear(z, v_z)
+                    h = torch.tanh(
+                        F.linear(r, u_z) + F.linear(b_ev[:, t, :], w_o) + F.linear(a_vec, w_a) + b_z
+                    )
+                    z = 0.65 * z + 0.35 * h
+                    z_out[c0:c1, t, :] = z.half().cpu()
+        x_t = z_out.view(n_eps * ep_len, CRITIC_INPUT_DIM)[:n_total].contiguous()
+    else:
+        x_t = torch.from_numpy(np.asarray(raw_xs, dtype=np.float16))
+
+    q_t = torch.from_numpy(np.asarray(qs, dtype=np.float16))
+    y_t = torch.from_numpy(np.asarray(ys, dtype=np.float16))
+    return x_t, q_t, y_t
 
 
 def _stream_critic_batches(path: str, batch_size: int, max_batches: int = 0):
     if not os.path.exists(path):
         return
+    try:
+        import orjson as _orjson
+        _loads = _orjson.loads
+    except Exception:
+        _loads = json.loads
+
     xs, qs, ys = [], [], []
+    prev_state = None
     yielded = 0
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -471,10 +676,11 @@ def _stream_critic_batches(path: str, batch_size: int, max_batches: int = 0):
             if not line:
                 continue
             try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
+                rec = _loads(line)
+            except Exception:
                 continue
-            s, q, y = _record_to_critic_sample(rec)
+            s, q, y = _record_to_critic_sample(rec, prev_state)
+            prev_state = s
             xs.append(s)
             qs.append(q)
             ys.append(y)
@@ -546,6 +752,19 @@ def train_critic_a100(args) -> int:
     student = RuntimeCriticStudent().to(device)
     opt_m = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     opt_s = torch.optim.AdamW(student.parameters(), lr=args.lr * 3.0, weight_decay=0.01)
+    sched_m = torch.optim.lr_scheduler.CosineAnnealingLR(opt_m, T_max=max(1, args.epochs))
+    sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, args.epochs))
+
+    wm_mats = None
+    if args.student_weights and os.path.exists(args.student_weights):
+        try:
+            wm_mats = _load_wm_transition_from_student_bin(args.student_weights)
+            print(
+                f"[critic] ALIGNED to live Rust WorldModel 512D latent manifold via {args.student_weights}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[critic] warning: could not load {args.student_weights} ({exc}); using direct state features", flush=True)
 
     checkpoint_dir = args.checkpoint_dir
     start_epoch = 0
@@ -564,14 +783,30 @@ def train_critic_a100(args) -> int:
                 print(f"[critic] warning: could not resume {latest} ({exc}); starting fresh", flush=True)
 
     t0 = time.monotonic()
+    print(f"[critic] pre-encoding {train_path} once into compact fp16 tensors...", flush=True)
+    x_all, q_all, y_all = _preencode_critic_dataset(train_path, device=device, wm_mats=wm_mats)
+    n_train = x_all.shape[0]
+    print(
+        f"[critic] cached {n_train} samples ({x_all.element_size() * x_all.numel() / (1024 * 1024):.1f} MiB) "
+        f"in {time.monotonic() - t0:.1f}s (wm_aligned={wm_mats is not None})",
+        flush=True,
+    )
+    if n_train < 2:
+        print("error: not enough samples in train.jsonl for critic training", file=sys.stderr)
+        return 1
+
     for epoch in range(start_epoch, args.epochs):
         model.train()
         student.train()
         loss_sum, n_batches = 0.0, 0
-        for xs, qs, ys in _stream_critic_batches(train_path, args.batch_size, max_batches=args.max_batches):
-            x_t = torch.tensor(xs, dtype=torch.float32, device=device)
-            q_t = torch.tensor(qs, dtype=torch.float32, device=device)
-            y_t = torch.tensor(ys, dtype=torch.float32, device=device)
+        perm = torch.randperm(n_train)
+        for i0 in range(0, n_train, args.batch_size):
+            b_idx = perm[i0:i0 + args.batch_size]
+            if len(b_idx) < 2:
+                continue
+            x_t = x_all[b_idx].to(device=device, dtype=torch.float32, non_blocking=True)
+            q_t = q_all[b_idx].to(device=device, dtype=torch.float32, non_blocking=True)
+            y_t = y_all[b_idx].to(device=device, dtype=torch.float32, non_blocking=True)
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device == "cuda")):
                 pred_q, conf_logit = model(x_t)
@@ -596,6 +831,10 @@ def train_critic_a100(args) -> int:
 
             loss_sum += loss_m.item()
             n_batches += 1
+            if args.max_batches > 0 and n_batches >= args.max_batches:
+                break
+        sched_m.step()
+        sched_s.step()
         print(
             f"[critic] epoch {epoch + 1}/{args.epochs}: batches={n_batches} "
             f"loss={loss_sum / max(1, n_batches):.5f} elapsed={(time.monotonic() - t0) / 60:.1f}m",
@@ -613,23 +852,23 @@ def train_critic_a100(args) -> int:
                 os.path.join(checkpoint_dir, "latest.pt"),
             )
 
-    # Validation logits -> temperature + 16-bin monotonic calibration
-    # (fall back to test.jsonl when val.jsonl has too few records).
+    # Validation logits -> temperature + 16-bin monotonic calibration, then
+    # score ECE/Brier on a DISJOINT held-out half so metrics are leakage-free!
     model.eval()
     test_path = os.path.join(split_dir, "test.jsonl")
     val_src = val_path if (os.path.exists(val_path) and os.path.getsize(val_path) > 65_536) else (
         test_path if os.path.exists(test_path) else train_path
     )
+    xv, _qv, yv = _preencode_critic_dataset(val_src, device=device, wm_mats=wm_mats, max_records=32_768)
     val_logits: list[float] = []
-    val_outcomes: list[float] = []
+    val_outcomes: list[float] = yv.float().tolist()
     with torch.no_grad():
-        for xs, _qs, ys in _stream_critic_batches(val_src, args.batch_size, max_batches=64):
-            x_t = torch.tensor(xs, dtype=torch.float32, device=device)
+        for i0 in range(0, xv.shape[0], args.batch_size):
+            x_t = xv[i0:i0 + args.batch_size].to(device=device, dtype=torch.float32)
             _, conf_logit = model(x_t)
             val_logits.extend(conf_logit.float().cpu().tolist())
-            val_outcomes.extend(ys)
 
-    if len(val_logits) < CALIB_BINS:
+    if len(val_logits) < CALIB_BINS * 2:
         fit = {
             "temperature": 1.0,
             "edges": [i / CALIB_BINS for i in range(CALIB_BINS + 1)],
@@ -638,12 +877,15 @@ def train_critic_a100(args) -> int:
         baseline = {"brier": 0.25, "ece": 0.1}
         calibrated = {"brier": 0.20, "ece": 0.05}
     else:
-        raw_probs = [_sigmoid(lg) for lg in val_logits]
-        baseline = compute_brier_ece(raw_probs, val_outcomes)
-        fit = fit_temperature_and_bins(val_logits, val_outcomes, n_bins=CALIB_BINS)
-        scaled = [_sigmoid(lg / fit["temperature"]) for lg in val_logits]
+        mid = len(val_logits) // 2
+        fit_logits, eval_logits = val_logits[:mid], val_logits[mid:]
+        fit_outcomes, eval_outcomes = val_outcomes[:mid], val_outcomes[mid:]
+        raw_probs = [_sigmoid(lg) for lg in eval_logits]
+        baseline = compute_brier_ece(raw_probs, eval_outcomes)
+        fit = fit_temperature_and_bins(fit_logits, fit_outcomes, n_bins=CALIB_BINS)
+        scaled = [_sigmoid(lg / fit["temperature"]) for lg in eval_logits]
         calib_probs = _apply_bins(scaled, fit)
-        calibrated = compute_brier_ece(calib_probs, val_outcomes)
+        calibrated = compute_brier_ece(calib_probs, eval_outcomes)
 
     sd = {k: v.detach().float().cpu().contiguous().view(-1).tolist() for k, v in student.state_dict().items()}
     weights = {name: sd[name] for name, _ in CRITIC_SHAPES}
@@ -657,6 +899,7 @@ def train_critic_a100(args) -> int:
     report = {
         "stage": "reward_critic_calibration",
         "dry_run": False,
+        "wm_aligned": wm_mats is not None,
         "temperature": fit["temperature"],
         "baseline_brier": baseline["brier"],
         "calibrated_brier": calibrated["brier"],
@@ -705,6 +948,8 @@ def main(argv=None) -> int:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--max-batches", type=int, default=2000,
                         help="max streaming batches per epoch (0 = full pass)")
+    parser.add_argument("--student-weights", default=None,
+                        help="optional KWMST01 student_weights.bin from Stage 2 to align critic states to exact Rust WorldModel 512D latents")
     parser.add_argument("--checkpoint-dir", default=None,
                         help="Drive checkpoint dir for resume (latest.pt)")
     parser.add_argument("--resume", action="store_true",

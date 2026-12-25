@@ -425,6 +425,33 @@ class RewardCriticDryRunTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 critic.verify_critic_and_calib_bins(critic_path, calib_path)
 
+    def test_fast_fnv1a_and_wm_student_loader_parity(self):
+        """Phase 18.2: fast streaming C/Python FNV-1a updater matches _fnv1a64
+        bit-for-bit across multi-chunk streams, and critic's KWMST01 transition
+        loader unpacks all 5 exact WorldModel shapes cleanly."""
+        updater = trainer._build_fast_fnv1a_updater()
+        chunks = [b"kartol-chunk-1" * 97, b"\x00\xff\x80\x7f" * 256, b"end-tail"]
+        stream_h = trainer.FNV64_OFFSET
+        for c in chunks:
+            stream_h = updater(c, stream_h)
+        ref_h = trainer._fnv1a64(b"".join(chunks))
+        self.assertEqual(stream_h, ref_h)
+
+        # Build a real KWMST01 dry-run bin and unpack transition matrices in critic.
+        wm_out = os.path.join(self.tmp, "wm_for_critic")
+        wmdist.run_dry_run(self.manifest, wm_out, seed=7)
+        bin_path = os.path.join(wm_out, "student_weights.bin")
+        try:
+            import numpy as _np  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed")
+        mats = critic._load_wm_transition_from_student_bin(bin_path)
+        self.assertEqual(mats["v_z"].shape, (64, 512))
+        self.assertEqual(mats["u_z"].shape, (512, 64))
+        self.assertEqual(mats["w_o"].shape, (512, 256))
+        self.assertEqual(mats["w_a"].shape, (512, 64))
+        self.assertEqual(mats["b_z"].shape, (512,))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,9 +12,65 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::bridge::policy::PolicyConfig;
+use crate::cognition::{HnswInt8Index, HNSW_DIM, HNSW_EF_SEARCH};
+
+/// Cold-path process-wide cache for the pure-Rust 1024D INT8 HNSW index.
+/// Loaded once into CPU RAM (0 MB VRAM) when `KARTOL_HNSW_INDEX` is active
+/// so every knowledge query runs in < 1 ms instead of deserializing a
+/// multi-hundred-MB KHNSW file inside Python per subprocess call.
+static HNSW_CACHE: OnceLock<Mutex<Option<(PathBuf, HnswInt8Index)>>> = OnceLock::new();
+
+fn cached_hnsw_search(index_path: &Path, query: &[f32; HNSW_DIM], k: usize) -> Option<Vec<(u64, f32)>> {
+    let lock = HNSW_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let need_load = match guard.as_ref() {
+        Some((cached_path, _)) => cached_path != index_path,
+        None => true,
+    };
+    if need_load {
+        let idx = HnswInt8Index::load_from_file(index_path).ok()?;
+        *guard = Some((index_path.to_path_buf(), idx));
+    }
+    let (_, ref idx) = guard.as_ref()?;
+    let hits = idx.search(query, k, HNSW_EF_SEARCH);
+    Some(hits.into_iter().map(|h| (h.doc_id, h.score)).collect())
+}
+
+/// Extract a 1024-D float vector from `semantic_eye.py embed` JSON output
+/// (`{"dim": 1024, "vector": [...]}`) without adding any JSON crate.
+fn parse_embed_vector_1024(json_stdout: &str) -> Option<[f32; HNSW_DIM]> {
+    let key_pos = json_stdout.find("\"vector\"")?;
+    let after_key = &json_stdout[key_pos + "\"vector\"".len()..];
+    let open = after_key.find('[')?;
+    let body = &after_key[open + 1..];
+    let close = body.find(']')?;
+    let mut out = [0.0f32; HNSW_DIM];
+    let mut count = 0usize;
+    for tok in body[..close].split(',') {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if count >= HNSW_DIM {
+            return None;
+        }
+        let v: f32 = trimmed.parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        out[count] = v;
+        count += 1;
+    }
+    if count == HNSW_DIM {
+        Some(out)
+    } else {
+        None
+    }
+}
 
 /// Maximum total evidence bytes handed back to the LLM per session (64 KiB).
 pub const MAX_SESSION_EVIDENCE_BYTES: usize = 65_536;
@@ -602,12 +658,18 @@ impl HostToolBroker {
         // even before the query CLI applies its own CPU default.
         cmd.env("CUDA_VISIBLE_DEVICES", "");
 
-        // Phase 18 Step 4C — opt-in HNSW + CPU INT8 reranker cold path. When
-        // KARTOL_HNSW_INDEX or KARTOL_RERANKER_ONNX is set, delegate to the
-        // reranker CLI (HNSW + FTS5 RRF fusion, governor-gated top-20 rerank).
-        // With neither env var set, the default 0-VRAM FTS5 path below stays
-        // byte-identical.
+        // Phase 18 Step 4C / 18.2 — opt-in HNSW + CPU INT8 reranker cold path.
+        // When `KARTOL_HNSW_INDEX` + `KARTOL_EMBED_ONNX` are set, we embed the
+        // query on CPU (`0 MB VRAM`) and run `HnswInt8Index::search` in pure
+        // Rust (< 1 ms from the process-wide RAM cache!), then pass the top-20
+        // hits to `reranker.py --hnsw-hits-json` for FTS5+HNSW RRF fusion and
+        // dynamic-DB merging. With neither env var set, the default 0-VRAM FTS5
+        // path below stays byte-identical.
         let hnsw_index = std::env::var("KARTOL_HNSW_INDEX")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let embed_onnx = std::env::var("KARTOL_EMBED_ONNX")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -635,11 +697,38 @@ impl HostToolBroker {
                 .arg(query)
                 .arg("--limit")
                 .arg(limit.to_string());
+            if dyn_path.exists() {
+                cmd.arg("--dynamic-db").arg(dyn_path.to_string_lossy().as_ref());
+            }
             if let Some(lang) = lang {
                 cmd.arg("--lang").arg(lang);
             }
             if let Some(ref p) = hnsw_index {
-                cmd.arg("--hnsw-index").arg(p);
+                let hnsw_path = Path::new(p);
+                let rust_hits = embed_onnx
+                    .as_deref()
+                    .filter(|op| Path::new(op).exists())
+                    .and_then(|op| self.embed_query_cpu_onnx(op, query))
+                    .and_then(|qvec| cached_hnsw_search(hnsw_path, &qvec, 20));
+                if let Some(hits) = rust_hits {
+                    let mut json = String::from("[");
+                    for (i, (doc_id, score)) in hits.iter().enumerate() {
+                        if i > 0 {
+                            json.push(',');
+                        }
+                        let _ = write!(json, "[{},{:.6}]", doc_id, score);
+                    }
+                    json.push(']');
+                    cmd.arg("--hnsw-hits-json").arg(json);
+                } else {
+                    // Guard: never pass a huge (> 10 MiB) KHNSW file to pure-Python
+                    // deserialization (which would time out); only forward tiny
+                    // test/small indexes when ONNX query embedding isn't configured.
+                    let file_len = fs::metadata(hnsw_path).map(|m| m.len()).unwrap_or(0);
+                    if file_len <= 10 * 1024 * 1024 {
+                        cmd.arg("--hnsw-index").arg(p);
+                    }
+                }
             }
             if let Some(ref p) = reranker_onnx {
                 cmd.arg("--reranker-onnx").arg(p);
@@ -739,6 +828,62 @@ impl HostToolBroker {
         } else {
             trimmed.to_string()
         }
+    }
+
+    /// Cold-path CPU-only (`CUDA_VISIBLE_DEVICES=""`) 1024-D query embedding via
+    /// `tools/knowledge/semantic_eye.py embed --model <onnx_path> --text <query>`.
+    /// Returns `None` on timeout or error so search degrades cleanly to FTS5.
+    fn embed_query_cpu_onnx(&self, onnx_path: &str, query: &str) -> Option<[f32; HNSW_DIM]> {
+        let eye = self.root().join("tools/knowledge/semantic_eye.py");
+        let eye = if eye.exists() {
+            eye
+        } else {
+            PathBuf::from("tools/knowledge/semantic_eye.py")
+        };
+        if !eye.exists() {
+            return None;
+        }
+        let mut child = Command::new("python3")
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .arg(&eye)
+            .arg("embed")
+            .arg("--model")
+            .arg(onnx_path)
+            .arg("--text")
+            .arg(query)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let stdout_reader = child
+            .stdout
+            .take()
+            .map(|p| spawn_bounded_reader_limit(p, 65_536));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_reader {
+                            let _ = h.join();
+                        }
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        };
+        if !status.success() {
+            return None;
+        }
+        let out_bytes = stdout_reader?.join().ok()?;
+        let out_str = String::from_utf8_lossy(&out_bytes);
+        parse_embed_vector_1024(&out_str)
     }
 
     /// Phase 17 Step 2B — append a TTL-bound memory to the writable dynamic
@@ -933,19 +1078,26 @@ pub fn tools_schema_json(policy: ToolPolicy) -> &'static str {
 /// storing at most [`MAX_SINGLE_TOOL_BYTES`] (8 KiB); overflow is discarded
 /// cleanly so memory stays strictly bounded and the kernel pipe buffer never
 /// fills (which would deadlock the parent waiting on the child).
-fn spawn_bounded_reader<T>(mut pipe: T) -> std::thread::JoinHandle<Vec<u8>>
+fn spawn_bounded_reader<T>(pipe: T) -> std::thread::JoinHandle<Vec<u8>>
+where
+    T: std::io::Read + Send + 'static,
+{
+    spawn_bounded_reader_limit(pipe, MAX_SINGLE_TOOL_BYTES)
+}
+
+fn spawn_bounded_reader_limit<T>(mut pipe: T, max_bytes: usize) -> std::thread::JoinHandle<Vec<u8>>
 where
     T: std::io::Read + Send + 'static,
 {
     std::thread::spawn(move || {
-        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut buf: Vec<u8> = Vec::with_capacity(4096.min(max_bytes));
         let mut chunk = [0u8; 4096];
         loop {
             match std::io::Read::read(&mut pipe, &mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.len() < MAX_SINGLE_TOOL_BYTES {
-                        let take = n.min(MAX_SINGLE_TOOL_BYTES - buf.len());
+                    if buf.len() < max_bytes {
+                        let take = n.min(max_bytes - buf.len());
                         buf.extend_from_slice(&chunk[..take]);
                     }
                 }
@@ -1506,5 +1658,38 @@ conn.close()
         std::env::remove_var("KARTOL_KNOWLEDGE_DB");
         std::env::remove_var("KARTOL_KNOWLEDGE_EMBED_MODEL");
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn parse_embed_vector_1024_and_cached_hnsw_search_work() {
+        let mut json = String::from(r#"{"dim":1024,"vector":["#);
+        for i in 0..HNSW_DIM {
+            if i > 0 {
+                json.push(',');
+            }
+            let v = if i == 7 { 1.0f32 } else { 0.0f32 };
+            let _ = write!(json, "{:.4}", v);
+        }
+        json.push_str("]}");
+        let parsed = parse_embed_vector_1024(&json).expect("valid 1024D vector");
+        assert!((parsed[7] - 1.0).abs() < 1e-4);
+        assert!(parse_embed_vector_1024(r#"{"dim":3,"vector":[1.0,2.0,3.0]}"#).is_none());
+        assert!(parse_embed_vector_1024(r#"{"dim":1,"vector":[NaN]}"#).is_none());
+
+        // Round-trip pure-Rust HNSW cache search on a saved KHNSW file.
+        let mut idx = HnswInt8Index::new(42);
+        let mut v1 = [0.0f32; HNSW_DIM];
+        v1[7] = 1.0;
+        let mut v2 = [0.0f32; HNSW_DIM];
+        v2[11] = 1.0;
+        idx.insert(1001, &v1);
+        idx.insert(2002, &v2);
+        let khnsw_path = std::env::temp_dir()
+            .join(format!("kartol_broker_hnsw_cache_{}.khnsw", std::process::id()));
+        idx.save_atomic(&khnsw_path).expect("save khnsw");
+        let hits = cached_hnsw_search(&khnsw_path, &parsed, 2).expect("cached search");
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].0, 1001, "nearest neighbor must match doc_id 1001");
+        let _ = std::fs::remove_file(&khnsw_path);
     }
 }

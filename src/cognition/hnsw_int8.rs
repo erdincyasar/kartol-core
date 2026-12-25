@@ -24,7 +24,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -45,6 +45,8 @@ pub const RRF_K: f64 = 60.0;
 pub const RERANK_TOP_K: usize = 20;
 
 const MAGIC: &[u8; 5] = b"KHNSW";
+const KEMB_MAGIC: &[u8; 8] = b"KEMB1024";
+const KEMB_BLOCK_SIZE: usize = 32;
 
 // ---------------------------------------------------------------------------
 // INT8 quantization
@@ -463,8 +465,8 @@ impl HnswInt8Index {
         buf.extend_from_slice(&(self.top_layer as u64).to_le_bytes());
         buf.extend_from_slice(&self.seed.to_le_bytes());
         for n in &self.nodes {
-            for i in 0..HNSW_DIM {
-                buf.push(n.qv.q[i] as u8);
+            for &b in &n.qv.q {
+                buf.push(b as u8);
             }
             buf.extend_from_slice(&n.qv.scale.to_le_bytes());
             buf.extend_from_slice(&n.doc_id.to_le_bytes());
@@ -472,7 +474,7 @@ impl HnswInt8Index {
             for l in &n.links {
                 buf.extend_from_slice(&(l.len() as u32).to_le_bytes());
                 for &x in l {
-                    buf.extend_from_slice(&(x as u32).to_le_bytes());
+                    buf.extend_from_slice(&x.to_le_bytes());
                 }
             }
         }
@@ -569,6 +571,79 @@ impl HnswInt8Index {
             rng: SplitMix64::new(seed),
             seed,
         })
+    }
+
+    /// Build a `1024D INT8 HNSW` index directly from a `KEMB1024` binary pack
+    /// exported by `tools/training/train_embedding_qwen3.py` (Colab A100).
+    /// Validates magic, dimension (`1024`), block size (`32`), and FNV-1a
+    /// checksum BEFORE inserting any vector (0 MB VRAM, pure Rust).
+    pub fn build_from_kemb1024(
+        path: &Path,
+        seed: u64,
+        limit: Option<usize>,
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> std::io::Result<Self> {
+        let buf = fs::read(path)?;
+        // Header: 8B magic + u32 dim + u32 block_size + u32 count + u64 checksum = 28 bytes.
+        const HDR: usize = 28;
+        if buf.len() < HDR || &buf[..8] != KEMB_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a KEMB1024 embedding pack",
+            ));
+        }
+        let dim = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        let block_size = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(buf[16..20].try_into().unwrap()) as usize;
+        let stored_sum = u64::from_le_bytes(buf[20..28].try_into().unwrap());
+        if dim != HNSW_DIM || block_size != KEMB_BLOCK_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported KEMB1024 layout: dim={dim}, block_size={block_size}"),
+            ));
+        }
+        let payload = &buf[HDR..];
+        let n_blocks = HNSW_DIM / KEMB_BLOCK_SIZE;
+        let record_bytes = 8 + HNSW_DIM + n_blocks * 4;
+        if payload.len() != count * record_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "KEMB1024 payload length mismatch",
+            ));
+        }
+        if fnv1a(payload) != stored_sum {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "KEMB1024 FNV-1a checksum mismatch",
+            ));
+        }
+
+        let target = limit.map(|l| l.min(count)).unwrap_or(count);
+        let mut index = HnswInt8Index::new(seed);
+        index.nodes.reserve(target);
+        index.doc_to_node.reserve(target);
+        let mut vec_f32 = [0.0f32; HNSW_DIM];
+        for i in 0..target {
+            let base = i * record_bytes;
+            let doc_id = u64::from_le_bytes(payload[base..base + 8].try_into().unwrap());
+            let q_off = base + 8;
+            let s_off = q_off + HNSW_DIM;
+            for b in 0..n_blocks {
+                let scale = f32::from_le_bytes(
+                    payload[s_off + b * 4..s_off + (b + 1) * 4].try_into().unwrap(),
+                );
+                let start = b * KEMB_BLOCK_SIZE;
+                for j in 0..KEMB_BLOCK_SIZE {
+                    let qi = payload[q_off + start + j] as i8;
+                    vec_f32[start + j] = f32::from(qi) * scale;
+                }
+            }
+            index.insert(doc_id, &vec_f32);
+            if (i + 1) % 2_500 == 0 || i + 1 == target {
+                on_progress(i + 1, target);
+            }
+        }
+        Ok(index)
     }
 
     // -- internals ----------------------------------------------------------
@@ -747,15 +822,11 @@ impl HnswWorkerHandle {
 
     /// Poll one completed job result without blocking. `None` = nothing ready.
     pub fn try_poll(&self) -> Option<HnswJobResult> {
-        match self
-            .rx
+        self.rx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .try_recv()
-        {
-            Ok(r) => Some(r),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-        }
+            .ok()
     }
 
     /// Close the submission channel and wait for the worker to drain and exit

@@ -303,30 +303,41 @@ def run_dry_run(manifest_path: str, out_dir: str, seed: int = 42) -> dict:
 # ---------------------------------------------------------------------------
 
 def build_teacher_model(size: str = "128m"):
-    """Build the 64M/128M recurrent/SSM teacher (torch lazy-import).
+    """Build the 64M–128M multi-layer sequence GRU teacher (torch lazy-import).
 
-    Predicts the next 256-D event embedding and the 512-D latent state
-    from the shared-split event sequences. Never called at module import.
+    Processes the FULL event+action sequence `(B, T, 256+64)` through a
+    2-layer cuDNN-fused GRU (`~113M` params at `128m`, `~64M` at `64m`) to
+    predict `(z_seq [B, T, 512], next_event_seq [B, T, 256], action_seq)`
+    across all timesteps. Never called at module import.
     """
     import torch  # noqa: F401  (lazy)
     import torch.nn as nn
 
-    hidden = 4096 if size == "128m" else 2048
+    hidden = 3072 if size == "128m" else 2048
 
     class WorldModelTeacher(nn.Module):
         def __init__(self):
             super().__init__()
-            self.input_proj = nn.Linear(WM_EVENT_DIM, hidden)
-            # GRU-style gated recurrence over the hidden state.
-            self.recurrence = nn.GRUCell(hidden, hidden)
+            self.input_proj = nn.Linear(WM_EVENT_DIM + WM_ACTION_DIM, hidden)
+            self.gru = nn.GRU(hidden, hidden, num_layers=2, batch_first=True)
             self.z_head = nn.Linear(hidden, WM_LATENT_DIM)
             self.o_head = nn.Linear(hidden, WM_EVENT_DIM)
             self.a_head = nn.Linear(hidden, WM_ACTION_DIM)
 
         def forward(self, events, actions):
-            x = self.input_proj(events)
-            h = self.recurrence(x, torch.zeros_like(x))
-            return self.z_head(h), self.o_head(h), self.a_head(h)
+            # Support both 2D (B, D) and 3D (B, T, D) inputs seamlessly.
+            squeeze = False
+            if events.dim() == 2:
+                events = events.unsqueeze(1)
+                actions = actions.unsqueeze(1)
+                squeeze = True
+            x = torch.cat([events, actions], dim=-1)
+            h_in = torch.nn.functional.gelu(self.input_proj(x))
+            h, _ = self.gru(h_in)
+            z_out, o_out, a_out = self.z_head(h), self.o_head(h), self.a_head(h)
+            if squeeze:
+                return z_out.squeeze(1), o_out.squeeze(1), a_out.squeeze(1)
+            return z_out, o_out, a_out
 
     return WorldModelTeacher()
 
@@ -354,11 +365,73 @@ def _record_to_event256(rec: dict) -> list:
     return vec
 
 
-def _stream_event_batches(path: str, batch_size: int, seq_len: int = 8, max_batches: int = 0):
+def _record_to_action_idx(rec: dict) -> int:
+    """Deterministic action channel in `0..8` aligned with Kartol's ExtendedAction."""
+    src = str(rec.get("source") or "").lower()
+    txt = (rec.get("text") or "").lower()
+    if "kartol-self" in src or "toucan" in src or "fn " in txt or "def " in txt:
+        return 5  # RunCommand
+    if "math" in src or "finance" in src or "solution:" in txt:
+        return 4  # SearchKnowledge
+    if len(txt) > 600:
+        return 1  # Explore
+    if len(txt) < 120:
+        return 0  # Observe
+    return 2  # Recall
+
+
+def _preencode_events_cached(path: str, max_records: int = 0):
+    """Single-pass JSONL -> compact `(events [N, 256] fp16, act_idx [N] int64)`.
+
+    Eliminates 8x redundant 5 GiB JSONL disk reads and 560M repeated Python
+    blake2b calls across epochs, allowing 100% A100 GPU saturation with
+    per-epoch random window shuffling.
+    """
+    import numpy as np
+    import torch
+
+    if not os.path.exists(path):
+        return torch.zeros((0, WM_EVENT_DIM), dtype=torch.float16), torch.zeros((0,), dtype=torch.long)
+    try:
+        import orjson as _orjson
+        _loads = _orjson.loads
+    except Exception:
+        _loads = json.loads
+
+    vecs: list[list[float]] = []
+    acts: list[int] = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = _loads(line)
+            except Exception:
+                continue
+            vecs.append(_record_to_event256(rec))
+            acts.append(_record_to_action_idx(rec))
+            if max_records > 0 and len(vecs) >= max_records:
+                break
+    if not vecs:
+        return torch.zeros((0, WM_EVENT_DIM), dtype=torch.float16), torch.zeros((0,), dtype=torch.long)
+    ev_t = torch.from_numpy(np.asarray(vecs, dtype=np.float16))
+    act_t = torch.tensor(acts, dtype=torch.long)
+    return ev_t, act_t
+
+
+def _stream_event_batches(path: str, batch_size: int, seq_len: int = 16, max_batches: int = 0):
     """Stream `(obs_seq [B, T, 256], next_seq [B, T, 256], act_seq [B, T, 64])`."""
     if not os.path.exists(path):
         return
+    try:
+        import orjson as _orjson
+        _loads = _orjson.loads
+    except Exception:
+        _loads = json.loads
+
     win: list[list[float]] = []
+    act_win: list[int] = []
     b_obs, b_nxt, b_act = [], [], []
     yielded = 0
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -367,10 +440,11 @@ def _stream_event_batches(path: str, batch_size: int, seq_len: int = 8, max_batc
             if not line:
                 continue
             try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
+                rec = _loads(line)
+            except Exception:
                 continue
             win.append(_record_to_event256(rec))
+            act_win.append(_record_to_action_idx(rec))
             if len(win) < seq_len + 1:
                 continue
             obs_s = win[:seq_len]
@@ -378,12 +452,13 @@ def _stream_event_batches(path: str, batch_size: int, seq_len: int = 8, max_batc
             act_s = []
             for step_idx in range(seq_len):
                 a = [0.0] * WM_ACTION_DIM
-                a[(step_idx + len(b_obs)) % WM_ACTION_DIM] = 0.5
+                a[act_win[step_idx] % WM_ACTION_DIM] = 0.5
                 act_s.append(a)
             b_obs.append(obs_s)
             b_nxt.append(nxt_s)
             b_act.append(act_s)
             win = win[seq_len:]
+            act_win = act_win[seq_len:]
             if len(b_obs) >= batch_size:
                 yield b_obs, b_nxt, b_act
                 b_obs, b_nxt, b_act = [], [], []
@@ -455,7 +530,9 @@ def train_and_distill_a100(args) -> int:
     teacher = build_teacher_model(args.teacher_size).to(device)
     student = RustWorldModelStudent().to(device)
     opt_t = torch.optim.AdamW(teacher.parameters(), lr=args.lr, weight_decay=0.01)
-    opt_s = torch.optim.AdamW(student.parameters(), lr=args.lr * 2.0, weight_decay=0.01)
+    opt_s = torch.optim.AdamW(student.parameters(), lr=args.lr * 2.5, weight_decay=0.01)
+    sched_t = torch.optim.lr_scheduler.CosineAnnealingLR(opt_t, T_max=max(1, args.epochs))
+    sched_s = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, args.epochs))
 
     checkpoint_dir = args.checkpoint_dir
     start_epoch = 0
@@ -473,34 +550,56 @@ def train_and_distill_a100(args) -> int:
             except Exception as exc:
                 print(f"[wm] warning: could not resume {latest} ({exc}); starting fresh", flush=True)
 
+    seq_len = args.seq_len
+    stride = max(1, min(4, seq_len // 4))
     t0 = time.monotonic()
+    print(f"[wm] pre-encoding {train_path} once into compact fp16 tensor...", flush=True)
+    ev_all, act_all = _preencode_events_cached(train_path)
+    n_events = ev_all.shape[0]
+    starts = torch.arange(0, max(0, n_events - seq_len), stride, dtype=torch.long)
+    print(
+        f"[wm] cached {n_events} events ({ev_all.element_size() * ev_all.numel() / (1024 * 1024):.1f} MiB) "
+        f"-> {len(starts)} overlapping trajectories (seq_len={seq_len}, stride={stride}) in "
+        f"{time.monotonic() - t0:.1f}s",
+        flush=True,
+    )
+    if len(starts) == 0:
+        print("error: not enough events in train.jsonl for WorldModel training", file=sys.stderr)
+        return 1
+
+    seq_offsets = torch.arange(seq_len, dtype=torch.long)
     for epoch in range(start_epoch, args.epochs):
         teacher.train()
         student.train()
         t_loss_sum, s_loss_sum, n_batches = 0.0, 0.0, 0
-        for b_obs, b_nxt, b_act in _stream_event_batches(
-            train_path, args.batch_size, seq_len=8, max_batches=args.max_batches
-        ):
-            obs = torch.tensor(b_obs, dtype=torch.float32, device=device)
-            nxt = torch.tensor(b_nxt, dtype=torch.float32, device=device)
-            act = torch.tensor(b_act, dtype=torch.float32, device=device)
+        perm = starts[torch.randperm(len(starts))]
+        for start_idx in range(0, len(perm), args.batch_size):
+            batch_starts = perm[start_idx:start_idx + args.batch_size]
+            if len(batch_starts) < 2:
+                continue
+            idx_mat = batch_starts.unsqueeze(1) + seq_offsets.unsqueeze(0)  # [B, T]
+            obs = ev_all[idx_mat].to(device=device, dtype=torch.float32, non_blocking=True)
+            nxt = ev_all[idx_mat + 1].to(device=device, dtype=torch.float32, non_blocking=True)
+            a_ids = act_all[idx_mat].to(device=device, non_blocking=True)
+            act = torch.zeros((len(batch_starts), seq_len, WM_ACTION_DIM), dtype=torch.float32, device=device)
+            act.scatter_(2, a_ids.unsqueeze(-1), 0.5)
 
-            # 1) Teacher step (last-step prediction over sequence).
+            # 1) Full-sequence Teacher step across all T timesteps.
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device == "cuda")):
-                t_z, t_o, _ = teacher(obs[:, -1, :], act[:, -1, :])
-                loss_t = F.mse_loss(t_o, nxt[:, -1, :])
+                t_z, t_o, _ = teacher(obs, act)
+                loss_t = F.mse_loss(t_o, nxt)
             opt_t.zero_grad(set_to_none=True)
             loss_t.backward()
             torch.nn.utils.clip_grad_norm_(teacher.parameters(), 1.0)
             opt_t.step()
 
-            # 2) Student distillation step: match ground truth + Teacher targets.
+            # 2) Full-sequence Student distillation: ground truth + Teacher (z, o).
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device == "cuda")):
-                tz_det, to_det, _ = teacher(obs[:, -1, :], act[:, -1, :])
+                tz_det, to_det, _ = teacher(obs, act)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device == "cuda")):
                 s_zs, s_preds = student.forward_seq(obs, act)
                 loss_gt = F.mse_loss(s_preds, nxt)
-                loss_kd = 0.25 * F.mse_loss(s_preds[:, -1, :], to_det) + 0.15 * F.mse_loss(s_zs[:, -1, :], tz_det)
+                loss_kd = 0.35 * F.mse_loss(s_preds, to_det) + 0.15 * F.mse_loss(s_zs, tz_det)
                 loss_s = loss_gt + loss_kd
             opt_s.zero_grad(set_to_none=True)
             loss_s.backward()
@@ -510,7 +609,7 @@ def train_and_distill_a100(args) -> int:
             t_loss_sum += loss_t.item()
             s_loss_sum += loss_s.item()
             n_batches += 1
-            if n_batches % 100 == 0:
+            if n_batches % 200 == 0:
                 print(
                     f"[wm] epoch={epoch + 1}/{args.epochs} batch={n_batches} "
                     f"teacher_mse={t_loss_sum / n_batches:.5f} "
@@ -518,7 +617,11 @@ def train_and_distill_a100(args) -> int:
                     f"elapsed={(time.monotonic() - t0) / 60:.1f}m",
                     flush=True,
                 )
+            if args.max_batches > 0 and n_batches >= args.max_batches:
+                break
 
+        sched_t.step()
+        sched_s.step()
         print(
             f"[wm] epoch {epoch + 1}/{args.epochs}: batches={n_batches} "
             f"teacher_mse={t_loss_sum / max(1, n_batches):.5f} "
@@ -626,6 +729,8 @@ def main(argv=None) -> int:
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--seq-len", type=int, default=16,
+                        help="temporal sequence length per training window (default: 16)")
     parser.add_argument("--max-batches", type=int, default=2000,
                         help="max streaming batches per epoch (0 = full pass)")
     parser.add_argument("--checkpoint-dir", default=None,

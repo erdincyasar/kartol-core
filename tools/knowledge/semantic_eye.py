@@ -170,11 +170,19 @@ def export_blockwise_int8_onnx(
         )
         return None
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModel.from_pretrained(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    try:
+        # `eager` attention avoids Qwen3 GQA SDPA opset issues during ONNX export.
+        model = AutoModel.from_pretrained(model_id, attn_implementation="eager")
+    except Exception:
+        model = AutoModel.from_pretrained(model_id)
+    if hasattr(model, "config"):
+        model.config.use_cache = False
     model.eval()
 
-    # Calibration pass: FP32 reference embeddings for the gate.
+    # Calibration pass: FP32 reference embeddings for the gate (Qwen3 last-token pooling).
     fp32_vecs = []
     texts = [f"calibration sample {i}" for i in range(calibration_count)]
     with torch.no_grad():
@@ -182,7 +190,7 @@ def export_blockwise_int8_onnx(
             batch = tokenizer(text, return_tensors="pt", padding=True,
                               truncation=True, max_length=512)
             out = model(**batch)
-            vec = out.last_hidden_state[:, 0, :].squeeze(0).tolist()
+            vec = out.last_hidden_state[:, -1, :].squeeze(0).tolist()
             if embed_dim != len(vec):
                 print(
                     f"error: {model_id} embeds at {len(vec)}D, expected "
@@ -203,11 +211,87 @@ def export_blockwise_int8_onnx(
         )
         return None
 
+    # Export real ONNX graph + dynamic INT8 quantization into a clean temp dir
+    # so >2 GiB FP32 external protobuf tensors never litter the output folder.
+    class _LastTokenWrapper(torch.nn.Module):
+        def __init__(self, base):
+            super().__init__()
+            self.base = base
+
+        def forward(self, input_ids, attention_mask):
+            out = self.base(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            vec = out.last_hidden_state[:, -1, :]
+            return torch.nn.functional.normalize(vec, p=2, dim=-1)
+
+    onnx_exported = False
+    onnx_gate_dict = None
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(out_dir, exist_ok=True)
+    tokenizer.save_pretrained(out_dir)
+
+    try:
+        import inspect
+        import shutil
+        import tempfile
+
+        dummy = tokenizer(
+            "export calibration sample",
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=64,
+        )
+        wrapper = _LastTokenWrapper(model).eval()
+        tmp_dir = tempfile.mkdtemp(prefix="kartol_onnx_export_")
+        try:
+            fp32_onnx = os.path.join(tmp_dir, "model_fp32.onnx")
+            export_kwargs = {
+                "input_names": ["input_ids", "attention_mask"],
+                "output_names": ["embedding"],
+                "dynamic_axes": {
+                    "input_ids": {0: "batch", 1: "seq"},
+                    "attention_mask": {0: "batch", 1: "seq"},
+                    "embedding": {0: "batch"},
+                },
+                "opset_version": 17,
+            }
+            if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+                export_kwargs["dynamo"] = False
+            torch.onnx.export(
+                wrapper,
+                (dummy["input_ids"], dummy["attention_mask"]),
+                fp32_onnx,
+                **export_kwargs,
+            )
+            tmp_int8 = output_path + ".tmp"
+            from onnxruntime.quantization import QuantType, quantize_dynamic
+            quantize_dynamic(fp32_onnx, tmp_int8, weight_type=QuantType.QInt8)
+            os.replace(tmp_int8, output_path)
+            onnx_exported = True
+
+            # Verify the ACTUAL INT8 ONNX session against FP32 references!
+            embedder = CpuOnnxEmbedder(output_path, embed_dim=embed_dim, tokenizer_dir=out_dir)
+            onnx_vecs = [embedder.embed(t) for t in texts[: min(16, len(texts))]]
+            onnx_gate = verify_int8_cosine_gate(fp32_vecs[: len(onnx_vecs)], onnx_vecs)
+            onnx_gate_dict = onnx_gate.to_dict()
+            print(
+                f"[semantic_eye] ONNX INT8 runtime verification: "
+                f"mean_cosine={onnx_gate.mean_cosine:.6f} min={onnx_gate.min_cosine:.6f} "
+                f"passed={onnx_gate.passed}",
+                flush=True,
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception as exc:
+        print(f"warning: ONNX graph export skipped ({exc}); saving calibration bundle only.", file=sys.stderr)
+
     # Persist the quantized reference bundle next to the ONNX artifact.
     bundle = {
         "model_id": model_id,
         "embed_dim": embed_dim,
         "block_size": BLOCK_SIZE,
+        "onnx_exported": onnx_exported,
+        "onnx_gate": onnx_gate_dict,
         "gate": gate.to_dict(),
         "calibration": int8_vecs,
     }
@@ -216,7 +300,7 @@ def export_blockwise_int8_onnx(
         json.dump(bundle, fh)
     print(
         f"exported blockwise INT8 semantic eye -> {output_path} "
-        f"(gate mean_cosine={gate.mean_cosine:.6f} > {COSINE_GATE_MIN})"
+        f"(onnx_exported={onnx_exported}, gate mean_cosine={gate.mean_cosine:.6f} > {COSINE_GATE_MIN})"
     )
     return output_path
 
@@ -227,9 +311,15 @@ class CpuOnnxEmbedder:
     ``CUDA_VISIBLE_DEVICES`` is cleared in ``__init__`` BEFORE the
     ``onnxruntime`` import and the session is pinned to
     ``["CPUExecutionProvider"]`` so a GPU can never be allocated.
+
+    Tokenizer priority (0-PyTorch friendly for local Pop!_OS):
+      1. Pure-Rust HuggingFace ``tokenizers.Tokenizer.from_file(tokenizer.json)``
+         — works with ``onnxruntime`` + ``tokenizers`` alone (no torch/transformers).
+      2. ``transformers.AutoTokenizer`` fallback.
+      3. Deterministic ASCII fallback for unit-test dummy ONNX graphs.
     """
 
-    def __init__(self, model_path: str, embed_dim: int = DEFAULT_EMBED_DIM):
+    def __init__(self, model_path: str, embed_dim: int = DEFAULT_EMBED_DIM, tokenizer_dir: str | None = None):
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         import onnxruntime as ort  # lazy import (worker path only)
 
@@ -237,15 +327,59 @@ class CpuOnnxEmbedder:
         self.session = ort.InferenceSession(
             model_path, providers=["CPUExecutionProvider"]
         )
+        self._fast_tok = None
+        self.tokenizer = None
+        tok_path = tokenizer_dir or os.path.dirname(os.path.abspath(model_path))
+        tok_json = os.path.join(tok_path, "tokenizer.json")
+        if os.path.exists(tok_json):
+            try:
+                from tokenizers import Tokenizer  # lightweight Rust wheel (no torch!)
+                tok = Tokenizer.from_file(tok_json)
+                tok.enable_truncation(max_length=512)
+                self._fast_tok = tok
+            except Exception:
+                self._fast_tok = None
+        if self._fast_tok is None and os.path.exists(tok_json):
+            try:
+                from transformers import AutoTokenizer
+                self.tokenizer = AutoTokenizer.from_pretrained(tok_path, padding_side="left")
+                if self.tokenizer.pad_token is None:
+                    self.tokenizer.pad_token = self.tokenizer.eos_token
+            except Exception:
+                self.tokenizer = None
 
     def embed(self, text: str) -> list[float]:
         """Embed ``text`` and return its L2-normalized vector."""
-        feeds = {
-            inp.name: _encode_input(inp, text)
-            for inp in self.session.get_inputs()
-        }
+        if self._fast_tok is not None:
+            import numpy as np
+            enc = self._fast_tok.encode(text)
+            ids = enc.ids or [0]
+            mask = enc.attention_mask or [1] * len(ids)
+            toks = {
+                "input_ids": np.array([ids], dtype=np.int64),
+                "attention_mask": np.array([mask], dtype=np.int64),
+            }
+            feeds = {
+                inp.name: toks[inp.name]
+                for inp in self.session.get_inputs()
+                if inp.name in toks
+            }
+        elif self.tokenizer is not None:
+            import numpy as np
+            toks = self.tokenizer(text, return_tensors="np", padding=True, truncation=True, max_length=512)
+            feeds = {
+                inp.name: toks[inp.name].astype(np.int64)
+                for inp in self.session.get_inputs()
+                if inp.name in toks
+            }
+        else:
+            feeds = {
+                inp.name: _encode_input(inp, text)
+                for inp in self.session.get_inputs()
+            }
         outputs = self.session.run(None, feeds)
-        vec = [float(x) for x in outputs[0][0]]
+        arr = outputs[0]
+        vec = [float(x) for x in (arr[0, -1] if getattr(arr, "ndim", 2) == 3 else arr[0])]
         return l2_normalize(vec)
 
 

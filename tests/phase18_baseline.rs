@@ -896,6 +896,21 @@ fn python_rust_a100_binary_cross_parity() {
         .expect("spawn train_world_model_distill.py");
     assert!(st.success(), "train_world_model_distill.py --dry-run failed");
 
+    // 2b) Run Eğitim 1 (--dry-run) -> embeddings_1024d_int8.bin (KEMB1024).
+    let emb_dir = tmp.join("emb_out");
+    let st = Command::new("python3")
+        .args([
+            "tools/training/train_embedding_qwen3.py",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--out-dir",
+            emb_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .status()
+        .expect("spawn train_embedding_qwen3.py");
+    assert!(st.success(), "train_embedding_qwen3.py --dry-run failed");
+
     // 3) Run Eğitim 3 (--dry-run) -> critic_weights.bin (KCRIT01) + calibration_bins.bin (KCALB01).
     let cr_dir = tmp.join("critic_out");
     let st = Command::new("python3")
@@ -911,7 +926,21 @@ fn python_rust_a100_binary_cross_parity() {
         .expect("spawn train_reward_critic.py");
     assert!(st.success(), "train_reward_critic.py --dry-run failed");
 
-    // 4) Load ALL THREE Python-produced binaries into Rust!
+    // 4) Load ALL FOUR Python-produced binaries into Rust (KEMB1024 -> KHNSW, KWMST01, KCRIT01, KCALB01)!
+    let hnsw_idx = kartol_core::cognition::HnswInt8Index::build_from_kemb1024(
+        &emb_dir.join("embeddings_1024d_int8.bin"),
+        42,
+        None,
+        |_, _| {},
+    )
+    .expect("Rust must build HnswInt8Index directly from Python-exported KEMB1024");
+    assert!(!hnsw_idx.is_empty(), "KEMB1024 HNSW index must be non-empty");
+    let khnsw_path = tmp.join("knowledge_1024d.khnsw");
+    hnsw_idx.save_atomic(&khnsw_path).expect("save KHNSW");
+    let reloaded_hnsw = kartol_core::cognition::HnswInt8Index::load_from_file(&khnsw_path)
+        .expect("reload KHNSW");
+    assert_eq!(reloaded_hnsw.len(), hnsw_idx.len());
+
     let mut wm = WorldModel::new(99);
     let mut slabs = SynapseSlabAllocator::new(4_096);
     load_student_weights_bin(&wm_dir.join("student_weights.bin"), &mut wm, &mut slabs)

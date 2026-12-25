@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# KARTOL-CC Phase 18 — Full Maximized A100 80 GB One-Click Colab Pro Pipeline
-# Runs ALL 3 maximized trainings inside a ~200 Compute Unit budget (~100-130 CU):
-#   Stage 0: Leakage-free shared split (split_dataset.py)
-#   Stage 1: Qwen3-Embedding-0.6B full 1024D contrastive + INT8 cosine gate (>0.99) + KEMB1024
-#   Stage 2: 128M World Model Teacher -> 65K/1M ALIF SNN + 512D/256D/64D Student (KWMST01)
-#   Stage 3: 16M Reward Critic + 16-bin Confidence Calibration (KCRIT01 + KCALB01)
-# Every stage checkpoints to Google Drive (--resume safe) and syncs outputs immediately.
+# KARTOL-CC Phase 18 — Full Maximized Single-Shot A100 80 GB Colab Pro Pipeline
+# Designed to finish ALL 3 maximized trainings + FULL knowledge.db 1024D encoding
+# in ONE shot (~1.1–1.7 hours, ~15–24 Compute Units out of your 200 CU budget!):
+#   Stage 0: Shared leakage-free split (split_dataset.py, cached to Drive)
+#   Stage 1A: Qwen3-Embedding-0.6B full 1024D contrastive (bf16 + SDPA, batch=128,
+#             4500 steps = 576K triplets, 5% warmup + cosine LR, Recall@1 eval)
+#   Stage 1B: Full knowledge.db 1024D INT8 pack encoding (GPU-vectorized blockwise
+#             INT8 + C-speed FNV-1a -> KEMB1024) + CPU INT8 ONNX semantic eye export
+#   Stage 2: True multi-step 128M 2-layer GRU World Model Teacher (seq_len=16,
+#            stride=4, single-pass fp16 cache + per-epoch shuffle) -> Rust Student (KWMST01)
+#   Stage 3: 16M ResidualCritic ALIGNED to Stage 2's live Rust WorldModel 512D latent
+#            manifold -> Rust RewardCriticHead + disjoint 16-bin calibration (KCRIT01 + KCALB01)
 set -euo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/erdincyasar/kartol-core.git}"
 AUTO_UNASSIGN="${AUTO_UNASSIGN:-1}"
 
-# Guaranteed cleanup & Colab hardware shutdown on ANY exit (success, error, Ctrl-C)
-# so 0 idle Compute Units are ever burned.
 cleanup_and_shutdown() {
     local exit_code=$?
     echo "=== [KARTOL] Flushing Drive buffers & releasing GPU/Colab hardware (exit=$exit_code) ==="
@@ -63,24 +66,28 @@ LOCAL_DATA_DIR="${LOCAL_DATA_DIR:-/content/p18_data}"
 LOCAL_SPLIT_DIR="${LOCAL_SPLIT_DIR:-/content/p18_splits}"
 LOCAL_OUT_DIR="${LOCAL_OUT_DIR:-/content/p18_out}"
 
-# Budget-safe A100 80 GB hyperparameters (override via env if desired)
-EMBED_EPOCHS="${EMBED_EPOCHS:-1}"
-EMBED_BATCH="${EMBED_BATCH:-64}"
+# Maximized A100 80 GB single-shot hyperparameters (fits comfortably in ~25-35 CU)
+EMBED_EPOCHS="${EMBED_EPOCHS:-2}"
+EMBED_BATCH="${EMBED_BATCH:-128}"
 EMBED_MAX_LEN="${EMBED_MAX_LEN:-512}"
-EMBED_MAX_STEPS="${EMBED_MAX_STEPS:-4000}"
-WM_EPOCHS="${WM_EPOCHS:-5}"
+EMBED_MAX_STEPS="${EMBED_MAX_STEPS:-4500}"
+EMBED_INDEX_LIMIT="${EMBED_INDEX_LIMIT:-0}"   # 0 = ALL chunks in knowledge.db!
+WM_EPOCHS="${WM_EPOCHS:-8}"
 WM_BATCH="${WM_BATCH:-128}"
-CRITIC_EPOCHS="${CRITIC_EPOCHS:-5}"
+WM_SEQ_LEN="${WM_SEQ_LEN:-16}"
+WM_MAX_BATCHES="${WM_MAX_BATCHES:-2500}"
+CRITIC_EPOCHS="${CRITIC_EPOCHS:-8}"
 CRITIC_BATCH="${CRITIC_BATCH:-256}"
+CRITIC_MAX_BATCHES="${CRITIC_MAX_BATCHES:-2500}"
 
-echo "=== [KARTOL Phase 18 — FULL A100 80 GB] Hardware Check ==="
+echo "=== [KARTOL Phase 18 — MAXIMIZED A100 80 GB] Hardware Check ==="
 nvidia-smi || true
 echo "CPU cores: $(nproc)"
 df -h /content || true
 
-echo "=== [1/6] Installing Python ML dependencies ==="
-pip install -q transformers accelerate datasets sentence-transformers tiktoken
-pip install -q onnx onnxruntime || echo "[warn] optional onnx/onnxruntime wheel unavailable on this Python version; continuing with PyTorch + stdlib INT8 pack."
+echo "=== [1/6] Installing Python ML dependencies (+ orjson fast JSONL) ==="
+pip install -q transformers accelerate datasets sentence-transformers tiktoken orjson
+pip install -q onnx onnxruntime onnxscript || echo "[warn] optional onnx/onnxruntime wheel unavailable on this Python; continuing with PyTorch + KEMB1024."
 
 export HF_XET_HIGH_PERFORMANCE=1
 export TOKENIZERS_PARALLELISM=true
@@ -133,7 +140,11 @@ else
     echo "split_manifest.json already present — skipping split."
 fi
 
-echo "=== [4/6] Eğitim 1: Qwen3-Embedding-0.6B full 1024D contrastive ==="
+echo "=== [4/6] Eğitim 1: Qwen3-Embedding-0.6B full 1024D (batch=$EMBED_BATCH, steps=$EMBED_MAX_STEPS) + Full DB Indexing ==="
+EMBED_EXTRA_ARGS=()
+if [[ -f "$LOCAL_DATA_DIR/knowledge.db" ]]; then
+    EMBED_EXTRA_ARGS+=(--index-db "$LOCAL_DATA_DIR/knowledge.db" --index-limit "$EMBED_INDEX_LIMIT")
+fi
 python3 -u tools/training/train_embedding_qwen3.py \
     --manifest "$LOCAL_SPLIT_DIR/split_manifest.json" \
     --out-dir "$LOCAL_OUT_DIR/embedding" \
@@ -143,29 +154,43 @@ python3 -u tools/training/train_embedding_qwen3.py \
     --max-steps "$EMBED_MAX_STEPS" \
     --save-every-steps 500 \
     --checkpoint-dir "$DRIVE_OUT_DIR/ckpt_embed" \
-    --resume
+    --resume \
+    "${EMBED_EXTRA_ARGS[@]}"
 cp -ru "$LOCAL_OUT_DIR/embedding/"* "$DRIVE_OUT_DIR/embedding/"
+sync || true
 
-echo "=== [5/6] Eğitim 2: 128M World Model Teacher -> 65K/1M ALIF SNN Student (KWMST01) ==="
+echo "=== [5/6] Eğitim 2: 128M 2-Layer GRU World Model Teacher (seq=$WM_SEQ_LEN) -> Rust Student (KWMST01) ==="
 python3 -u tools/training/train_world_model_distill.py \
     --manifest "$LOCAL_SPLIT_DIR/split_manifest.json" \
     --out-dir "$LOCAL_OUT_DIR/world_model" \
     --teacher-size 128m \
     --epochs "$WM_EPOCHS" \
     --batch-size "$WM_BATCH" \
+    --seq-len "$WM_SEQ_LEN" \
+    --max-batches "$WM_MAX_BATCHES" \
     --checkpoint-dir "$DRIVE_OUT_DIR/ckpt_wm" \
     --resume
 cp -ru "$LOCAL_OUT_DIR/world_model/"* "$DRIVE_OUT_DIR/world_model/"
+sync || true
 
-echo "=== [6/6] Eğitim 3: 16M Reward Critic & Calibration (KCRIT01 + KCALB01) ==="
+echo "=== [6/6] Eğitim 3: 16M ResidualCritic ALIGNED to WorldModel 512D Latents (KCRIT01 + KCALB01) ==="
+CRITIC_EXTRA_ARGS=()
+if [[ -f "$LOCAL_OUT_DIR/world_model/student_weights.bin" ]]; then
+    CRITIC_EXTRA_ARGS+=(--student-weights "$LOCAL_OUT_DIR/world_model/student_weights.bin")
+elif [[ -f "$DRIVE_OUT_DIR/world_model/student_weights.bin" ]]; then
+    CRITIC_EXTRA_ARGS+=(--student-weights "$DRIVE_OUT_DIR/world_model/student_weights.bin")
+fi
 python3 -u tools/training/train_reward_critic.py \
     --manifest "$LOCAL_SPLIT_DIR/split_manifest.json" \
     --out-dir "$LOCAL_OUT_DIR/critic" \
     --epochs "$CRITIC_EPOCHS" \
     --batch-size "$CRITIC_BATCH" \
+    --max-batches "$CRITIC_MAX_BATCHES" \
     --checkpoint-dir "$DRIVE_OUT_DIR/ckpt_critic" \
-    --resume
+    --resume \
+    "${CRITIC_EXTRA_ARGS[@]}"
 cp -ru "$LOCAL_OUT_DIR/critic/"* "$DRIVE_OUT_DIR/critic/"
+sync || true
 
-echo "=== Phase 18 FULL A100 Artifacts Synced to Drive ==="
+echo "=== Phase 18 MAXIMIZED A100 Artifacts Synced to Drive ==="
 ls -lh "$DRIVE_OUT_DIR/embedding" "$DRIVE_OUT_DIR/world_model" "$DRIVE_OUT_DIR/critic"

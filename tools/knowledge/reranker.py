@@ -36,9 +36,13 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from datetime import datetime, timezone
+import time
+
 from query_knowledge import (  # noqa: E402 - stdlib-only sibling module
     CANDIDATE_K,
     DEFAULT_DB,
+    dynamic_search,
     format_snippet,
     fts_search,
     sanitize_query,
@@ -364,6 +368,9 @@ def main(argv: list[str] | None = None) -> int:
         "cross-encoder reranker over HNSW + FTS5 RRF candidates."
     )
     parser.add_argument("--db", default=DEFAULT_DB, help="knowledge DB path")
+    parser.add_argument("--dynamic-db", metavar="PATH",
+                        help="optional writable dynamic knowledge DB; active "
+                             "rows are appended with [DİNAMİK ...] tags")
     parser.add_argument("--query", required=True, help="search query text")
     parser.add_argument("--limit", type=int, default=RERANK_TOP_K,
                         help=f"results to print after rerank (default "
@@ -374,6 +381,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hnsw-index", metavar="PATH",
                         help="KHNSW binary index written by "
                              "HnswInt8Index::save_atomic (pure-Python search)")
+    parser.add_argument("--hnsw-hits-json", metavar="JSON",
+                        help="precomputed [[doc_id, score], ...] hits from "
+                             "pure-Rust HnswInt8Index (skips Python KHNSW load)")
     parser.add_argument("--reranker-onnx", metavar="PATH",
                         help="exported bge-reranker-v2-m3 ONNX model "
                              "(CPUExecutionProvider only)")
@@ -407,9 +417,24 @@ def main(argv: list[str] | None = None) -> int:
             conn, args.query, CANDIDATE_K, max_chars, args.lang, None
         )
 
-        # Candidate list 2: HNSW over the saved INT8 graph (optional).
+        # Candidate list 2: HNSW — prefer precomputed pure-Rust hits when
+        # supplied via --hnsw-hits-json (< 1 ms in Rust RAM); otherwise fall
+        # back to pure-Python search over small --hnsw-index files.
         hnsw_rows: list[tuple] = []
-        if args.hnsw_index is not None:
+        pre_hits: list[tuple[int, float]] = []
+        if args.hnsw_hits_json is not None:
+            try:
+                parsed_hits = json.loads(args.hnsw_hits_json)
+                if isinstance(parsed_hits, list):
+                    for pair in parsed_hits:
+                        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                            pre_hits.append((int(pair[0]), float(pair[1])))
+            except Exception as exc:
+                print(
+                    f"warning: invalid --hnsw-hits-json ({exc}); FTS5-only candidates.",
+                    file=sys.stderr,
+                )
+        elif args.hnsw_index is not None:
             if not os.path.exists(args.hnsw_index):
                 print(
                     f"warning: --hnsw-index '{args.hnsw_index}' not found; "
@@ -436,58 +461,89 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     else:
                         q, _scale = quantize_query(qvec)
-                        hits = hnsw_search_py(idx, q, RERANK_TOP_K)
-                        if hits:
-                            ids = {doc_id for doc_id, _s in hits}
-                            placeholders = ",".join("?" * len(ids))
-                            fetched = {
-                                row[0]: row
-                                for row in conn.execute(
-                                    "SELECT c.id, d.lang, d.source, 0.0 AS score, c.text "
-                                    f"FROM chunks c JOIN documents d ON d.id = c.doc_id "
-                                    f"WHERE c.id IN ({placeholders})",
-                                    tuple(ids),
-                                ).fetchall()
-                            }
-                            hnsw_rows = [
-                                fetched[doc_id]
-                                for doc_id, _s in hits
-                                if doc_id in fetched
-                                and (args.lang is None or fetched[doc_id][1] == args.lang)
-                            ]
+                        pre_hits = hnsw_search_py(idx, q, RERANK_TOP_K)
+
+        if pre_hits:
+            ids = {doc_id for doc_id, _s in pre_hits}
+            placeholders = ",".join("?" * len(ids))
+            fetched = {
+                row[0]: row
+                for row in conn.execute(
+                    "SELECT c.id, d.lang, d.source, 0.0 AS score, c.text "
+                    f"FROM chunks c JOIN documents d ON d.id = c.doc_id "
+                    f"WHERE c.id IN ({placeholders})",
+                    tuple(ids),
+                ).fetchall()
+            }
+            hnsw_rows = [
+                fetched[doc_id]
+                for doc_id, _s in pre_hits
+                if doc_id in fetched
+                and (args.lang is None or fetched[doc_id][1] == args.lang)
+            ]
 
         fused = rrf_fuse_rows([lexical, hnsw_rows])[:RERANK_TOP_K]
     finally:
         conn.close()
 
-    if not fused:
+    dyn_rows: list = []
+    if args.dynamic_db is not None and os.path.exists(args.dynamic_db):
+        try:
+            dconn = sqlite3.connect(f"file:{args.dynamic_db}?mode=ro", uri=True)
+            try:
+                dyn_rows = dynamic_search(dconn, args.query, limit, args.lang)
+            except sqlite3.OperationalError:
+                dyn_rows = []
+            finally:
+                dconn.close()
+        except sqlite3.Error:
+            dyn_rows = []
+
+    if not fused and not dyn_rows:
         print("no matching knowledge chunks")
         return 0
 
     # HardwareGovernor gate: Braked / CPU >= 75% returns pure RRF instantly.
-    if not should_run_reranker(args.governor_state, args.cpu_load):
-        print(
-            f"reranker skipped: governor state={args.governor_state} "
-            f"cpu_load={args.cpu_load:.2f}; returning pure RRF order.",
-            file=sys.stderr,
-        )
-    elif args.mock:
-        fused = mock_lexical_rerank(args.query, fused)
-    elif args.reranker_onnx is not None:
-        fused = onnx_rerank(args.reranker_onnx, args.query, fused)
-    else:
-        print(
-            "warning: no reranker backend (--mock / --reranker-onnx); "
-            "returning pure RRF order.",
-            file=sys.stderr,
-        )
+    if fused:
+        if not should_run_reranker(args.governor_state, args.cpu_load):
+            print(
+                f"reranker skipped: governor state={args.governor_state} "
+                f"cpu_load={args.cpu_load:.2f}; returning pure RRF order.",
+                file=sys.stderr,
+            )
+        elif args.mock:
+            fused = mock_lexical_rerank(args.query, fused)
+        elif args.reranker_onnx is not None:
+            fused = onnx_rerank(args.reranker_onnx, args.query, fused)
 
-    for idx, (score, row) in enumerate(fused[:limit], 1):
+    if fused and dyn_rows:
+        dyn_cap = min(len(dyn_rows), max(1, limit // 2))
+        core_cap = min(len(fused), limit - dyn_cap)
+        dyn_cap = min(len(dyn_rows), limit - core_cap)
+        fused = fused[:core_cap]
+        dyn_rows = dyn_rows[:dyn_cap]
+    else:
+        fused = fused[:limit]
+        dyn_rows = dyn_rows[:limit]
+
+    now_epoch = int(time.time())
+    out_idx = 0
+    for score, row in fused:
+        out_idx += 1
         _cid, lang, source, _bm25, text = row
         snippet = format_snippet(text, max_chars)
         print(
-            f"[{idx}] [ÇEKİRDEK] (lang={lang}, source={source}, "
+            f"[{out_idx}] [ÇEKİRDEK] (lang={lang}, source={source}, "
             f"score={score:.4f}) {snippet}"
+        )
+    for _eid, dlang, source, score, text, created_at, ttl, conf in dyn_rows:
+        out_idx += 1
+        day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime("%Y-%m-%d")
+        rem = max(0, created_at + ttl - now_epoch)
+        snippet = format_snippet(text, max_chars)
+        print(
+            f"[{out_idx}] [DİNAMİK · {day} · TTL={rem}s · güven={conf:.2f}] "
+            f"(lang={dlang}, source={source}, score={score:.4f}) {snippet}"
         )
     return 0
 
