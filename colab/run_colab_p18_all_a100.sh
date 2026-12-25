@@ -32,8 +32,8 @@ try:
     from google.colab import runtime
     print("[kartol] Calling google.colab.runtime.unassign() — shutting down A100 runtime now.")
     runtime.unassign()
-except ImportError:
-    pass
+except Exception as exc:
+    print(f"[kartol] runtime.unassign() skipped/notice: {exc}")
 PY
     fi
 }
@@ -79,8 +79,8 @@ echo "CPU cores: $(nproc)"
 df -h /content || true
 
 echo "=== [1/6] Installing Python ML dependencies ==="
-pip install -q --upgrade \
-    transformers accelerate onnx onnxruntime datasets sentence-transformers tiktoken
+pip install -q transformers accelerate datasets sentence-transformers tiktoken
+pip install -q onnx onnxruntime || echo "[warn] optional onnx/onnxruntime wheel unavailable on this Python version; continuing with PyTorch + stdlib INT8 pack."
 
 export HF_XET_HIGH_PERFORMANCE=1
 export TOKENIZERS_PARALLELISM=true
@@ -95,6 +95,18 @@ mkdir -p "$LOCAL_DATA_DIR" "$LOCAL_SPLIT_DIR" "$LOCAL_OUT_DIR" \
     "$DRIVE_OUT_DIR/embedding" "$DRIVE_OUT_DIR/world_model" "$DRIVE_OUT_DIR/critic" \
     "$DRIVE_OUT_DIR/ckpt_embed" "$DRIVE_OUT_DIR/ckpt_wm" "$DRIVE_OUT_DIR/ckpt_critic"
 
+if [[ ! -f "$DRIVE_DATA_DIR/train_events.jsonl" ]]; then
+    echo "[warn] $DRIVE_DATA_DIR/train_events.jsonl not found; searching /content/drive/MyDrive..."
+    FOUND_EVENTS="$(find /content/drive/MyDrive -maxdepth 3 -name 'train_events.jsonl' -print -quit 2>/dev/null || true)"
+    if [[ -n "$FOUND_EVENTS" ]]; then
+        DRIVE_DATA_DIR="$(dirname "$FOUND_EVENTS")"
+        echo "[info] Auto-detected DRIVE_DATA_DIR=$DRIVE_DATA_DIR"
+    else
+        echo "[error] train_events.jsonl not found anywhere under /content/drive/MyDrive (depth<=3)!" >&2
+        ls -la /content/drive/MyDrive >&2 || true
+        exit 1
+    fi
+fi
 cp -u "$DRIVE_DATA_DIR/train_events.jsonl" "$LOCAL_DATA_DIR/train_events.jsonl"
 if [[ -f "$DRIVE_DATA_DIR/knowledge.db" ]]; then
     cp -u "$DRIVE_DATA_DIR/knowledge.db" "$LOCAL_DATA_DIR/knowledge.db"
