@@ -383,6 +383,8 @@ def train_a100_contrastive(args) -> int:
         model = AutoModel.from_pretrained(BASE_MODEL, attn_implementation="sdpa", dtype=dtype)
     except Exception:
         model = AutoModel.from_pretrained(BASE_MODEL, torch_dtype=dtype)
+    if hasattr(model, "config"):
+        model.config.use_cache = False
     model = model.to(device)
     if hasattr(model, "activation_checkpointing_enable"):
         model.activation_checkpointing_enable()
@@ -390,25 +392,28 @@ def train_a100_contrastive(args) -> int:
         model.gradient_checkpointing_enable()
 
     # Resume from the latest checkpoint in --checkpoint-dir when asked.
-    # Ignore stale tiny (< 50 step) checkpoints from earlier capped runs.
+    # Ignore stale tiny (< 50 step) or incompatible checkpoints cleanly.
     start_epoch = 0
     global_step = 0
     ckpt_dir = args.checkpoint_dir
     if args.resume and ckpt_dir and os.path.isdir(ckpt_dir):
         latest_step_ckpt = os.path.join(ckpt_dir, "latest.pt")
         if os.path.exists(latest_step_ckpt):
-            state = torch.load(latest_step_ckpt, map_location=device)
-            saved_step = int(state.get("global_step", 0))
-            if saved_step >= 50:
-                model.load_state_dict(state["model"])
-                start_epoch = int(state.get("epoch", 0))
-                global_step = saved_step
-                print(f"resumed from {latest_step_ckpt} (epoch={start_epoch}, step={global_step})", flush=True)
-            else:
-                print(
-                    f"[embed] ignoring stale tiny checkpoint ({saved_step} steps < 50); starting fresh training",
-                    flush=True,
-                )
+            try:
+                state = torch.load(latest_step_ckpt, map_location=device)
+                saved_step = int(state.get("global_step", 0))
+                if saved_step >= 50:
+                    model.load_state_dict(state["model"])
+                    start_epoch = int(state.get("epoch", 0))
+                    global_step = saved_step
+                    print(f"resumed from {latest_step_ckpt} (epoch={start_epoch}, step={global_step})", flush=True)
+                else:
+                    print(
+                        f"[embed] ignoring stale tiny checkpoint ({saved_step} steps < 50); starting fresh training",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[embed] warning: could not resume {latest_step_ckpt} ({exc}); starting fresh", flush=True)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     max_steps = args.max_steps if args.max_steps > 0 else 100_000
@@ -423,7 +428,7 @@ def train_a100_contrastive(args) -> int:
             return_tensors="pt",
         ).to(device)
         with torch.amp.autocast("cuda", dtype=dtype, enabled=(device == "cuda")):
-            out = model(**batch)
+            out = model(**batch, use_cache=False)
             # Qwen3-Embedding standard: last-token pooling (left-padded -> index -1).
             vecs = out.last_hidden_state[:, -1, :]
         return F.normalize(vecs.float(), p=2, dim=-1)

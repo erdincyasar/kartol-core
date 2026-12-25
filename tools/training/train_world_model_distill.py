@@ -462,13 +462,16 @@ def train_and_distill_a100(args) -> int:
     if args.resume and checkpoint_dir:
         latest = os.path.join(checkpoint_dir, "latest.pt")
         if os.path.exists(latest):
-            ckpt = torch.load(latest, map_location=device)
-            teacher.load_state_dict(ckpt["teacher"])
-            if "student" in ckpt:
-                student.load_state_dict(ckpt["student"])
-            opt_t.load_state_dict(ckpt["optimizer"])
-            start_epoch = int(ckpt.get("epoch", 0)) + 1
-            print(f"[wm] resumed from {latest} (epoch={start_epoch})", flush=True)
+            try:
+                ckpt = torch.load(latest, map_location=device)
+                teacher.load_state_dict(ckpt["teacher"])
+                if "student" in ckpt:
+                    student.load_state_dict(ckpt["student"])
+                opt_t.load_state_dict(ckpt["optimizer"])
+                start_epoch = int(ckpt.get("epoch", 0)) + 1
+                print(f"[wm] resumed from {latest} (epoch={start_epoch})", flush=True)
+            except Exception as exc:
+                print(f"[wm] warning: could not resume {latest} ({exc}); starting fresh", flush=True)
 
     t0 = time.monotonic()
     for epoch in range(start_epoch, args.epochs):

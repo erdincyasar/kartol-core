@@ -552,13 +552,16 @@ def train_critic_a100(args) -> int:
     if args.resume and checkpoint_dir:
         latest = os.path.join(checkpoint_dir, "latest.pt")
         if os.path.exists(latest):
-            ckpt = torch.load(latest, map_location=device)
-            model.load_state_dict(ckpt["model"])
-            if "student" in ckpt:
-                student.load_state_dict(ckpt["student"])
-            opt_m.load_state_dict(ckpt["optimizer"])
-            start_epoch = int(ckpt.get("epoch", 0)) + 1
-            print(f"[critic] resumed from {latest} (epoch={start_epoch})", flush=True)
+            try:
+                ckpt = torch.load(latest, map_location=device)
+                model.load_state_dict(ckpt["model"])
+                if "student" in ckpt:
+                    student.load_state_dict(ckpt["student"])
+                opt_m.load_state_dict(ckpt["optimizer"])
+                start_epoch = int(ckpt.get("epoch", 0)) + 1
+                print(f"[critic] resumed from {latest} (epoch={start_epoch})", flush=True)
+            except Exception as exc:
+                print(f"[critic] warning: could not resume {latest} ({exc}); starting fresh", flush=True)
 
     t0 = time.monotonic()
     for epoch in range(start_epoch, args.epochs):
