@@ -378,12 +378,12 @@ fn test_daemon_krtlchk2_resume_preserves_cognition() {
     );
     assert!(chk_path.exists(), "kapanışta checkpoint dosyası oluşmadı");
 
-    // 2. İlk 8 bayt Phase 16 Step 1B'den beri KRTLCHK5 olmalı (v2/v3/v4 yükleyicileri de kabul eder).
+    // 2. İlk 8 bayt Phase 18 Step 6A'dan beri KRTLCHK6 (v2/v3/v4/v5 yükleyicileri de kabul eder).
     let mut head = [0u8; 8];
     File::open(&chk_path)
         .and_then(|mut f| f.read_exact(&mut head))
         .expect("checkpoint başlığı okunamadı");
-    assert_eq!(&head, b"KRTLCHK5", "checkpoint v5 sihirli baytları taşımalı");
+    assert_eq!(&head, b"KRTLCHK6", "checkpoint v6 sihirli baytları taşımalı");
 
     // 3. Dosyayı doğrudan yükle (daemon DEFAULT_SYNAPSE_CAPACITY=16384 slab kapasitesiyle açar).
     let mut arena = NeuronArena::new(512);

@@ -94,7 +94,7 @@ src/
     ├── nvml_observer.rs          # Dynamic dlopen NVML GPU VRAM/temp -> HardwareGovernor (zero-alloc sample)
     └── desktop_sensory.rs        # Phase 6: crash-isolated dlopen X11 active-window/idle transducer (no keys/pointer/pixels)
 └── persistence/                  # Phase 3.1 / Phase 5 (Implemented): Atomic binary checkpoint & crash recovery
-    └── checkpoint.rs             # KRTLCHK1..KRTLCHK5 little-endian format, FNV-1a checksum, .tmp + sync_all + rename (v3: self-model + 65K astrocyte; v4: continuity + URCHIN runtime; v5: 666-byte integrity ext — generations, provenance, chain refs, URCHIN fingerprint; v1-v5 compatible, error-atomic)
+    └── checkpoint.rs             # KRTLCHK1..KRTLCHK6 little-endian format, FNV-1a checksum, .tmp + sync_all + rename (v3: self-model + 65K astrocyte; v4: continuity + URCHIN runtime; v5: 666-byte integrity ext — generations, provenance, chain refs, URCHIN fingerprint; v6: Phase 18 subject state — WorldModel + SelfModel binaries; v1-v6 compatible, error-atomic)
 └── regime/                       # Phase 3.2 (Implemented): Regime A <-> B child-process VRAM isolation
     └── mod.rs                    # RegimeManager, RegimeState, RegimeError (SIGTERM + wait + VRAM gate)
 └── cognition/                    # Phase 4.1 (Implemented): Inside-Out Contingency & Epistemic Bridge
@@ -105,6 +105,7 @@ src/
     ├── global_workspace.rs       # Phase 8 Step 2A: zero-heap SpikingGlobalWorkspace 4-slot WTA (WORKSPACE_FOCUS), InternalStateSummary (INTERNAL_STATE), experimental AgentCapabilityModel (AGENT_CAPABILITY_MODEL); Phase 18 Step 2A: zero-heap GlobalWorkspaceV2 (64 slots, one-time Box<[WorkspaceItem; 64]>, 512D broadcast_state, ACh-modulated ignition threshold, temperature-0.35 softmax competition)
     ├── intrinsic_motivation.rs    # Phase 18 Step 2D: zero-heap 8-action IntrinsicMotivation utility catalog (ExtendedAction: Observe/Explore/Recall/Consolidate/SearchKnowledge/RunCommand/InvokeQwen/Wait), V(a)=V_goal+β·I−λ·R−μ·C + stable max-subtraction temperature softmax, project_to_core_evidence mapping group probability mass onto the 4 core D1/D2 evidence channels (continuous priors via basal_ganglia::select_contextual_with_motivation — Boundary 7 intact); daemon-side verdict_has_independent_evidence wireheading guard
     ├── metacognitive.rs           # Phase 8 Step 4A: zero-heap MetacognitiveMonitor composing AGENT_CAPABILITY_MODEL with fixed-bin calibration CALIBRATION_STATE (5-bin ECE + Brier EMA) and ACTION_OUTCOME_ERROR tracking; Phase 14 Step 1B: encode_binary/decode_binary codec (nested capability) feeding active metacognitive precision weighting in the daemon
+    ├── model_loader.rs            # Phase 18 Step 6A: zero-heap pure-Rust binary loaders — student_weights.bin (KWMST01 → WorldModel distilled params + sparse synapse packets), critic_weights.bin (KCRIT01 → RewardCriticHead 512→256→8), calibration_bins.bin (KCALB01 → CalibrationTable O(log 16)); FNV-1a verified, corrupt files → ModelLoadError
     ├── population_encoder.rs     # Phase 6: zero-heap 2048-bit n-gram FlyHash Sdr2048 (64 active bits) + Top-8 projection to neurons 0..62
     ├── semantic_projector.rs     # Phase 9 Step 2A: zero-heap deterministic 384D-to-Sdr2048 FlyHash-style LSH projection (EMBEDDING_DIM=384, FAN_IN=16 splitmix64 taps, stack-only WTA top-k) giving the SNN a cross-lingual semantic input channel independent of PopulationEncoder n-grams
     ├── sequence_organ.rs         # Phase 9 Step 3A: standalone zero-heap URCHIN-style SequencePredictionOrgan (128 LIF neurons, Dale-signed 102E/26I lateral matrix, 8-step settling, URCN1 binary loader, two-pass stack softmax decode; does NOT touch NeuronArena)
@@ -115,7 +116,7 @@ src/
 └── ipc/                          # Phase 4.2 (Implemented): Shared Room Unix Socket
     └── room_socket.rs            # 0600 Unix domain socket RoomServer (SOCIAL_CHANNEL=63) + insights.jsonl
 └── bin/
-    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, --checkpoint/--resume, --room, --llm-endpoint, --sandbox-readonly, --curiosity-cooldown-secs; event-driven epistemic curiosity (Faz 3B)
+    ├── kartol-daemon.rs          # Headless Regime A daemon: libc::poll, --checkpoint/--resume, --room, --llm-endpoint, --sandbox-readonly, --curiosity-cooldown-secs; event-driven epistemic curiosity (Faz 3B); Phase 18 Step 6A: --student-weights/--critic-weights/--calibration-bins wire the full cognitive loop (WorldModel PE → RewardCriticHead + CalibrationTable evidence → select_contextual_with_motivation)
     ├── kartol-gpu-worker.rs      # Isolated Regime A child worker: --probe-cuda, --checkpoint, --hold-until-signal
     └── kartol-room.rs            # Shared room client: REPL (/status, /quit), auto-reconnect, --insights, --reconnect-retries; legacy --say/--wait-ms
 ```

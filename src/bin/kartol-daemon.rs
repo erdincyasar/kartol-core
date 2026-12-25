@@ -28,6 +28,10 @@ use kartol_core::cognition::{
     SequencePredictionOrgan, SpikingGlobalWorkspace, SynapticTagRing, PopulationEncoder,
     WorkspaceBroadcast, WorkspaceChannel, WorkspaceFocus, ActionUtilityInputs,
     IntrinsicMotivation, DEFAULT_SDR_ACTIVE_BITS,
+    // Phase 18 Step 6A: full cognitive loop organs + Rust binary loaders.
+    CalibrationTable, GlobalWorkspaceV2, RewardCriticHead, SelfModel, WorldModel, WorkspaceItem,
+    WorkspaceSource, WM_ACTION_DIM, WM_EVENT_DIM, load_calibration_bins_bin,
+    load_critic_weights_bin, load_student_weights_bin,
 };
 use kartol_core::dmn::episodic_replay::{
     apply_dmn_synaptogenesis, consolidate_replay_into_rules, replay_learning_rate,
@@ -45,9 +49,13 @@ use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
 use kartol_core::pacemaker::endogenous::{EndogenousPacemaker, SEED_COUNT};
 use kartol_core::persistence::{
-    fnv1a_64, load_checkpoint_v5, save_checkpoint_v5_atomic, CognitiveStateMut,
-    CognitiveStateRef, ContinuityStateMut, ContinuityStateRef, DaemonContinuityState,
-    ExtendedCognitiveMut, ExtendedCognitiveRef, V5ChainRefs, V5ResumeTargets,
+    fnv1a_64, CognitiveStateMut, CognitiveStateRef, ContinuityStateMut, ContinuityStateRef,
+    DaemonContinuityState, ExtendedCognitiveMut, ExtendedCognitiveRef, V5ChainRefs,
+    V5ResumeTargets,
+};
+// Phase 18 Step 6A: KRTLCHK6 checkpoint I/O + Phase 18 subject bindings.
+use kartol_core::persistence::checkpoint::{
+    load_checkpoint_v6, save_checkpoint_v6_atomic, Phase18SubjectMut, Phase18SubjectRef,
 };
 use kartol_core::plasticity::btsp::BtspRule;
 use kartol_core::plasticity::stdp_three_factor::{
@@ -102,6 +110,15 @@ struct Config {
     /// When set, causally VERIFIED local action outcomes are recorded to
     /// `tools/knowledge/episodic_store.py` via a non-blocking cold-path child.
     episodic_db: Option<PathBuf>,
+    /// Phase 18 Step 6A: distilled World Model student weights (`KWMST01`).
+    /// When set, `load_student_weights_bin` restores the distilled params.
+    student_weights: Option<PathBuf>,
+    /// Phase 18 Step 6A: 16M Reward Critic head weights (`KCRIT01`); its
+    /// calibrated action values enter the evidence array only (Boundary 7).
+    critic_weights: Option<PathBuf>,
+    /// Phase 18 Step 6A: confidence calibration table (`KCALB01`) applied to
+    /// critic confidence before the core-evidence prior is computed.
+    calibration_bins: Option<PathBuf>,
 }
 
 fn parse_args() -> Config {
@@ -127,6 +144,9 @@ fn parse_args() -> Config {
         policy_path: None,
         urchin_weights: None,
         episodic_db: None,
+        student_weights: None,
+        critic_weights: None,
+        calibration_bins: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -243,6 +263,21 @@ fn parse_args() -> Config {
                     cfg.episodic_db = Some(PathBuf::from(p));
                 }
             }
+            "--student-weights" => {
+                if let Some(p) = args.next() {
+                    cfg.student_weights = Some(PathBuf::from(p));
+                }
+            }
+            "--critic-weights" => {
+                if let Some(p) = args.next() {
+                    cfg.critic_weights = Some(PathBuf::from(p));
+                }
+            }
+            "--calibration-bins" => {
+                if let Some(p) = args.next() {
+                    cfg.calibration_bins = Some(PathBuf::from(p));
+                }
+            }
             _ => {}
         }
     }
@@ -277,6 +312,9 @@ fn print_usage() {
     println!("  --policy <PATH>         policy.conf dosya yolu (varsayılan: ~/.config/kartol/policy.conf)");
     println!("  --urchin-weights <PATH> URCN1 ağırlık dosyası; verilirse bağımsız URCHIN dizi-tahmin organı yüklenir (varsayılan: kapalı)");
     println!("  --episodic-db <PATH>     Epizodik olay veritabanı (SQLite); verilirse doğrulanmış yerel eylem sonuçları soğuk-yol alt süreciyle episodic_store.py'ye kaydedilir (varsayılan: kapalı)");
+    println!("  --student-weights <PATH> KWMST01 damıtılmış WorldModel öğrenci ağırlıkları; verilirse yüklenir, bozuksa deterministik taze modelle devam edilir (varsayılan: kapalı)");
+    println!("  --critic-weights <PATH>  KCRIT01 Reward Critic head ağırlıkları; kalibre eylem değerleri yalnız kanıt dizisine girer (Sınır 7; varsayılan: kapalı)");
+    println!("  --calibration-bins <PATH> KCALB01 güven kalibrasyon tablosu; critic güveni kalibre edilirken kullanılır (varsayılan: kapalı)");
 }
 
 /// Pure predicate: the social-credit timeout timer is armed only when the
@@ -767,6 +805,15 @@ const EPISTEMIC_TRANSITION_GAIN: f32 = 0.70;
 /// Phase 18 Step 2D — gain of the IntrinsicMotivation 4-channel prior that
 /// enters the Basal Ganglia evidence as continuous scalars (Boundary 7).
 const IM_CORE_PRIOR_GAIN: f32 = 0.25;
+/// Phase 18 Step 6A — deterministic fresh seed for the World Model when no
+/// distilled student weights are supplied (zero-RNG hot loop guarantee).
+const WM_FRESH_SEED: u64 = 2026;
+/// Phase 18 Step 6A — online clipped learning rate for
+/// `WorldModel::observe_next_and_update` inside the cognitive cycle.
+const WM_ONLINE_LR: f32 = 0.01;
+/// Phase 18 Step 6A — gain of the RewardCriticHead-calibrated core prior
+/// that enters the Basal Ganglia evidence array (Boundary 7 intact).
+const CRITIC_CORE_PRIOR_GAIN: f32 = 0.20;
 
 /// Curiosity spark per freshly replayed DMN association link (capped at 4
 /// links per cognitive cycle). `0.08` replaces the old `0.04` so sustained
@@ -903,6 +950,50 @@ fn main() -> io::Result<()> {
         None => None,
     };
 
+    // Phase 18 Step 6A — Rust binary loaders for the A100-trained organs.
+    // Corrupt or missing weight files warn-and-continue (URCHIN pattern):
+    // the daemon never crashes on a bad `KCRIT01` / `KCALB01` file.
+    let critic_head: Option<RewardCriticHead> = match &cfg.critic_weights {
+        Some(path) => match load_critic_weights_bin(path) {
+            Ok(head) => {
+                eprintln!(
+                    "[kartol-daemon] RewardCriticHead loaded from {}",
+                    path.display()
+                );
+                Some(head)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[kartol-daemon] WARNING: could not load critic weights from {}: {} — continuing without critic prior",
+                    path.display(),
+                    e
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let calib_table: Option<CalibrationTable> = match &cfg.calibration_bins {
+        Some(path) => match load_calibration_bins_bin(path) {
+            Ok(table) => {
+                eprintln!(
+                    "[kartol-daemon] CalibrationTable loaded from {}",
+                    path.display()
+                );
+                Some(table)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[kartol-daemon] WARNING: could not load calibration bins from {}: {} — continuing with raw critic confidence",
+                    path.display(),
+                    e
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
     // Output sink: optional file or stdout (wrapped in BufWriter).
     let mut out: BufWriter<Box<dyn Write>> = match &cfg.log_path {
         Some(path) => BufWriter::new(Box::new(File::create(path)?)),
@@ -999,13 +1090,40 @@ fn main() -> io::Result<()> {
     let mut metacog = MetacognitiveMonitor::new();
     let mut continuity = DaemonContinuityState::default();
 
+    // Phase 18 Step 6A — cognitive loop organs. `WorldModel` (~1.4 MiB) and
+    // `SelfModel` live on the main-thread stack (8 MiB); the hot loop below
+    // only touches fixed-size stack buffers (zero heap, zero RNG).
+    let mut world_model = WorldModel::new(WM_FRESH_SEED);
+    let mut self_model = SelfModel::default();
+    let mut gw_v2 = GlobalWorkspaceV2::new();
+    if let Some(path) = &cfg.student_weights {
+        match load_student_weights_bin(path, &mut world_model, &mut slabs) {
+            Ok(()) => eprintln!(
+                "[kartol-daemon] WorldModel student weights loaded from {}",
+                path.display()
+            ),
+            Err(e) => eprintln!(
+                "[kartol-daemon] WARNING: could not load student weights from {}: {} — continuing with deterministic fresh world model",
+                path.display(),
+                e
+            ),
+        }
+    }
+    // Previous predicted next event + its prediction error, carried across
+    // cognitive cycles for the online WorldModel update.
+    let mut last_wm_pred: Option<[f32; WM_EVENT_DIM]> = None;
+    let mut last_wm_pe: f32 = 0.0;
+
     if cfg.resume {
         if let Some(ref chk_path) = cfg.checkpoint_path {
             if chk_path.exists() {
                 // Phase 16 Step 1B: v5 resume also restores generation-validated
                 // feature-chain references and detects URCHIN model drift.
+                // Phase 18 Step 6A: the KRTLCHK6 loader is fully back-compatible
+                // with KRTLCHK1..5 and additionally restores the Phase 18
+                // subject organs (WorldModel + SelfModel).
                 let mut v5_targets = V5ResumeTargets::default();
-                match load_checkpoint_v5(
+                match load_checkpoint_v6(
                     chk_path,
                     &mut arena,
                     &mut slabs,
@@ -1029,6 +1147,10 @@ fn main() -> io::Result<()> {
                         urchin: seq_organ.as_mut(),
                     },
                     &mut v5_targets,
+                    Phase18SubjectMut {
+                        world_model: &mut world_model,
+                        self_model: &mut self_model,
+                    },
                 ) {
                     Ok(saved_t_us) => {
                         t_offset_us = saved_t_us;
@@ -1780,6 +1902,16 @@ fn main() -> io::Result<()> {
                     })
                     .unwrap_or(0.0);
                 throttle = metrics.apply_to_governor(&mut governor, gpu_util);
+                // Phase 18 Step 6A — feed the SelfModel resource state from
+                // the same /proc sample. Boundary 1 intact: hardware metrics
+                // reach the governor and the SelfModel only; `bus.serotonin`
+                // is never touched here.
+                self_model.sync_resources(
+                    metrics.cpu_util,
+                    metrics.ram_util,
+                    throttle,
+                    llm_worker.is_some() && governor.state != SafetyMachine::Braked,
+                );
             }
             if let Some(ref nvml) = nvml_obs {
                 if let Some(gm) = nvml.sample() {
@@ -2192,6 +2324,39 @@ fn main() -> io::Result<()> {
             let ws_focus = workspace.compete_and_broadcast();
             last_ws_focus = ws_focus;
 
+            // Phase 18 Step 6A — GlobalWorkspaceV2 ↔ WorldModel coupling.
+            // The V2 broadcast (512D) is folded to a 256D event vector; the
+            // WorldModel then (a) updates online on the previous prediction
+            // and routes the prediction error ONLY through
+            // `route_prediction_error` (ACh/NE — Boundary 1: serotonin is
+            // never touched), and (b) predicts the next event for the
+            // following cycle. Zero heap: fixed-size stack buffers only.
+            let mut wm_event = [0.0f32; WM_EVENT_DIM];
+            for i in 0..WM_EVENT_DIM {
+                wm_event[i] = 0.5
+                    * (gw_v2.broadcast_state[2 * i] + gw_v2.broadcast_state[2 * i + 1]);
+            }
+            if last_wm_pred.is_some() {
+                let err = world_model.observe_next_and_update(&wm_event, WM_ONLINE_LR);
+                last_wm_pe = err.mse.sqrt();
+                bus.route_prediction_error(last_wm_pe);
+            }
+            let gw_item = WorkspaceItem {
+                active: true,
+                source: WorkspaceSource::Internal,
+                salience: (ws_focus.salience + 0.5 * last_wm_pe).clamp(0.0, 2.0),
+                novelty: last_wm_pe.min(1.0),
+                prediction_error: last_wm_pe,
+                confidence: (1.0 - last_wm_pe).clamp(0.0, 1.0),
+                timestamp_us: now_us,
+                features: gw_v2.broadcast_state,
+            };
+            let _ = gw_v2.submit_item(gw_item);
+            let _ = gw_v2.compete_and_broadcast(bus.acetylcholine);
+            let mut wm_action = [0.0f32; WM_ACTION_DIM];
+            wm_action[(last_action as usize) % WM_ACTION_DIM] = 0.5;
+            last_wm_pred = Some(world_model.step_and_predict(&wm_event, &wm_action));
+
             // Phase 16 Step 2A: closed-loop WorkspaceBroadcast. Tick the
             // existing broadcast's TTL first, then refresh it from the fresh
             // WTA focus whenever a channel ignited. The feature pointer is
@@ -2395,11 +2560,16 @@ fn main() -> io::Result<()> {
             // channels as a continuous prior. Boundary 7 intact: the prior
             // only enters the evidence array; `select_contextual` remains the
             // sole action selector. A braked governor deterministically raises
-            // the risk/cost of RunCommand / InvokeQwen.
+            // the risk/cost of RunCommand / InvokeQwen. Phase 18 Step 6A
+            // extends the restriction from Braked-only to Braked + Warning and
+            // also raises the SearchKnowledge (reranker.py cold path) risk and
+            // cost. Boundary 1 intact: this is daemon-side utility shaping
+            // only; the governor never touches `bus.serotonin`.
             let im = IntrinsicMotivation::default();
-            let governor_braked = governor.state == SafetyMachine::Braked;
-            let summon_risk = if governor_braked { 0.95 } else { 0.25 };
-            let summon_cost = if governor_braked { 0.90 } else { 0.35 };
+            let governor_restricted =
+                matches!(governor.state, SafetyMachine::Braked | SafetyMachine::Warning);
+            let summon_risk = if governor_restricted { 0.95 } else { 0.25 };
+            let summon_cost = if governor_restricted { 0.90 } else { 0.35 };
             let utility_inputs = ActionUtilityInputs {
                 v_goal: [
                     0.30 + 0.40 * over_tension.min(1.0),         // Observe
@@ -2412,17 +2582,67 @@ fn main() -> io::Result<()> {
                     0.20 + 0.30 * (1.0 - bus.dopamine).min(1.0), // Wait
                 ],
                 info_gain: [0.5, 0.6, 0.3, 0.4, 0.5, 0.2, 0.3, 0.1],
-                risk: [0.0, 0.05, 0.0, 0.0, 0.05, summon_risk, summon_risk, 0.0],
-                cost: [0.0, 0.10, 0.05, 0.10, 0.05, summon_cost, summon_cost, 0.0],
+                // Phase 18 Step 6A: index 4 = SearchKnowledge (reranker.py
+                // cold path) is restricted together with RunCommand /
+                // InvokeQwen whenever the governor is Braked or Warning.
+                risk: [
+                    0.0,
+                    0.05,
+                    0.0,
+                    0.0,
+                    if governor_restricted { 0.60 } else { 0.05 },
+                    summon_risk,
+                    summon_risk,
+                    0.0,
+                ],
+                cost: [
+                    0.0,
+                    0.10,
+                    0.05,
+                    0.10,
+                    if governor_restricted { 0.55 } else { 0.05 },
+                    summon_cost,
+                    summon_cost,
+                    0.0,
+                ],
             };
             let (im_values, im_probs) = im.evaluate(&utility_inputs);
             let im_core = IntrinsicMotivation::project_to_core_evidence(&im_probs, &im_values);
-            let evidence = combine_bg_evidence(
-                base_evidence,
-                efe.policy_prior,
-                has_human_msg,
-                summon_gate_open,
-            );
+            // Phase 18 Step 6A — RewardCriticHead calibrated core prior. The
+            // critic reads the WorldModel latent state (512D), maps its raw
+            // action values to confidence, calibrates them through the
+            // KCALB01 table, and contributes a signed delta to the four core
+            // evidence channels. Boundary 7 intact: the prior only enters the
+            // evidence array; `select_contextual` remains the sole selector.
+            let mut critic_core = [0.0f32; 4];
+            if let Some(ref head) = critic_head {
+                let values = head.predict_action_values(world_model.latent_state());
+                let raw = [
+                    values[0],
+                    values[1],
+                    values[2],
+                    0.5 * (values[5] + values[6]),
+                ];
+                for i in 0..4 {
+                    let conf = ((raw[i] + 1.0) * 0.5).clamp(0.0, 1.0);
+                    let calibrated = calib_table.as_ref().map_or(conf, |t| t.calibrate(conf));
+                    critic_core[i] = calibrated - conf;
+                }
+            }
+            let evidence = {
+                let mut ev = combine_bg_evidence(
+                    base_evidence,
+                    efe.policy_prior,
+                    has_human_msg,
+                    summon_gate_open,
+                );
+                if critic_head.is_some() {
+                    for i in 0..4 {
+                        ev[i] = (ev[i] + CRITIC_CORE_PRIOR_GAIN * critic_core[i]).max(0.0);
+                    }
+                }
+                ev
+            };
             burst_evidence *= 0.88;
             last_action = action_sel.select_contextual_with_motivation(
                 last_ctx_features,
@@ -2800,7 +3020,7 @@ fn main() -> io::Result<()> {
                 continuity.epistemic_bootstrapped = epistemic_bootstrapped;
                 continuity.last_endogenous_summon_us = last_endogenous_summon_us;
                 continuity.curiosity_evidence = curiosity_evidence;
-                if let Err(e) = save_checkpoint_v5_atomic(
+                if let Err(e) = save_checkpoint_v6_atomic(
                     chk_path,
                     now_us,
                     &arena,
@@ -2828,6 +3048,11 @@ fn main() -> io::Result<()> {
                     // live generations so a resume can validate it.
                     last_promoted_feat.map(|id| (id, chunker.generation_of(id))),
                     prev2_promoted_feat.map(|id| (id, chunker.generation_of(id))),
+                    // Phase 18 Step 6A: persist the Phase 18 subject organs.
+                    Phase18SubjectRef {
+                        world_model: &world_model,
+                        self_model: &self_model,
+                    },
                 ) {
                     eprintln!("warn: periodic checkpoint save failed: {}", e);
                 }
@@ -2854,7 +3079,7 @@ fn main() -> io::Result<()> {
         continuity.epistemic_bootstrapped = epistemic_bootstrapped;
         continuity.last_endogenous_summon_us = last_endogenous_summon_us;
         continuity.curiosity_evidence = curiosity_evidence;
-        save_checkpoint_v5_atomic(
+        save_checkpoint_v6_atomic(
             chk_path,
             final_t_us,
             &arena,
@@ -2882,6 +3107,11 @@ fn main() -> io::Result<()> {
             // generations so a resume can validate it.
             last_promoted_feat.map(|id| (id, chunker.generation_of(id))),
             prev2_promoted_feat.map(|id| (id, chunker.generation_of(id))),
+            // Phase 18 Step 6A: persist the Phase 18 subject organs.
+            Phase18SubjectRef {
+                world_model: &world_model,
+                self_model: &self_model,
+            },
         )
         .map_err(io::Error::other)?;
         // Phase 16 Step 2B: bounded-ack final sidecar save so the last

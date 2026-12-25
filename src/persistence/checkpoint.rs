@@ -25,6 +25,8 @@ use crate::cognition::epistemic_bridge::{FeatureChunker, RuleTable, SynapticTagR
 use crate::cognition::epistemic_prediction::EpistemicPredictionEngine;
 use crate::cognition::sequence_organ::{SequencePredictionOrgan, URCHIN_NEURONS_V2};
 use crate::cognition::metacognitive::MetacognitiveMonitor;
+use crate::cognition::self_model::SelfModel;
+use crate::cognition::world_model::WorldModel;
 use crate::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace, TRACE_NODES};
 use crate::modulator::NeuromodulatorBus;
 use crate::plasticity::stdp_three_factor::AstrocyteGate;
@@ -43,6 +45,14 @@ pub const CHECKPOINT_VERSION_V4: u32 = 4;
 /// references, and the URCHIN model fingerprint.
 pub const CHECKPOINT_MAGIC_V5: [u8; 8] = *b"KRTLCHK5";
 pub const CHECKPOINT_VERSION_V5: u32 = 5;
+/// Phase 18 Step 6A — v6 adds the Phase 18 subject state after the v5
+/// integrity extension block: a `u64 wm_len` length prefix, the WorldModel
+/// binary, a `u64 sm_len` length prefix, and the SelfModel binary. The v6
+/// payload is a strict superset of the v5 payload, so every v1..v5 loader
+/// keeps reading v6 files back-compatibly; conversely, v1..v5 files leave
+/// WorldModel/SelfModel at fresh defaults.
+pub const CHECKPOINT_MAGIC_V6: [u8; 8] = *b"KRTLCHK6";
+pub const CHECKPOINT_VERSION_V6: u32 = 6;
 
 /// FeatureChunker generation counter: one `u16` per feature slot.
 pub const V5_EXT_GENERATION_BYTES: usize = MAX_FEATURES * 2;
@@ -222,6 +232,21 @@ pub struct ContinuityStateMut<'a> {
     pub ext: ExtendedCognitiveMut<'a>,
     pub continuity: &'a mut DaemonContinuityState,
     pub urchin: Option<&'a mut SequencePredictionOrgan>,
+}
+
+/// Phase 18 Step 6A — borrowed view of the Phase 18 subject state serialized
+/// by `KRTLCHK6`: the distilled student `WorldModel` and the runtime
+/// `SelfModel`.
+pub struct Phase18SubjectRef<'a> {
+    pub world_model: &'a WorldModel,
+    pub self_model: &'a SelfModel,
+}
+
+/// Mutably borrowable view of the Phase 18 subject state restored by
+/// [`load_checkpoint_v6`].
+pub struct Phase18SubjectMut<'a> {
+    pub world_model: &'a mut WorldModel,
+    pub self_model: &'a mut SelfModel,
 }
 
 /// Errors returned by [`load_checkpoint`].
@@ -448,6 +473,41 @@ pub fn save_checkpoint_v5_atomic(
     last_promoted_feat: Option<(u16, u16)>,
     prev2_promoted_feat: Option<(u16, u16)>,
 ) -> Result<(), CheckpointError> {
+    let payload = build_v5_payload(
+        t_us,
+        arena,
+        slabs,
+        bus,
+        dmn,
+        state,
+        last_promoted_feat,
+        prev2_promoted_feat,
+    );
+    write_file_atomic(
+        path,
+        CHECKPOINT_MAGIC_V5,
+        CHECKPOINT_VERSION_V5,
+        t_us,
+        &payload,
+    )?;
+    Ok(())
+}
+
+/// Phase 18 Step 6A — build the complete `KRTLCHK5` payload (core + six
+/// cognitive structures + self-model extensions + continuity + URCHIN tag +
+/// fixed v5 integrity extension block). Shared by
+/// [`save_checkpoint_v5_atomic`] and [`save_checkpoint_v6_atomic`].
+#[allow(clippy::too_many_arguments)]
+fn build_v5_payload(
+    t_us: u64,
+    arena: &NeuronArena,
+    slabs: &SynapseSlabAllocator,
+    bus: &NeuromodulatorBus,
+    dmn: &EpisodicBuffer,
+    state: ContinuityStateRef<'_>,
+    last_promoted_feat: Option<(u16, u16)>,
+    prev2_promoted_feat: Option<(u16, u16)>,
+) -> Vec<u8> {
     let mut payload = Vec::with_capacity(4 * 1024 * 1024);
     write_core_payload(
         &CheckpointState {
@@ -515,11 +575,52 @@ pub fn save_checkpoint_v5_atomic(
         state.urchin.map(|u| u.model_fingerprint()).unwrap_or(0),
     );
     debug_assert_eq!(payload.len() - ext_start, V5_EXT_BYTES);
+    payload
+}
 
+/// Save core + cognitive + self-model + continuity + v5 integrity extension
+/// and the Phase 18 subject state (`KRTLCHK6`) atomically. Phase 18 Step 6A
+/// appends a `u64 wm_len` prefix, the WorldModel binary, a `u64 sm_len`
+/// prefix, and the SelfModel binary after the fixed v5 extension block; the
+/// v6 payload is a strict superset of the v5 payload, so every legacy loader
+/// keeps reading v6 files by validating the checksum and decoding only the
+/// prefix it understands.
+#[allow(clippy::too_many_arguments)]
+pub fn save_checkpoint_v6_atomic(
+    path: &Path,
+    t_us: u64,
+    arena: &NeuronArena,
+    slabs: &SynapseSlabAllocator,
+    bus: &NeuromodulatorBus,
+    dmn: &EpisodicBuffer,
+    state: ContinuityStateRef<'_>,
+    last_promoted_feat: Option<(u16, u16)>,
+    prev2_promoted_feat: Option<(u16, u16)>,
+    subject: Phase18SubjectRef<'_>,
+) -> Result<(), CheckpointError> {
+    let mut payload = build_v5_payload(
+        t_us,
+        arena,
+        slabs,
+        bus,
+        dmn,
+        state,
+        last_promoted_feat,
+        prev2_promoted_feat,
+    );
+    // Phase 18 Step 6A subject tail: length-prefixed WorldModel binary
+    // followed by length-prefixed SelfModel binary.
+    let wm_bytes = subject.world_model.encode_binary();
+    write_u64(&mut payload, wm_bytes.len() as u64);
+    payload.extend_from_slice(&wm_bytes);
+    let mut sm_bytes = Vec::new();
+    subject.self_model.encode_binary(&mut sm_bytes);
+    write_u64(&mut payload, sm_bytes.len() as u64);
+    payload.extend_from_slice(&sm_bytes);
     write_file_atomic(
         path,
-        CHECKPOINT_MAGIC_V5,
-        CHECKPOINT_VERSION_V5,
+        CHECKPOINT_MAGIC_V6,
+        CHECKPOINT_VERSION_V6,
         t_us,
         &payload,
     )?;
@@ -650,7 +751,7 @@ pub fn load_checkpoint_v2(
     cog: CognitiveStateMut<'_>,
 ) -> Result<u64, CheckpointError> {
     let data = fs::read(path)?;
-    load_v2_payload(&data, arena, slabs, bus, dmn, cog, None, None, None)
+    load_v2_payload(&data, arena, slabs, bus, dmn, cog, None, None, None, None)
 }
 
 /// Validate and restore a v3 (`KRTLCHK3`) checkpoint into pre-allocated core
@@ -673,6 +774,7 @@ pub fn load_checkpoint_v3(
         dmn,
         ext.cog,
         Some((ext.metacog, ext.astro, ext.epistemic_engine)),
+        None,
         None,
         None,
     )
@@ -701,6 +803,7 @@ pub fn load_checkpoint_v4(
             state.ext.epistemic_engine,
         )),
         Some((state.continuity, state.urchin)),
+        None,
         None,
     )
 }
@@ -739,10 +842,46 @@ pub fn load_checkpoint_v5(
         )),
         Some((state.continuity, state.urchin)),
         Some(targets),
+        None,
     )
 }
 
-/// Shared v1/v2/v3/v4/v5 load path.
+/// Validate and restore a v6 (`KRTLCHK6`) checkpoint (or any legacy
+/// v1/v2/v3/v4/v5 file). Beyond the full v5 restore, a v6 file also decodes
+/// the Phase 18 subject tail (WorldModel + SelfModel binaries) into
+/// `phase18`; legacy files leave both subjects untouched at their fresh
+/// defaults.
+#[allow(clippy::too_many_arguments)]
+pub fn load_checkpoint_v6(
+    path: &Path,
+    arena: &mut NeuronArena,
+    slabs: &mut SynapseSlabAllocator,
+    bus: &mut NeuromodulatorBus,
+    dmn: &mut EpisodicBuffer,
+    state: ContinuityStateMut<'_>,
+    targets: &mut V5ResumeTargets,
+    phase18: Phase18SubjectMut<'_>,
+) -> Result<u64, CheckpointError> {
+    let data = fs::read(path)?;
+    load_v2_payload(
+        &data,
+        arena,
+        slabs,
+        bus,
+        dmn,
+        state.ext.cog,
+        Some((
+            state.ext.metacog,
+            state.ext.astro,
+            state.ext.epistemic_engine,
+        )),
+        Some((state.continuity, state.urchin)),
+        Some(targets),
+        Some(phase18),
+    )
+}
+
+/// Shared v1/v2/v3/v4/v5/v6 load path.
 #[allow(clippy::too_many_arguments)]
 fn load_v2_payload(
     data: &[u8],
@@ -761,6 +900,7 @@ fn load_v2_payload(
         Option<&mut SequencePredictionOrgan>,
     )>,
     v5_ext: Option<&mut V5ResumeTargets>,
+    phase18_ext: Option<Phase18SubjectMut<'_>>,
 ) -> Result<u64, CheckpointError> {
     if data.len() < HEADER_SIZE {
         return Err(CheckpointError::Truncated);
@@ -779,13 +919,19 @@ fn load_v2_payload(
         && magic != CHECKPOINT_MAGIC_V3
         && magic != CHECKPOINT_MAGIC_V4
         && magic != CHECKPOINT_MAGIC_V5
+        && magic != CHECKPOINT_MAGIC_V6
     {
         return Err(CheckpointError::InvalidMagic);
     }
-    let is_v5 = magic == CHECKPOINT_MAGIC_V5;
+    // Phase 18 Step 6A: v6 is a strict superset of v5, so every v5 branch
+    // (extension validation, trailing-bytes exemption) also applies to v6.
+    let is_v6 = magic == CHECKPOINT_MAGIC_V6;
+    let is_v5 = magic == CHECKPOINT_MAGIC_V5 || is_v6;
     let is_v4 = magic == CHECKPOINT_MAGIC_V4 || is_v5;
     let is_v3_or_v4 = magic == CHECKPOINT_MAGIC_V3 || is_v4;
-    let (exp_magic, exp_version) = if is_v5 {
+    let (exp_magic, exp_version) = if is_v6 {
+        (CHECKPOINT_MAGIC_V6, CHECKPOINT_VERSION_V6)
+    } else if magic == CHECKPOINT_MAGIC_V5 {
         (CHECKPOINT_MAGIC_V5, CHECKPOINT_VERSION_V5)
     } else if magic == CHECKPOINT_MAGIC_V4 {
         (CHECKPOINT_MAGIC_V4, CHECKPOINT_VERSION_V4)
@@ -915,10 +1061,17 @@ fn load_v2_payload(
     // (even for legacy v2/v3/v4 loaders) and decode into a local temporary
     // BEFORE committing any target struct so errors leave caller state untouched.
     let mut v5_dec: Option<V5ResumeTargets> = None;
+    let mut phase18_bytes: Option<&[u8]> = None;
     if is_v5 {
-        let ext = &cog_bytes[cur..];
-        if ext.len() != V5_EXT_BYTES {
+        let ext_all = &cog_bytes[cur..];
+        if ext_all.len() < V5_EXT_BYTES {
             return Err(CheckpointError::Truncated);
+        }
+        let ext = &ext_all[..V5_EXT_BYTES];
+        // Phase 18 Step 6A: v6 files carry the subject tail after the fixed
+        // v5 extension block.
+        if is_v6 {
+            phase18_bytes = Some(&ext_all[V5_EXT_BYTES..]);
         }
         if v5_ext.is_some() {
             let mut decoded = V5ResumeTargets::default();
@@ -979,6 +1132,43 @@ fn load_v2_payload(
         }
     }
 
+    // Phase 18 Step 6A: decode the v6 subject tail (u64 wm_len + WorldModel
+    // binary + u64 sm_len + SelfModel binary) into temporaries; commit only
+    // after all decodes succeed so errors leave caller state untouched.
+    let mut wm_dec = None;
+    let mut sm_dec = None;
+    if let Some(bytes) = phase18_bytes {
+        if bytes.len() < 8 {
+            return Err(CheckpointError::Truncated);
+        }
+        let wm_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        if 8 + wm_len > bytes.len() {
+            return Err(CheckpointError::Truncated);
+        }
+        wm_dec = Some(
+            WorldModel::decode_binary(&bytes[8..8 + wm_len])
+                .map_err(|_| CheckpointError::Truncated)?,
+        );
+        let mut sm_len_off = 8 + wm_len;
+        if sm_len_off + 8 > bytes.len() {
+            return Err(CheckpointError::Truncated);
+        }
+        let sm_len =
+            u64::from_le_bytes(bytes[sm_len_off..sm_len_off + 8].try_into().unwrap()) as usize;
+        sm_len_off += 8;
+        if sm_len_off + sm_len > bytes.len() {
+            return Err(CheckpointError::Truncated);
+        }
+        let mut sm_cur = sm_len_off;
+        sm_dec = Some(
+            SelfModel::decode_binary(bytes, &mut sm_cur)
+                .map_err(|_| CheckpointError::Truncated)?,
+        );
+        if sm_cur != sm_len_off + sm_len {
+            return Err(CheckpointError::Truncated);
+        }
+    }
+
     // Everything decoded cleanly: restore the core, then commit cognitive state.
     let mut core_cur = Cursor::new(&payload[..core_len]);
     load_core_payload(&mut core_cur, arena, slabs, bus, dmn)?;
@@ -1027,6 +1217,10 @@ fn load_v2_payload(
     }
     if let (Some(targets), Some(decoded)) = (v5_ext, v5_dec) {
         *targets = decoded;
+    }
+    if let (Some(subject), Some(wm), Some(sm)) = (phase18_ext, wm_dec, sm_dec) {
+        *subject.world_model = wm;
+        *subject.self_model = sm;
     }
     Ok(t_us)
 }
@@ -2281,6 +2475,273 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&path_stale);
         let _ = fs::remove_file(&p_v2);
+    }
+
+    /// Phase 18 Step 6A: KRTLCHK6 is a strict superset of KRTLCHK5 — it
+    /// round-trips the WorldModel latent state and SelfModel resource state
+    /// bit-exactly, a legacy v5 file leaves the Phase 18 subjects at fresh
+    /// defaults, and the v5 loader still accepts a v6 file.
+    #[test]
+    fn krtlchk6_roundtrips_world_and_self_model_and_reads_v5() {
+        // WorldModel is ~1.4 MB on the stack and this scenario holds two at
+        // once plus several fresh cognitive states; run on a large-stack
+        // thread so the default test-thread stack cannot overflow.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(krtlchk6_roundtrip_impl)
+            .expect("spawn krtlchk6 thread")
+            .join()
+            .expect("join krtlchk6 thread");
+    }
+
+    fn krtlchk6_roundtrip_impl() {
+        use crate::cognition::self_model::SelfModel;
+        use crate::cognition::world_model::WorldModel;
+
+        macro_rules! fresh_state {
+            () => {
+                (
+                    NeuronArena::new(512),
+                    SynapseSlabAllocator::new(16_384),
+                    NeuromodulatorBus::default(),
+                    EpisodicBuffer::new(EpisodicTrace::new(0, 0.0)),
+                    ContingencyTracker::new(),
+                    SensoryLexicon::new(),
+                    FeatureChunker::new(),
+                    RuleTable::new(),
+                    SynapticTagRing::new(),
+                    ActionSelection::default(),
+                    MetacognitiveMonitor::new(),
+                    AstrocyteGate::new(),
+                    EpistemicPredictionEngine::new(0),
+                    DaemonContinuityState::default(),
+                )
+            };
+        }
+
+        let arena = NeuronArena::new(512);
+        let slabs = SynapseSlabAllocator::new(16_384);
+        let bus = NeuromodulatorBus::default();
+        let dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let contingency = ContingencyTracker::new();
+        let lexicon = SensoryLexicon::new();
+        let chunker = FeatureChunker::new();
+        let rules = RuleTable::new();
+        let tags = SynapticTagRing::new();
+        let action_selection = ActionSelection::default();
+        let metacog = MetacognitiveMonitor::new();
+        let astro = AstrocyteGate::new();
+        let epistemic = EpistemicPredictionEngine::new(0);
+
+        // Drive the source WorldModel so the encode/decode path exercises
+        // non-default weights, then snapshot the latent state for parity.
+        let mut wm_src = WorldModel::new(0x5EED);
+        let obs = [0.25f32; 256];
+        let act = [-0.5f32; 64];
+        let _pred = wm_src.step_and_predict(&obs, &act);
+        let _ = wm_src.observe_next_and_update(&obs, 0.01);
+        let wm_latent_src = *wm_src.latent_state();
+
+        let mut sm_src = SelfModel::default();
+        sm_src.sync_resources(0.42, 0.63, 0.25, true);
+
+        let t_us = 70_000_000u64;
+        let path = std::env::temp_dir().join("krtlchk6_roundtrip.chk");
+        save_checkpoint_v6_atomic(
+            &path,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_selection,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &DaemonContinuityState::default(),
+                urchin: None,
+            },
+            None,
+            None,
+            Phase18SubjectRef {
+                world_model: &wm_src,
+                self_model: &sm_src,
+            },
+        )
+        .expect("save v6");
+
+        // Header must carry the v6 magic.
+        let head = fs::read(&path).expect("read v6 file");
+        assert_eq!(&head[0..8], b"KRTLCHK6");
+
+        // --- v6 round-trip: WorldModel + SelfModel restored bit-exactly. ---
+        let (mut arena2, mut slabs2, mut bus2, mut dmn2, mut c2, mut l2, mut ch2, mut r2, mut t2, mut a2, mut m2, mut as2, mut ep2, mut cont2) =
+            fresh_state!();
+        let mut wm2 = WorldModel::new(0xBAD);
+        let mut sm2 = SelfModel::default();
+        let mut targets = V5ResumeTargets::default();
+        let loaded_t = load_checkpoint_v6(
+            &path,
+            &mut arena2,
+            &mut slabs2,
+            &mut bus2,
+            &mut dmn2,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c2,
+                        lexicon: &mut l2,
+                        chunker: &mut ch2,
+                        rules: &mut r2,
+                        tags: &mut t2,
+                        action_selection: &mut a2,
+                    },
+                    metacog: &mut m2,
+                    astro: &mut as2,
+                    epistemic_engine: &mut ep2,
+                },
+                continuity: &mut cont2,
+                urchin: None,
+            },
+            &mut targets,
+            Phase18SubjectMut {
+                world_model: &mut wm2,
+                self_model: &mut sm2,
+            },
+        )
+        .expect("load v6");
+        assert_eq!(loaded_t, t_us);
+        for (got, want) in wm2.latent_state().iter().zip(wm_latent_src.iter()) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+        assert_eq!(sm2.resources.cpu_load.to_bits(), 0.42f32.to_bits());
+        assert_eq!(sm2.resources.ram_load.to_bits(), 0.63f32.to_bits());
+        assert_eq!(
+            sm2.resources.metabolic_throttle.to_bits(),
+            0.25f32.to_bits()
+        );
+        assert!(sm2.resources.qwen_available);
+
+        // --- Legacy v5 file: Phase 18 subjects stay at fresh defaults. ---
+        let path_v5 = std::env::temp_dir().join("krtlchk6_legacy_v5.chk");
+        save_checkpoint_v5_atomic(
+            &path_v5,
+            t_us,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_selection,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &DaemonContinuityState::default(),
+                urchin: None,
+            },
+            None,
+            None,
+        )
+        .expect("save v5");
+        let (mut arena3, mut slabs3, mut bus3, mut dmn3, mut c3, mut l3, mut ch3, mut r3, mut t3, mut a3, mut m3, mut as3, mut ep3, mut cont3) =
+            fresh_state!();
+        let mut wm3 = WorldModel::new(0xBAD);
+        let sentinel_latent = *wm3.latent_state();
+        let mut sm3 = SelfModel::default();
+        sm3.sync_resources(0.99, 0.0, 0.0, false);
+        let mut targets3 = V5ResumeTargets::default();
+        let loaded_t3 = load_checkpoint_v6(
+            &path_v5,
+            &mut arena3,
+            &mut slabs3,
+            &mut bus3,
+            &mut dmn3,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c3,
+                        lexicon: &mut l3,
+                        chunker: &mut ch3,
+                        rules: &mut r3,
+                        tags: &mut t3,
+                        action_selection: &mut a3,
+                    },
+                    metacog: &mut m3,
+                    astro: &mut as3,
+                    epistemic_engine: &mut ep3,
+                },
+                continuity: &mut cont3,
+                urchin: None,
+            },
+            &mut targets3,
+            Phase18SubjectMut {
+                world_model: &mut wm3,
+                self_model: &mut sm3,
+            },
+        )
+        .expect("v6 loader must accept v5");
+        assert_eq!(loaded_t3, t_us);
+        for (got, want) in wm3.latent_state().iter().zip(sentinel_latent.iter()) {
+            assert_eq!(got.to_bits(), want.to_bits(), "v5 load must not touch WorldModel");
+        }
+        assert_eq!(sm3.resources.cpu_load.to_bits(), 0.99f32.to_bits());
+        assert!(!sm3.resources.qwen_available);
+        assert_eq!(targets3.last_promoted_feat, None);
+        assert_eq!(targets3.prev2_promoted_feat, None);
+
+        // --- Back-compat: the v5 loader must still accept a v6 file. ---
+        let (mut arena4, mut slabs4, mut bus4, mut dmn4, mut c4, mut l4, mut ch4, mut r4, mut t4, mut a4, mut m4, mut as4, mut ep4, mut cont4) =
+            fresh_state!();
+        let mut targets4 = V5ResumeTargets::default();
+        let loaded_t4 = load_checkpoint_v5(
+            &path,
+            &mut arena4,
+            &mut slabs4,
+            &mut bus4,
+            &mut dmn4,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut c4,
+                        lexicon: &mut l4,
+                        chunker: &mut ch4,
+                        rules: &mut r4,
+                        tags: &mut t4,
+                        action_selection: &mut a4,
+                    },
+                    metacog: &mut m4,
+                    astro: &mut as4,
+                    epistemic_engine: &mut ep4,
+                },
+                continuity: &mut cont4,
+                urchin: None,
+            },
+            &mut targets4,
+        )
+        .expect("v5 loader must accept v6");
+        assert_eq!(loaded_t4, t_us);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path_v5);
     }
 
     /// Phase 17 Step 3B: KRTLCHK5 round-trips a 256-neuron URCN2 organ's

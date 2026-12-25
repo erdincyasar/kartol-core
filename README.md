@@ -97,7 +97,7 @@ flowchart LR
     COG["Inside-Out Cognition (Phase 4)<br/>ContingencyTracker (Self/Obj/Social)<br/>SensoryLexicon | FeatureChunker | RuleTable | STC"] <--> BG
     COG <--> ARENA
 
-    CHK["Atomic Persistence (KRTLCHK1..5)<br/>Core + Cognitive + Self-Model + Continuity + Integrity<br/>FNV-1a + .tmp + sync_all + rename"] <--> ARENA
+    CHK["Atomic Persistence (KRTLCHK1..6)<br/>Core + Cognitive + Self-Model + Continuity + Integrity + Phase 18 Subject<br/>FNV-1a + .tmp + sync_all + rename"] <--> ARENA
     CHK <--> COG
 
     GOV["HardwareGovernor (SafetyMachine)<br/>CPU / RAM / GPU -> metabolic_throttle<br/>(Independent of 5-HT, highest priority)"] -.-> ARENA

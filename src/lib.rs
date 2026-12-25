@@ -68,6 +68,8 @@ pub use cognition::{
     CapabilityState, GoalState, ResourceState, SelfModel, UncertaintyState, CAPABILITY_SLOTS,
     GOAL_SLOTS,
     ActionUtilityInputs, ExtendedAction, IntrinsicMotivation, N_CORE_EVIDENCE, N_EXTENDED_ACTIONS,
+    CalibrationTable, ModelLoadError, RewardCriticHead, load_calibration_bins_bin,
+    load_critic_weights_bin, load_student_weights_bin,
 };
 pub use bridge::{
     HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,

@@ -4,6 +4,7 @@ pub mod epistemic_bridge;
 pub mod epistemic_prediction;
 pub mod global_workspace;
 pub mod metacognitive;
+pub mod model_loader;
 pub mod population_encoder;
 pub mod sequence_organ;
 pub mod self_model;
@@ -30,6 +31,10 @@ pub use global_workspace::{
     GW_CAPACITY, GW_FEATURES,
 };
 pub use metacognitive::{CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS};
+pub use model_loader::{
+    load_calibration_bins_bin, load_critic_weights_bin, load_student_weights_bin, CalibrationTable,
+    ModelLoadError, RewardCriticHead,
+};
 pub use population_encoder::{
     PopulationEncoder, Sdr2048, DEFAULT_SDR_ACTIVE_BITS, SDR_BITS, TOP_K_SPIKES,
 };
