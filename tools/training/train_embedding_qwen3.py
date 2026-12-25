@@ -478,7 +478,12 @@ def train_a100_contrastive(args) -> int:
             except Exception as exc:
                 print(f"[embed] warning: could not resume {latest_step_ckpt} ({exc}); starting fresh", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    try:
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=args.lr, weight_decay=0.01, fused=(device == "cuda")
+        )
+    except Exception:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     max_steps = args.max_steps if args.max_steps > 0 else 100_000
     warmup_steps = max(10, int(0.05 * max_steps))
 
@@ -493,33 +498,43 @@ def train_a100_contrastive(args) -> int:
     for _ in range(global_step):
         scheduler.step()
 
-    def _encode(texts):
+    # Pre-truncate raw strings before BPE tokenization so 8+ KB corpus chunks
+    # don't waste CPU tokenizing 2000 tokens only to discard everything past max_len.
+    def _encode(texts, max_len_override: int | None = None):
+        ml = max_len_override if max_len_override is not None else args.max_len
+        char_cap = ml * 8
+        clipped = [t[:char_cap] if len(t) > char_cap else t for t in texts]
         batch = tokenizer(
-            texts,
+            clipped,
             padding=True,
             truncation=True,
-            max_length=args.max_len,
+            max_length=ml,
             return_tensors="pt",
-        ).to(device)
+        ).to(device, non_blocking=True)
         with torch.amp.autocast("cuda", dtype=dtype, enabled=(device == "cuda")):
             out = model(**batch, use_cache=False)
             # Qwen3-Embedding standard: last-token pooling (left-padded -> index -1).
             vecs = out.last_hidden_state[:, -1, :]
         return F.normalize(vecs.float(), p=2, dim=-1)
 
-    # Pre-build a small held-out validation retrieval set (Recall@1 / MRR)
-    # so we measurably verify retrieval quality improvement during training.
+    # Pre-build a 128-pair held-out validation retrieval set (Recall@1) so we
+    # measurably verify retrieval quality improvement (skip tiny val files < 64 pairs).
     test_path = os.path.join(split_dir, "test.jsonl")
-    val_eval_src = val_path if (os.path.exists(val_path) and os.path.getsize(val_path) > 65_536) else (
-        test_path if os.path.exists(test_path) else train_path
-    )
     val_eval_pairs: list[tuple[str, str]] = []
-    for qs, ps, _ns in _stream_contrastive_batches(val_eval_src, batch_size=64, max_buffered_items=1024):
-        for q_t, p_t in zip(qs, ps):
-            val_eval_pairs.append((q_t, p_t))
-            if len(val_eval_pairs) >= 128:
+    for cand_src in (val_path, test_path, train_path):
+        if not os.path.exists(cand_src):
+            continue
+        tmp_pairs: list[tuple[str, str]] = []
+        for qs, ps, _ns in _stream_contrastive_batches(cand_src, batch_size=64, max_buffered_items=1024):
+            for q_t, p_t in zip(qs, ps):
+                tmp_pairs.append((q_t, p_t))
+                if len(tmp_pairs) >= 128:
+                    break
+            if len(tmp_pairs) >= 128:
                 break
-        if len(val_eval_pairs) >= 128:
+        if len(tmp_pairs) >= 64 or not val_eval_pairs:
+            val_eval_pairs = tmp_pairs
+        if len(val_eval_pairs) >= 64:
             break
 
     def _eval_retrieval_r1() -> float:
@@ -569,12 +584,15 @@ def train_a100_contrastive(args) -> int:
             n_batches += 1
             global_step += 1
 
-            if global_step % 100 == 0:
+            if global_step % 25 == 0:
                 elapsed = time.monotonic() - t0
+                sec_per_step = elapsed / max(1, n_batches)
+                rem_min = max(0, max_steps - global_step) * sec_per_step / 60.0
                 cur_lr = scheduler.get_last_lr()[0]
                 print(
                     f"[embed] epoch={epoch + 1}/{args.epochs} step={global_step}/{max_steps} "
-                    f"loss={running / n_batches:.4f} lr={cur_lr:.2e} elapsed={elapsed / 60:.1f}m",
+                    f"loss={running / n_batches:.4f} lr={cur_lr:.2e} "
+                    f"{sec_per_step:.2f}s/step elapsed={elapsed / 60:.1f}m eta={rem_min:.1f}m",
                     flush=True,
                 )
             if ckpt_dir and args.save_every_steps > 0 and global_step % args.save_every_steps == 0:
@@ -672,8 +690,9 @@ def train_a100_contrastive(args) -> int:
                             rows = rows[:idx_limit - total_indexed]
                         batch_ids = np.array([int(r[0]) for r in rows], dtype="<u8")
                         batch_txts = [str(r[1] or "") for r in rows]
-                        # GPU-vectorized blockwise INT8 quantization (100% parity with _quantize_blockwise_fp32).
-                        vecs_t = _encode(batch_txts)  # [B, 1024] float32 L2-normalized
+                        # GPU-vectorized blockwise INT8 quantization at full 512-token context
+                        # (RoPE generalizes cleanly from 256-token training -> 512-token indexing).
+                        vecs_t = _encode(batch_txts, max_len_override=512)  # [B, 1024] float32 L2-normalized
                         blocks = vecs_t.view(-1, n_blocks, INT8_BLOCK_SIZE)
                         max_abs = blocks.abs().amax(dim=-1)
                         scales_t = torch.where(

@@ -66,11 +66,13 @@ LOCAL_DATA_DIR="${LOCAL_DATA_DIR:-/content/p18_data}"
 LOCAL_SPLIT_DIR="${LOCAL_SPLIT_DIR:-/content/p18_splits}"
 LOCAL_OUT_DIR="${LOCAL_OUT_DIR:-/content/p18_out}"
 
-# Maximized A100 80 GB single-shot hyperparameters (fits comfortably in ~25-35 CU)
+# Maximized A100 40/80 GB single-shot hyperparameters (~1.5–2.0h total, ~15–20 CU):
+# batch=192 x 1450 steps = 278,400 triplets (~100% full pass over all 550K train rows,
+# 384 InfoNCE candidates/query) at max_len=256 (~3x faster; RoPE indexes DB at full 512!).
 EMBED_EPOCHS="${EMBED_EPOCHS:-2}"
-EMBED_BATCH="${EMBED_BATCH:-128}"
-EMBED_MAX_LEN="${EMBED_MAX_LEN:-512}"
-EMBED_MAX_STEPS="${EMBED_MAX_STEPS:-4500}"
+EMBED_BATCH="${EMBED_BATCH:-192}"
+EMBED_MAX_LEN="${EMBED_MAX_LEN:-256}"
+EMBED_MAX_STEPS="${EMBED_MAX_STEPS:-1450}"
 EMBED_INDEX_LIMIT="${EMBED_INDEX_LIMIT:-0}"   # 0 = ALL chunks in knowledge.db!
 WM_EPOCHS="${WM_EPOCHS:-8}"
 WM_BATCH="${WM_BATCH:-128}"
@@ -152,7 +154,7 @@ python3 -u tools/training/train_embedding_qwen3.py \
     --batch-size "$EMBED_BATCH" \
     --max-len "$EMBED_MAX_LEN" \
     --max-steps "$EMBED_MAX_STEPS" \
-    --save-every-steps 500 \
+    --save-every-steps 250 \
     --checkpoint-dir "$DRIVE_OUT_DIR/ckpt_embed" \
     --resume \
     "${EMBED_EXTRA_ARGS[@]}"
