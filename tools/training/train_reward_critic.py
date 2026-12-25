@@ -610,9 +610,13 @@ def train_critic_a100(args) -> int:
                 os.path.join(checkpoint_dir, "latest.pt"),
             )
 
-    # Validation logits -> temperature + 16-bin monotonic calibration.
+    # Validation logits -> temperature + 16-bin monotonic calibration
+    # (fall back to test.jsonl when val.jsonl has too few records).
     model.eval()
-    val_src = val_path if os.path.exists(val_path) else train_path
+    test_path = os.path.join(split_dir, "test.jsonl")
+    val_src = val_path if (os.path.exists(val_path) and os.path.getsize(val_path) > 65_536) else (
+        test_path if os.path.exists(test_path) else train_path
+    )
     val_logits: list[float] = []
     val_outcomes: list[float] = []
     with torch.no_grad():

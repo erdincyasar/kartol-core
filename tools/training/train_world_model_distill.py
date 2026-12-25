@@ -534,9 +534,12 @@ def train_and_distill_a100(args) -> int:
                 os.path.join(checkpoint_dir, "latest.pt"),
             )
 
-    # Validation MSE vs persistence baseline.
+    # Validation MSE vs persistence baseline (fall back to test.jsonl when val is tiny).
     student.eval()
-    val_src = val_path if os.path.exists(val_path) else train_path
+    test_path = os.path.join(split_dir, "test.jsonl")
+    val_src = val_path if (os.path.exists(val_path) and os.path.getsize(val_path) > 65_536) else (
+        test_path if os.path.exists(test_path) else train_path
+    )
     s_mse_sum, p_mse_sum, val_n = 0.0, 0.0, 0
     with torch.no_grad():
         for b_obs, b_nxt, b_act in _stream_event_batches(val_src, args.batch_size, seq_len=8, max_batches=64):

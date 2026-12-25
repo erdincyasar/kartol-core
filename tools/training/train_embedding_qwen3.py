@@ -274,35 +274,42 @@ def run_dry_run(manifest_path: str, out_dir: str, seed: int = 42) -> dict:
 # A100 training loop (lazy heavy imports; Colab-only)
 # ---------------------------------------------------------------------------
 
-def _stream_contrastive_batches(path: str, batch_size: int, max_groups_buf: int = 4096):
+def _stream_contrastive_batches(path: str, batch_size: int, max_buffered_items: int = 2048):
     """Low-RAM streaming triplet batch generator over a multi-GiB split JSONL.
 
-    Groups consecutive records by `project_id`/`source`/`doc_id` inside a
-    bounded window (`max_groups_buf`), yielding `(queries, positives,
-    hard_negatives)` lists without ever loading the full file into RAM.
+    Reads records sequentially in bounded windows (`max_buffered_items`) without
+    dropping records when a corpus has few distinct `source` names (e.g. 6
+    datasets across 550K chunks). Consecutive chunks within the same source/doc
+    form positive pairs; chunks from another source (or far apart in the window)
+    form hard negatives.
     """
     if not os.path.exists(path):
         return
     by_group: dict[str, list[str]] = {}
     order: list[str] = []
+    buffered = 0
     q_buf: list[str] = []
     p_buf: list[str] = []
     n_buf: list[str] = []
 
-    def _flush_groups():
-        nonlocal by_group, order, q_buf, p_buf, n_buf
+    def _flush_window():
+        nonlocal by_group, order, buffered, q_buf, p_buf, n_buf
         valid = [g for g in order if len(by_group[g]) >= 2]
-        if len(valid) >= 2:
+        if valid:
             for gi, g in enumerate(valid):
                 members = by_group[g]
-                neg_group = valid[(gi + 1) % len(valid)]
-                neg_members = by_group[neg_group]
-                for i, q_txt in enumerate(members):
-                    p_txt = members[(i + 1) % len(members)]
-                    n_txt = neg_members[i % len(neg_members)]
-                    q_buf.append(q_txt)
-                    p_buf.append(p_txt)
-                    n_buf.append(n_txt)
+                if len(valid) >= 2:
+                    neg_members = by_group[valid[(gi + 1) % len(valid)]]
+                else:
+                    # Single-source window: pair distant chunks as negatives.
+                    half = len(members) // 2
+                    neg_members = members[half:] + members[:half]
+                # Pair adjacent chunks (2k, 2k+1) so each chunk is used once
+                # per epoch and consecutive document chunks stay paired.
+                for i in range(0, len(members) - 1, 2):
+                    q_buf.append(members[i])
+                    p_buf.append(members[i + 1])
+                    n_buf.append(neg_members[(i // 2) % len(neg_members)])
                     if len(q_buf) >= batch_size:
                         yield q_buf[:batch_size], p_buf[:batch_size], n_buf[:batch_size]
                         q_buf = q_buf[batch_size:]
@@ -310,6 +317,7 @@ def _stream_contrastive_batches(path: str, batch_size: int, max_groups_buf: int 
                         n_buf = n_buf[batch_size:]
         by_group = {}
         order = []
+        buffered = 0
 
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -330,12 +338,12 @@ def _stream_contrastive_batches(path: str, batch_size: int, max_groups_buf: int 
             if gkey not in by_group:
                 by_group[gkey] = []
                 order.append(gkey)
-            if len(by_group[gkey]) < 16:
-                by_group[gkey].append(text)
-            if len(order) >= max_groups_buf:
-                yield from _flush_groups()
-    yield from _flush_groups()
-    if q_buf:
+            by_group[gkey].append(text)
+            buffered += 1
+            if buffered >= max_buffered_items:
+                yield from _flush_window()
+    yield from _flush_window()
+    if len(q_buf) >= 2:
         yield q_buf, p_buf, n_buf
 
 
@@ -371,15 +379,18 @@ def train_a100_contrastive(args) -> int:
     tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, padding_side="left")
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model_kwargs = {"torch_dtype": dtype}
     try:
-        model = AutoModel.from_pretrained(BASE_MODEL, attn_implementation="sdpa", **model_kwargs)
+        model = AutoModel.from_pretrained(BASE_MODEL, attn_implementation="sdpa", dtype=dtype)
     except Exception:
-        model = AutoModel.from_pretrained(BASE_MODEL, **model_kwargs)
+        model = AutoModel.from_pretrained(BASE_MODEL, torch_dtype=dtype)
     model = model.to(device)
-    model.gradient_checkpointing_enable()
+    if hasattr(model, "activation_checkpointing_enable"):
+        model.activation_checkpointing_enable()
+    elif hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
 
     # Resume from the latest checkpoint in --checkpoint-dir when asked.
+    # Ignore stale tiny (< 50 step) checkpoints from earlier capped runs.
     start_epoch = 0
     global_step = 0
     ckpt_dir = args.checkpoint_dir
@@ -387,10 +398,17 @@ def train_a100_contrastive(args) -> int:
         latest_step_ckpt = os.path.join(ckpt_dir, "latest.pt")
         if os.path.exists(latest_step_ckpt):
             state = torch.load(latest_step_ckpt, map_location=device)
-            model.load_state_dict(state["model"])
-            start_epoch = int(state.get("epoch", 0))
-            global_step = int(state.get("global_step", 0))
-            print(f"resumed from {latest_step_ckpt} (epoch={start_epoch}, step={global_step})")
+            saved_step = int(state.get("global_step", 0))
+            if saved_step >= 50:
+                model.load_state_dict(state["model"])
+                start_epoch = int(state.get("epoch", 0))
+                global_step = saved_step
+                print(f"resumed from {latest_step_ckpt} (epoch={start_epoch}, step={global_step})", flush=True)
+            else:
+                print(
+                    f"[embed] ignoring stale tiny checkpoint ({saved_step} steps < 50); starting fresh training",
+                    flush=True,
+                )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     max_steps = args.max_steps if args.max_steps > 0 else 100_000
@@ -486,21 +504,26 @@ def train_a100_contrastive(args) -> int:
 
     model.eval()
     eval_texts: list[str] = []
-    eval_src = val_path if os.path.exists(val_path) else train_path
-    with open(eval_src, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if len(eval_texts) >= args.export_count:
-                break
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            txt = (rec.get("text") or "").strip()
-            if txt:
-                eval_texts.append(txt)
+    test_path = os.path.join(split_dir, "test.jsonl")
+    for eval_src in (val_path, test_path, train_path):
+        if len(eval_texts) >= args.export_count:
+            break
+        if not os.path.exists(eval_src):
+            continue
+        with open(eval_src, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if len(eval_texts) >= args.export_count:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                txt = (rec.get("text") or "").strip()
+                if txt:
+                    eval_texts.append(txt)
 
     eval_vecs: list[list[float]] = []
     doc_ids: list[int] = []
@@ -518,13 +541,22 @@ def train_a100_contrastive(args) -> int:
         deq_vecs.append(_dequantize_blockwise(q, scales))
 
     gate = semantic_eye.verify_int8_cosine_gate(eval_vecs, deq_vecs, threshold=COSINE_GATE_MIN)
+    # `semantic_eye.verify_int8_cosine_gate` returns a `GateResult` dataclass
+    # (attributes `.passed`, `.mean_cosine`, `.min_cosine`); also support dicts.
+    if isinstance(gate, dict):
+        mean_cosine = float(gate["mean_cosine"])
+        min_cosine = float(gate.get("min_cosine", mean_cosine))
+        gate_passed = bool(gate["passed"])
+    else:
+        mean_cosine = float(gate.mean_cosine)
+        min_cosine = float(gate.min_cosine)
+        gate_passed = bool(gate.passed)
+
     pack_stats = save_int8_embedding_pack(
         os.path.join(args.out_dir, "embeddings_1024d_int8.bin"),
         doc_ids,
         eval_vecs,
     )
-    mean_cosine = gate["mean_cosine"]
-    gate_passed = bool(gate["passed"])
     report = {
         "model": BASE_MODEL,
         "hf_dir": hf_out,
@@ -532,7 +564,7 @@ def train_a100_contrastive(args) -> int:
         "count": len(eval_vecs),
         "global_step": global_step,
         "mean_cosine": mean_cosine,
-        "min_cosine": gate.get("min_cosine"),
+        "min_cosine": min_cosine,
         "gate_min": COSINE_GATE_MIN,
         "gate_passed": gate_passed,
         "dry_run": False,
