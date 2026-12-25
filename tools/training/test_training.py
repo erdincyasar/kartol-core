@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Phase 18 Step 5A (u-18-5-a) tests for the shared dataset splitter.
+"""Phase 18 Step 5A (u-18-5-a) + 5B (u-18-5-b) tests for the training
+pipeline.
 
 Pure stdlib `unittest`; runs fully offline with 0 MB VRAM. Covers:
   * zero group leakage across train/val/test (60 projects x 10 events),
@@ -7,7 +8,9 @@ Pure stdlib `unittest`; runs fully offline with 0 MB VRAM. Covers:
     split files + manifest SHA-256 fingerprints),
   * chronological group cut (`time_ordered`) keeping groups intact,
   * shared `split_manifest.json` generation over `knowledge.db` +
-    `train_events.jsonl` with `leakage_checked == True`.
+    `train_events.jsonl` with `leakage_checked == True`,
+  * embedding dry-run: 1024D synthetic vectors, cosine gate > 0.99 and
+    the KEMB1024 INT8 pack (Step 5B).
 """
 
 import hashlib
@@ -15,6 +18,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,6 +28,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import split_dataset as splitter  # noqa: E402
+import train_embedding_qwen3 as trainer  # noqa: E402
 
 
 def _write_synthetic_events(path: str, n_projects: int = 60, per: int = 10):
@@ -199,6 +204,71 @@ class SplitDatasetTests(unittest.TestCase):
         with open(manifest_path, "r", encoding="utf-8") as fh:
             on_disk = json.load(fh)
         self.assertTrue(on_disk["leakage_checked"])
+
+
+class TrainEmbeddingDryRunTests(unittest.TestCase):
+    """Step 5B: dry-run pipeline over a shared split manifest."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kartol_embed_")
+        self.events = os.path.join(self.tmp, "train_events.jsonl")
+        _write_synthetic_events(self.events, n_projects=8, per=3)
+        self.out = os.path.join(self.tmp, "splits")
+        self.manifest = os.path.join(
+            self.tmp, "split_manifest.json"
+        )
+        shutil.copy(
+            splitter.build_shared_manifest(
+                self.events, out_dir=self.out
+            )["manifest_path"],
+            self.manifest,
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_train_embedding_qwen3_dry_run_1024d_and_cosine_gate(self):
+        """--dry-run produces a 1024D eval report with mean cosine
+        > 0.99 and a KEMB1024 INT8 pack, using only the stdlib."""
+        proc = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(HERE, "train_embedding_qwen3.py"),
+                "--manifest",
+                self.manifest,
+                "--out-dir",
+                self.out,
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        report_path = os.path.join(self.out, "embedding_eval_report.json")
+        pack_path = os.path.join(self.out, "embeddings_1024d_int8.bin")
+        self.assertTrue(os.path.exists(report_path))
+        self.assertTrue(os.path.exists(pack_path))
+
+        with open(report_path, "r", encoding="utf-8") as fh:
+            report = json.load(fh)
+        self.assertEqual(report["model"], trainer.BASE_MODEL)
+        self.assertEqual(report["dim"], 1024)
+        self.assertGreater(report["mean_cosine"], trainer.COSINE_GATE_MIN)
+        self.assertGreater(report["min_cosine"], 0.98)
+        self.assertTrue(report["gate_passed"])
+        self.assertEqual(report["pack"]["magic"], "KEMB1024")
+        self.assertEqual(report["pack"]["count"], report["count"])
+
+        # INT8 pack starts with the KEMB1024 magic and round-trips.
+        with open(pack_path, "rb") as fh:
+            self.assertEqual(fh.read(8), trainer.INT8_MAGIC)
+        doc_ids, vectors = trainer.load_int8_embedding_pack(pack_path)
+        self.assertEqual(len(doc_ids), report["count"])
+        self.assertEqual(len(vectors), report["count"])
+        for vec in vectors:
+            self.assertEqual(len(vec), 1024)
 
 
 if __name__ == "__main__":
