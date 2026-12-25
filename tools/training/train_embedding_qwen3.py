@@ -274,126 +274,208 @@ def run_dry_run(manifest_path: str, out_dir: str, seed: int = 42) -> dict:
 # A100 training loop (lazy heavy imports; Colab-only)
 # ---------------------------------------------------------------------------
 
+def _stream_contrastive_batches(path: str, batch_size: int, max_groups_buf: int = 4096):
+    """Low-RAM streaming triplet batch generator over a multi-GiB split JSONL.
+
+    Groups consecutive records by `project_id`/`source`/`doc_id` inside a
+    bounded window (`max_groups_buf`), yielding `(queries, positives,
+    hard_negatives)` lists without ever loading the full file into RAM.
+    """
+    if not os.path.exists(path):
+        return
+    by_group: dict[str, list[str]] = {}
+    order: list[str] = []
+    q_buf: list[str] = []
+    p_buf: list[str] = []
+    n_buf: list[str] = []
+
+    def _flush_groups():
+        nonlocal by_group, order, q_buf, p_buf, n_buf
+        valid = [g for g in order if len(by_group[g]) >= 2]
+        if len(valid) >= 2:
+            for gi, g in enumerate(valid):
+                members = by_group[g]
+                neg_group = valid[(gi + 1) % len(valid)]
+                neg_members = by_group[neg_group]
+                for i, q_txt in enumerate(members):
+                    p_txt = members[(i + 1) % len(members)]
+                    n_txt = neg_members[i % len(neg_members)]
+                    q_buf.append(q_txt)
+                    p_buf.append(p_txt)
+                    n_buf.append(n_txt)
+                    if len(q_buf) >= batch_size:
+                        yield q_buf[:batch_size], p_buf[:batch_size], n_buf[:batch_size]
+                        q_buf = q_buf[batch_size:]
+                        p_buf = p_buf[batch_size:]
+                        n_buf = n_buf[batch_size:]
+        by_group = {}
+        order = []
+
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            text = (rec.get("text") or "").strip()
+            if not text:
+                continue
+            group = rec.get("project_id") or rec.get("source") or rec.get("doc_id")
+            if group is None:
+                continue
+            gkey = str(group)
+            if gkey not in by_group:
+                by_group[gkey] = []
+                order.append(gkey)
+            if len(by_group[gkey]) < 16:
+                by_group[gkey].append(text)
+            if len(order) >= max_groups_buf:
+                yield from _flush_groups()
+    yield from _flush_groups()
+    if q_buf:
+        yield q_buf, p_buf, n_buf
+
+
 def train_a100_contrastive(args) -> int:
     """Full 1024D contrastive fine-tune on the shared split (A100 80 GB).
 
-    Lazy-imports torch/transformers (never at module import). BF16 +
-    gradient checkpointing, AdamW + cosine schedule, hard-negative
-    mining, periodic `--checkpoint-dir` checkpoints with `--resume`,
-    then blockwise INT8 ONNX export + `verify_int8_cosine_gate` and the
-    `KEMB1024` embedding pack. Returns 0 on success, 1 on gate failure.
+    Lazy-imports torch/transformers (never at module import). Streaming
+    low-RAM triplet feeder, BF16 + SDPA FlashAttention + gradient
+    checkpointing, true InfoNCE hard-negative loss (positives pulled,
+    in-batch + hard negatives pushed), last-token Qwen3 pooling at full
+    1024D, periodic Drive checkpoints with `--resume`, and verified
+    blockwise INT8 cosine gate (`> 0.99`) + `KEMB1024` pack export.
     """
+    import time
     import torch  # lazy: A100-only
+    import torch.nn.functional as F
     from transformers import AutoModel, AutoTokenizer  # lazy
 
     split_dir = args.split_dir or os.path.dirname(os.path.abspath(args.manifest))
-
-    def _load_jsonl(name):
-        path = os.path.join(split_dir, name)
-        out = []
-        if not os.path.exists(path):
-            return out
-        with open(path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    out.append(json.loads(line))
-        return out
-
-    train_recs = _load_jsonl("train.jsonl")
-    val_recs = _load_jsonl("val.jsonl")
-    if not train_recs:
-        print("error: no train.jsonl records found", file=sys.stderr)
+    train_path = os.path.join(split_dir, "train.jsonl")
+    val_path = os.path.join(split_dir, "val.jsonl")
+    if not os.path.exists(train_path):
+        print(f"error: train.jsonl not found at {train_path}", file=sys.stderr)
         return 1
-    triplets = build_contrastive_triplets(train_recs)
-    val_triplets = build_contrastive_triplets(val_recs) if val_recs else []
-    print(
-        f"triplets: train={len(triplets)} val={len(val_triplets)} "
-        f"(budget ~{ESTIMATED_A100_HOURS} h A100)"
-    )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
-    model = AutoModel.from_pretrained(BASE_MODEL)
-    model = model.to(device, dtype=torch.bfloat16)
+    use_bf16 = device == "cuda" and torch.cuda.is_bf16_supported()
+    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if device == "cuda" else torch.float32)
+    if device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, padding_side="left")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model_kwargs = {"torch_dtype": dtype}
+    try:
+        model = AutoModel.from_pretrained(BASE_MODEL, attn_implementation="sdpa", **model_kwargs)
+    except Exception:
+        model = AutoModel.from_pretrained(BASE_MODEL, **model_kwargs)
+    model = model.to(device)
     model.gradient_checkpointing_enable()
 
     # Resume from the latest checkpoint in --checkpoint-dir when asked.
     start_epoch = 0
+    global_step = 0
     ckpt_dir = args.checkpoint_dir
-    if args.resume and ckpt_dir:
-        latest = None
-        if os.path.isdir(ckpt_dir):
-            for name in os.listdir(ckpt_dir):
-                if name.startswith("epoch_") and name.endswith(".pt"):
-                    try:
-                        idx = int(name[len("epoch_"):-len(".pt")])
-                    except ValueError:
-                        continue
-                    if latest is None or idx > latest[0]:
-                        latest = (idx, os.path.join(ckpt_dir, name))
-        if latest:
-            state = torch.load(latest[1], map_location=device)
+    if args.resume and ckpt_dir and os.path.isdir(ckpt_dir):
+        latest_step_ckpt = os.path.join(ckpt_dir, "latest.pt")
+        if os.path.exists(latest_step_ckpt):
+            state = torch.load(latest_step_ckpt, map_location=device)
             model.load_state_dict(state["model"])
-            start_epoch = latest[0] + 1
-            print(f"resumed from {latest[1]} (epoch {start_epoch})")
+            start_epoch = int(state.get("epoch", 0))
+            global_step = int(state.get("global_step", 0))
+            print(f"resumed from {latest_step_ckpt} (epoch={start_epoch}, step={global_step})")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
-    total_steps = max(1, args.epochs * ((len(triplets) // args.batch_size) or 1))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=total_steps
-    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    max_steps = args.max_steps if args.max_steps > 0 else 100_000
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, max_steps))
 
     def _encode(texts):
         batch = tokenizer(
-            texts, padding=True, truncation=True,
-            max_length=args.max_len, return_tensors="pt",
+            texts,
+            padding=True,
+            truncation=True,
+            max_length=args.max_len,
+            return_tensors="pt",
         ).to(device)
-        with torch.no_grad() if not model.training else torch.enable_grad():
+        with torch.amp.autocast("cuda", dtype=dtype, enabled=(device == "cuda")):
             out = model(**batch)
-        # Qwen3 embedding: last-token pooling + L2 normalize (full 1024D).
-        mask = batch["attention_mask"].unsqueeze(-1)
-        vecs = (out.last_hidden_state * mask).sum(1) / mask.sum(1)
-        return torch.nn.functional.normalize(vecs, dim=-1)
+            # Qwen3-Embedding standard: last-token pooling (left-padded -> index -1).
+            vecs = out.last_hidden_state[:, -1, :]
+        return F.normalize(vecs.float(), p=2, dim=-1)
 
+    t0 = time.monotonic()
+    model.train()
+    stop_early = False
     for epoch in range(start_epoch, args.epochs):
-        # MultipleNegativesRanking-style InfoNCE with hard negatives
-        # appended as extra in-batch negatives (hard-negative mining).
         running = 0.0
         n_batches = 0
-        for i in range(0, len(triplets), args.batch_size):
-            chunk = triplets[i:i + args.batch_size]
-            queries = [t["query"] for t in chunk]
-            positives = [t["positive"] for t in chunk]
-            negatives = [t["hard_negative"] for t in chunk]
+        for queries, positives, negatives in _stream_contrastive_batches(train_path, args.batch_size):
             q_vec = _encode(queries)
             p_vec = _encode(positives)
-            n_vec = _encode(negatives) if negatives else None
-            sim_qp = (q_vec @ p_vec.T) / args.temperature
-            labels = torch.arange(len(chunk), device=device)
-            loss = torch.nn.functional.cross_entropy(sim_qp, labels)
-            if n_vec is not None:
-                sim_qn = (q_vec @ n_vec.T) / args.temperature
-                loss = loss + torch.nn.functional.cross_entropy(
-                    sim_qn, labels
-                )
-            optimizer.zero_grad()
+            n_vec = _encode(negatives)
+            # True InfoNCE with hard negatives: positives are at diagonal [0..B),
+            # hard negatives occupy [B..2B) as extra denominator negatives.
+            candidates = torch.cat([p_vec, n_vec], dim=0)
+            logits = (q_vec @ candidates.T) / args.temperature
+            labels = torch.arange(len(queries), device=device)
+            loss = F.cross_entropy(logits, labels)
+
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             scheduler.step()
+
             running += loss.item()
             n_batches += 1
+            global_step += 1
+
+            if global_step % 100 == 0:
+                elapsed = time.monotonic() - t0
+                print(
+                    f"[embed] epoch={epoch + 1}/{args.epochs} step={global_step} "
+                    f"loss={running / n_batches:.4f} elapsed={elapsed / 60:.1f}m",
+                    flush=True,
+                )
+            if ckpt_dir and args.save_every_steps > 0 and global_step % args.save_every_steps == 0:
+                os.makedirs(ckpt_dir, exist_ok=True)
+                ckpt_path = os.path.join(ckpt_dir, "latest.pt")
+                torch.save(
+                    {"model": model.state_dict(), "epoch": epoch, "global_step": global_step},
+                    ckpt_path,
+                )
+                print(f"[embed] checkpoint saved: {ckpt_path} (step={global_step})", flush=True)
+            if args.max_steps > 0 and global_step >= args.max_steps:
+                stop_early = True
+                break
+
         mean_loss = running / max(1, n_batches)
-        print(f"epoch {epoch + 1}/{args.epochs}: loss={mean_loss:.4f}")
+        print(f"epoch {epoch + 1}/{args.epochs}: steps={n_batches} loss={mean_loss:.4f}", flush=True)
         if ckpt_dir:
             os.makedirs(ckpt_dir, exist_ok=True)
-            ckpt_path = os.path.join(ckpt_dir, f"epoch_{epoch + 1}.pt")
-            torch.save({"model": model.state_dict(), "epoch": epoch + 1},
-                       ckpt_path)
-            print(f"checkpoint saved: {ckpt_path}")
+            ckpt_path = os.path.join(ckpt_dir, "latest.pt")
+            torch.save(
+                {"model": model.state_dict(), "epoch": epoch + 1, "global_step": global_step},
+                ckpt_path,
+            )
+            print(f"checkpoint saved: {ckpt_path}", flush=True)
+        if stop_early:
+            break
 
-    # Final export: FP32 eval vectors -> blockwise INT8 ONNX + cosine gate
-    # (semantic_eye lives in tools/knowledge; lazy import, 0 MB VRAM CPU).
+    # Save fine-tuned HF weights for local/ONNX export reuse.
+    hf_out = os.path.join(args.out_dir, "qwen3_embed_1024d_hf")
+    model.save_pretrained(hf_out)
+    tokenizer.save_pretrained(hf_out)
+
+    # Final export: FP32 eval vectors -> blockwise INT8 cosine gate (> 0.99)
+    # + KEMB1024 binary pack for Rust 1024D INT8 HNSW.
     knowledge_dir = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "knowledge",
@@ -402,36 +484,58 @@ def train_a100_contrastive(args) -> int:
         sys.path.insert(0, knowledge_dir)
     import semantic_eye  # lazy
 
-    eval_vecs = []
-    doc_ids = []
-    for rec in (val_triplets or train_recs)[:args.export_count]:
-        text = rec.get("text") or rec.get("query") or ""
-        if not text:
-            continue
-        doc_ids.append(len(doc_ids))
-        eval_vecs.append(_encode([text])[0].float().cpu().numpy().tolist())
-    model = model.to("cpu")
+    model.eval()
+    eval_texts: list[str] = []
+    eval_src = val_path if os.path.exists(val_path) else train_path
+    with open(eval_src, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if len(eval_texts) >= args.export_count:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            txt = (rec.get("text") or "").strip()
+            if txt:
+                eval_texts.append(txt)
 
-    onnx_path = os.path.join(args.out_dir, "embedding_qwen3_1024d_int8.onnx")
-    gate = semantic_eye.verify_int8_cosine_gate(
-        eval_vecs, onnx_path=onnx_path
-    ) if hasattr(semantic_eye, "verify_int8_cosine_gate") else None
+    eval_vecs: list[list[float]] = []
+    doc_ids: list[int] = []
+    with torch.no_grad():
+        for i in range(0, len(eval_texts), max(1, args.batch_size)):
+            batch_txt = eval_texts[i:i + args.batch_size]
+            vecs = _encode(batch_txt).cpu().tolist()
+            for v in vecs:
+                doc_ids.append(len(doc_ids))
+                eval_vecs.append(v)
 
+    deq_vecs = []
+    for v in eval_vecs:
+        q, scales = _quantize_blockwise_fp32(v)
+        deq_vecs.append(_dequantize_blockwise(q, scales))
+
+    gate = semantic_eye.verify_int8_cosine_gate(eval_vecs, deq_vecs, threshold=COSINE_GATE_MIN)
     pack_stats = save_int8_embedding_pack(
         os.path.join(args.out_dir, "embeddings_1024d_int8.bin"),
-        doc_ids, eval_vecs,
+        doc_ids,
+        eval_vecs,
     )
-    mean_cosine = gate.get("mean_cosine") if isinstance(gate, dict) else None
-    gate_passed = bool(gate and gate.get("passed", False)) if gate else True
+    mean_cosine = gate["mean_cosine"]
+    gate_passed = bool(gate["passed"])
     report = {
         "model": BASE_MODEL,
+        "hf_dir": hf_out,
         "dim": EMBED_DIM,
         "count": len(eval_vecs),
+        "global_step": global_step,
         "mean_cosine": mean_cosine,
+        "min_cosine": gate.get("min_cosine"),
         "gate_min": COSINE_GATE_MIN,
         "gate_passed": gate_passed,
         "dry_run": False,
-        "onnx": onnx_path,
         "pack": pack_stats,
         "estimated_a100_hours": ESTIMATED_A100_HOURS,
     }
@@ -441,12 +545,11 @@ def train_a100_contrastive(args) -> int:
         fh.write("\n")
     if not gate_passed:
         print(
-            f"error: INT8 cosine gate FAILED (mean_cosine={mean_cosine} "
-            f"<= {COSINE_GATE_MIN})",
+            f"error: INT8 cosine gate FAILED (mean_cosine={mean_cosine} <= {COSINE_GATE_MIN})",
             file=sys.stderr,
         )
         return 1
-    print(f"done: report={report_path} pack={pack_stats['path']}")
+    print(f"done: report={report_path} pack={pack_stats['path']} mean_cosine={mean_cosine:.6f}")
     return 0
 
 
@@ -475,6 +578,10 @@ def main(argv=None) -> int:
     parser.add_argument("--temperature", type=float, default=0.05)
     parser.add_argument("--max-len", type=int, default=512)
     parser.add_argument("--export-count", type=int, default=2048)
+    parser.add_argument("--max-steps", type=int, default=0,
+                        help="optional hard step cap for Colab CU budget control (0 = full epochs)")
+    parser.add_argument("--save-every-steps", type=int, default=500,
+                        help="checkpoint cadence in steps when --checkpoint-dir is set")
     parser.add_argument("--checkpoint-dir", default=None,
                         help="Google Drive / local checkpoint directory")
     parser.add_argument("--resume", action="store_true",

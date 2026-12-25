@@ -61,3 +61,10 @@ The Phase 18.1 systems & QA audit resolved the following production blockers and
 2. **Training 1 (~16h A100):** `tools/training/train_embedding_qwen3.py` — full `1024D` `Qwen3-Embedding-0.6B` contrastive fine-tuning + block-wise INT8 ONNX (`cosine > 0.99` gate) + `KEMB1024` vector pack.
 3. **Training 2 (~30h A100, Drive resume):** `tools/training/train_world_model_distill.py` — `64M–128M` SSM/GRU World Model Teacher → `65K/1M` ALIF SNN + rank-64 `WorldModel` `KWMST01` (`student_weights.bin`).
 4. **Training 3 (~12h A100):** `tools/training/train_reward_critic.py` — `16M` Reward Critic & Calibration → `KCRIT01` (`critic_weights.bin`) + `KCALB01` (`calibration_bins.bin`).
+
+### One-Click Colab Pro A100 & Local RTX 4060 Runners
+
+- **Full Maximized A100 80 GB (All 3 Stages, ~100–130 CU, auto `runtime.unassign()`):** Open `colab/colab_phase18_full_a100.ipynb` in Colab Pro (runs `bash colab/run_colab_p18_all_a100.sh`).
+- **A100 Embedding-Only (Stage 1, auto `runtime.unassign()`):** Open `tools/training/colab_phase18.ipynb` in Colab Pro (runs `bash tools/training/run_colab_p18_embed.sh`).
+- **Local Pop!_OS RTX 4060 8 GB (Stages 2 & 3, 0 Colab CU):** `bash tools/training/run_local_p18_wm_critic.sh [DATA_DIR] [OUT_DIR]`.
+
