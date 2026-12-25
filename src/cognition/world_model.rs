@@ -110,6 +110,29 @@ fn take_floats(bytes: &[u8], off: &mut usize, n: usize) -> Result<Vec<f32>, Stri
     Ok(out)
 }
 
+/// AVX2-friendly 4-way unrolled dot product (slice lengths must match).
+#[inline]
+fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let chunks = n / 4;
+    for k in 0..chunks {
+        let i = k * 4;
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    let mut acc = (s0 + s1) + (s2 + s3);
+    for i in (chunks * 4)..n {
+        acc += a[i] * b[i];
+    }
+    acc
+}
+
 impl WorldModel {
     /// Construct the model with one-time preallocation (~1.4 MiB of weights)
     /// and deterministic Xavier-style uniform initialization from `seed`.
@@ -155,27 +178,17 @@ impl WorldModel {
         // Rank projection: r = V_z z_t.
         for r in 0..WM_RANK {
             let row = &self.v_z[r * WM_LATENT_DIM..(r + 1) * WM_LATENT_DIM];
-            let mut acc = 0.0f32;
-            for (i, &zv) in row.iter().enumerate() {
-                acc += zv * self.z[i];
-            }
-            self.rank_scratch[r] = acc;
+            self.rank_scratch[r] = dot_f32_unrolled(row, &self.z);
         }
         // Hidden state: h_t = tanh(U_z r + W_o o_t + W_a a_t + b_z).
         for i in 0..WM_LATENT_DIM {
-            let mut acc = self.b_z[i];
             let row_u = &self.u_z[i * WM_RANK..(i + 1) * WM_RANK];
-            for (j, &uv) in row_u.iter().enumerate() {
-                acc += uv * self.rank_scratch[j];
-            }
             let row_o = &self.w_o[i * WM_EVENT_DIM..(i + 1) * WM_EVENT_DIM];
-            for (j, &wv) in row_o.iter().enumerate() {
-                acc += wv * obs[j];
-            }
             let row_a = &self.w_a[i * WM_ACTION_DIM..(i + 1) * WM_ACTION_DIM];
-            for (j, &wv) in row_a.iter().enumerate() {
-                acc += wv * action[j];
-            }
+            let acc = self.b_z[i]
+                + dot_f32_unrolled(row_u, &self.rank_scratch)
+                + dot_f32_unrolled(row_o, obs)
+                + dot_f32_unrolled(row_a, action);
             self.hidden_scratch[i] = acc.tanh();
         }
         // Gated latent update: z_{t+1} = (1 − α) z_t + α h_t.
@@ -185,12 +198,8 @@ impl WorldModel {
         // Next-event readout: ô_{t+1} = W_out z_{t+1} + b_out.
         let mut pred = [0.0f32; WM_EVENT_DIM];
         for i in 0..WM_EVENT_DIM {
-            let mut acc = self.b_out[i];
             let row = &self.w_out[i * WM_LATENT_DIM..(i + 1) * WM_LATENT_DIM];
-            for (j, &wv) in row.iter().enumerate() {
-                acc += wv * self.z[j];
-            }
-            pred[i] = acc;
+            pred[i] = self.b_out[i] + dot_f32_unrolled(row, &self.z);
         }
         self.last_pred = pred;
         pred
@@ -249,6 +258,41 @@ impl WorldModel {
         if w_out.len() != WM_EVENT_DIM * WM_LATENT_DIM || b_out.len() != WM_EVENT_DIM {
             return false;
         }
+        self.w_out.copy_from_slice(w_out);
+        self.b_out.copy_from_slice(b_out);
+        true
+    }
+
+    /// Load ALL seven A100-distilled transition + readout matrices in exact
+    /// row-major layout (`v_z: 64×512`, `u_z: 512×64`, `w_o: 512×256`,
+    /// `w_a: 512×64`, `b_z: 512`, `w_out: 256×512`, `b_out: 256`).
+    /// Validates every shape before mutating any field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_full_distilled(
+        &mut self,
+        v_z: &[f32],
+        u_z: &[f32],
+        w_o: &[f32],
+        w_a: &[f32],
+        b_z: &[f32],
+        w_out: &[f32],
+        b_out: &[f32],
+    ) -> bool {
+        if v_z.len() != WM_RANK * WM_LATENT_DIM
+            || u_z.len() != WM_LATENT_DIM * WM_RANK
+            || w_o.len() != WM_LATENT_DIM * WM_EVENT_DIM
+            || w_a.len() != WM_LATENT_DIM * WM_ACTION_DIM
+            || b_z.len() != WM_LATENT_DIM
+            || w_out.len() != WM_EVENT_DIM * WM_LATENT_DIM
+            || b_out.len() != WM_EVENT_DIM
+        {
+            return false;
+        }
+        self.v_z.copy_from_slice(v_z);
+        self.u_z.copy_from_slice(u_z);
+        self.w_o.copy_from_slice(w_o);
+        self.w_a.copy_from_slice(w_a);
+        self.b_z.copy_from_slice(b_z);
         self.w_out.copy_from_slice(w_out);
         self.b_out.copy_from_slice(b_out);
         true

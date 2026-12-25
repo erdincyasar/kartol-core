@@ -51,8 +51,10 @@ ECE_GATE_MAX = 0.08
 BRIER_IMPROVEMENT_MIN_PCT = 15.0
 
 # Distilled runtime head shapes (fixed order in the payload).
+# w1 is (hidden, input) = (256, 512) row-major — matches PyTorch nn.Linear(512, 256).weight
+# AND Rust `RewardCriticHead::predict_action_values` contiguous dot products directly.
 CRITIC_SHAPES = (
-    ("w1", (CRITIC_INPUT_DIM, CRITIC_HIDDEN_DIM)),
+    ("w1", (CRITIC_HIDDEN_DIM, CRITIC_INPUT_DIM)),
     ("b1", (CRITIC_HIDDEN_DIM,)),
     ("w2", (CRITIC_HIDDEN_DIM, CRITIC_ACTION_DIM)),
     ("b2", (CRITIC_ACTION_DIM,)),

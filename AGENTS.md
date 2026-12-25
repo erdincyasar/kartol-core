@@ -30,7 +30,7 @@ This document is the binding reference for all coding agents and human contribut
 ## 4. Module Map (`src/`)
 | Module | File(s) | Responsibility |
 |---|---|---|
-| `arena` | `src/arena/neuron_arena.rs`, `synapse_slab.rs` | Cache-aware SoA `NeuronArena` (default `partition_size = 512`), bitset lifecycle, `SynapseSlabAllocator` (16,384 slots) with zero-heap intrusive outgoing/incoming adjacency (`first_out`/`next_out`, `first_in`/`next_in`) |
+| `arena` | `src/arena/neuron_arena.rs`, `synapse_slab.rs` | Cache-aware SoA `NeuronArena` (default `partition_size = 512`), bitset lifecycle, `SynapseSlabAllocator` (`1,048,576` slots, `alive_bitset` 128 KiB L2-resident bitmap, lazy O(1) eligibility decay, `importance` protection) with zero-heap intrusive outgoing/incoming adjacency (`first_out`/`next_out`, `first_in`/`next_in`) |
 | `neuron` | `src/neuron/ed_alif.rs` | `EventDrivenAlif` + Tsodyks-Markram STD + regional $\sigma$ homeostasis |
 | `gate` | `src/gate/dentate_gate.rs` | Feed-forward `DentateGate` seizure barrier (decoupled from serotonin) |
 | `pacemaker` | `src/pacemaker/endogenous.rs` | `EndogenousPacemaker` (discrete `Internal` SO + spindle waves; Phase 16 `O(1)` integer-division `advance(t)`) |

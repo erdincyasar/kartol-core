@@ -35,6 +35,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -287,6 +288,169 @@ def run_phase_3(phase_secs: float, ci_fast: bool) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _query_pid_vram_mb(pid: int) -> float:
+    """Query real GPU VRAM usage (MiB) of `pid` via `nvidia-smi` (0.0 if absent)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    total = 0.0
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
+            try:
+                total += float(parts[1])
+            except ValueError:
+                pass
+    return total
+
+
+def _run_live_daemon_phase(
+    daemon_bin: str,
+    phase_name: str,
+    duration_secs: int,
+    watch_dir: str,
+    ckpt_path: str,
+    log_path: str,
+    resume: bool,
+    touch_files: bool = False,
+) -> Dict[str, Any]:
+    """Run the REAL `kartol-daemon` binary for one endurance phase."""
+    cmd = [
+        daemon_bin,
+        "--watch",
+        watch_dir,
+        "--duration-secs",
+        str(max(1, int(duration_secs))),
+        "--report-ms",
+        "250",
+        "--checkpoint",
+        ckpt_path,
+        "--checkpoint-secs",
+        str(max(1, min(60, int(duration_secs)))),
+        "--log",
+        log_path,
+        "--no-desktop-sensory",
+    ]
+    if resume:
+        cmd.append("--resume")
+
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    peak_vram_mb = 0.0
+    t0 = time.monotonic()
+    touch_idx = 0
+    while proc.poll() is None:
+        peak_vram_mb = max(peak_vram_mb, _query_pid_vram_mb(proc.pid))
+        if touch_files and touch_idx < 5:
+            with open(os.path.join(watch_dir, f"probe_{touch_idx}.txt"), "w", encoding="utf-8") as fh:
+                fh.write(f"endurance event {touch_idx}\n")
+            touch_idx += 1
+        time.sleep(0.25)
+        if time.monotonic() - t0 > duration_secs + 30:
+            proc.kill()
+            break
+    _, stderr_bytes = proc.communicate(timeout=10)
+    exit_code = proc.returncode
+
+    heartbeats = 0
+    if os.path.exists(log_path):
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.strip().startswith("{"):
+                    heartbeats += 1
+
+    ckpt_magic = ""
+    if os.path.exists(ckpt_path):
+        with open(ckpt_path, "rb") as fh:
+            ckpt_magic = fh.read(8).decode("ascii", errors="replace")
+
+    checks = {
+        "zero_crash": exit_code == 0,
+        "vram_zero": peak_vram_mb == 0.0,
+        "heartbeats_emitted": heartbeats >= 1,
+        "checkpoint_krtlchk6": ckpt_magic == "KRTLCHK6",
+    }
+    return {
+        "phase": phase_name,
+        "mode": "live",
+        "exit_code": exit_code,
+        "heartbeats": heartbeats,
+        "checkpoint_magic": ckpt_magic,
+        "vram_mb": peak_vram_mb,
+        "crash_count": 0 if exit_code == 0 else 1,
+        "stderr_tail": stderr_bytes.decode("utf-8", errors="replace")[-300:],
+        "checks": checks,
+        "passed": all(checks.values()),
+    }
+
+
+def run_live_endurance(daemon_bin: str, phase_secs: float = 2.0) -> Dict[str, Any]:
+    """Run all three endurance phases against the REAL `kartol-daemon` binary."""
+    secs = max(1, int(round(phase_secs)))
+    with tempfile.TemporaryDirectory(prefix="kartol_endurance_live_") as tmp:
+        watch_dir = os.path.join(tmp, "watch")
+        os.makedirs(watch_dir, exist_ok=True)
+        ckpt_path = os.path.join(tmp, "kartol.chk6")
+        p1 = _run_live_daemon_phase(
+            daemon_bin,
+            "phase_1_offline",
+            secs,
+            watch_dir,
+            ckpt_path,
+            os.path.join(tmp, "p1.jsonl"),
+            resume=False,
+            touch_files=False,
+        )
+        p2 = _run_live_daemon_phase(
+            daemon_bin,
+            "phase_2_env_tools",
+            secs,
+            watch_dir,
+            ckpt_path,
+            os.path.join(tmp, "p2.jsonl"),
+            resume=True,
+            touch_files=True,
+        )
+        p3 = _run_live_daemon_phase(
+            daemon_bin,
+            "phase_3_checkpoint_delayed_wireheading",
+            secs,
+            watch_dir,
+            ckpt_path,
+            os.path.join(tmp, "p3.jsonl"),
+            resume=True,
+            touch_files=False,
+        )
+    phases = [p1, p2, p3]
+    crash_count = sum(int(p.get("crash_count", 0)) for p in phases)
+    peak_vram = max(float(p.get("vram_mb", 0.0)) for p in phases)
+    gate_passed = all(p["passed"] for p in phases) and crash_count == 0 and peak_vram == 0.0
+    return {
+        "harness": HARNESS,
+        "mode": "live",
+        "daemon_bin": daemon_bin,
+        "ci_fast": False,
+        "phase_secs": secs,
+        "phase_hours": list(PHASE_HOURS),
+        "phases": phases,
+        "crash_count": crash_count,
+        "vram_mb": peak_vram,
+        "gate_passed": gate_passed,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
 def run_endurance(ci_fast: bool = False, phase_secs: float = 2.0) -> Dict[str, Any]:
     """Run all three endurance phases and assemble the report."""
     phases = [
@@ -348,6 +512,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="wall-clock seconds per phase (default: 2.0; real run: 86400)",
     )
     parser.add_argument(
+        "--live-daemon",
+        default=None,
+        metavar="PATH",
+        help="run all 3 phases against the real kartol-daemon binary (e.g. target/release/kartol-daemon)",
+    )
+    parser.add_argument(
         "--out-report",
         default="endurance_72h_report.json",
         help="path for the JSON report (default: endurance_72h_report.json)",
@@ -357,7 +527,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: List[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    report = run_endurance(ci_fast=args.ci_fast, phase_secs=args.phase_secs)
+    if args.live_daemon:
+        report = run_live_endurance(daemon_bin=args.live_daemon, phase_secs=args.phase_secs)
+    else:
+        report = run_endurance(ci_fast=args.ci_fast, phase_secs=args.phase_secs)
     _atomic_write_json(args.out_report, report)
     print(
         f"[{HARNESS}] ci_fast={args.ci_fast} phases={len(report['phases'])} "

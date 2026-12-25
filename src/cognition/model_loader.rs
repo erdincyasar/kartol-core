@@ -41,13 +41,14 @@ pub const CRITIC_HEADER_BYTES: usize = 8 + 4 * 4 + 2 * 8;
 pub const CALIB_HEADER_BYTES: usize = 8 + 2 * 4 + 4 + 8;
 
 /// Dense WorldModel matrix payload size in bytes (WM_SHAPES order in the
-/// Python exporter): v_z (512,512), u_z (512,64), w_o (256,512),
-/// w_a (64,512), b_z (512), w_out (256,512), b_out (256), all f32 LE.
+/// Python exporter, exact row-major match with `WorldModel`):
+/// v_z (64,512), u_z (512,64), w_o (512,256), w_a (512,64), b_z (512),
+/// w_out (256,512), b_out (256), all f32 LE.
 pub const STUDENT_WM_PAYLOAD_BYTES: usize = 4
-    * (WM_LATENT_DIM * WM_LATENT_DIM
+    * (WM_RANK * WM_LATENT_DIM
         + WM_LATENT_DIM * WM_RANK
-        + WM_EVENT_DIM * WM_LATENT_DIM
-        + WM_ACTION_DIM * WM_LATENT_DIM
+        + WM_LATENT_DIM * WM_EVENT_DIM
+        + WM_LATENT_DIM * WM_ACTION_DIM
         + WM_LATENT_DIM
         + WM_EVENT_DIM * WM_LATENT_DIM
         + WM_EVENT_DIM);
@@ -155,13 +156,16 @@ fn validate_header_prefix(
     Ok(())
 }
 
-/// Distilled reward critic inference head: `q(s) = W2^T tanh(W1^T s + b1) + b2`.
+/// Distilled reward critic inference head: `q(s) = W2^T tanh(W1 s + b1) + b2`.
 ///
-/// Weights are allocated once at load time; [`Self::predict_action_values`]
-/// runs with stack scratch only (zero heap on the hot path).
+/// `w1` is stored row-major as `(CRITIC_HIDDEN_DIM, CRITIC_INPUT_DIM)` =
+/// `(256, 512)`, matching both PyTorch `nn.Linear(512, 256).weight` and
+/// `train_reward_critic.py`'s `CRITIC_SHAPES` directly for contiguous
+/// AVX2-friendly dot products. Weights are allocated once at load time;
+/// [`Self::predict_action_values`] runs with stack scratch only (zero heap).
 #[derive(Clone, Debug)]
 pub struct RewardCriticHead {
-    /// Row-major (512, 256) first-layer matrix.
+    /// Row-major (256, 512) first-layer matrix.
     w1: Box<[f32]>,
     /// (256,) first-layer bias.
     b1: Box<[f32]>,
@@ -177,20 +181,30 @@ impl RewardCriticHead {
         // Stack scratch only: no allocation on the hot path.
         let mut hidden = [0f32; CRITIC_HIDDEN_DIM];
         for j in 0..CRITIC_HIDDEN_DIM {
-            let mut acc = self.b1[j];
-            let col = &self.w1[j * CRITIC_INPUT_DIM..(j + 1) * CRITIC_INPUT_DIM];
-            for i in 0..CRITIC_INPUT_DIM {
-                acc += col[i] * state_512[i];
+            let row = &self.w1[j * CRITIC_INPUT_DIM..(j + 1) * CRITIC_INPUT_DIM];
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut s3 = 0.0f32;
+            for k in 0..(CRITIC_INPUT_DIM / 4) {
+                let i = k * 4;
+                s0 += row[i] * state_512[i];
+                s1 += row[i + 1] * state_512[i + 1];
+                s2 += row[i + 2] * state_512[i + 2];
+                s3 += row[i + 3] * state_512[i + 3];
             }
-            hidden[j] = acc.tanh();
+            hidden[j] = (self.b1[j] + (s0 + s1) + (s2 + s3)).tanh();
         }
         let mut q = [0f32; CRITIC_ACTION_DIM];
         for k in 0..CRITIC_ACTION_DIM {
-            let mut acc = self.b2[k];
-            for j in 0..CRITIC_HIDDEN_DIM {
-                acc += self.w2[j * CRITIC_ACTION_DIM + k] * hidden[j];
+            q[k] = self.b2[k];
+        }
+        for j in 0..CRITIC_HIDDEN_DIM {
+            let h = hidden[j];
+            let row = &self.w2[j * CRITIC_ACTION_DIM..(j + 1) * CRITIC_ACTION_DIM];
+            for k in 0..CRITIC_ACTION_DIM {
+                q[k] += row[k] * h;
             }
-            q[k] = acc;
         }
         q
     }
@@ -292,19 +306,25 @@ pub fn load_student_weights_bin(
         });
     }
 
-    // Distilled observation head: w_out (256x512) then b_out (256), located
-    // after v_z, u_z, w_o, w_a and b_z in WM_SHAPES order.
-    let w_out_off = 4
-        * (WM_LATENT_DIM * WM_LATENT_DIM
-            + WM_LATENT_DIM * WM_RANK
-            + WM_EVENT_DIM * WM_LATENT_DIM
-            + WM_ACTION_DIM * WM_LATENT_DIM
-            + WM_LATENT_DIM);
-    let w_out_end = w_out_off + 4 * WM_EVENT_DIM * WM_LATENT_DIM;
-    let b_out_end = w_out_end + 4 * WM_EVENT_DIM;
-    let w_out: &[f32] = bytemuck_slice(&payload[w_out_off..w_out_end]);
-    let b_out: &[f32] = bytemuck_slice(&payload[w_out_end..b_out_end]);
-    if !wm.load_distilled_params(w_out, b_out) {
+    // Load ALL seven distilled WorldModel matrices (exact WM_SHAPES order):
+    // v_z (64×512), u_z (512×64), w_o (512×256), w_a (512×64), b_z (512),
+    // w_out (256×512), b_out (256).
+    let mut off = 0usize;
+    let take = |off: &mut usize, count: usize| -> Box<[f32]> {
+        let end = *off + count * 4;
+        let v = decode_f32_le(&payload[*off..end]);
+        *off = end;
+        v
+    };
+    let v_z = take(&mut off, WM_RANK * WM_LATENT_DIM);
+    let u_z = take(&mut off, WM_LATENT_DIM * WM_RANK);
+    let w_o = take(&mut off, WM_LATENT_DIM * WM_EVENT_DIM);
+    let w_a = take(&mut off, WM_LATENT_DIM * WM_ACTION_DIM);
+    let b_z = take(&mut off, WM_LATENT_DIM);
+    let w_out = take(&mut off, WM_EVENT_DIM * WM_LATENT_DIM);
+    let b_out = take(&mut off, WM_EVENT_DIM);
+    debug_assert_eq!(off, STUDENT_WM_PAYLOAD_BYTES);
+    if !wm.load_full_distilled(&v_z, &u_z, &w_o, &w_a, &b_z, &w_out, &b_out) {
         return Err(ModelLoadError::DimensionMismatch);
     }
 
@@ -373,10 +393,10 @@ pub fn load_critic_weights_bin(path: &Path) -> Result<RewardCriticHead, ModelLoa
     let b1_end = w1_end + 4 * CRITIC_HIDDEN_DIM;
     let w2_end = b1_end + 4 * CRITIC_HIDDEN_DIM * CRITIC_ACTION_DIM;
     Ok(RewardCriticHead {
-        w1: bytemuck_vec(&payload[0..w1_end]),
-        b1: bytemuck_vec(&payload[w1_end..b1_end]),
-        w2: bytemuck_vec(&payload[b1_end..w2_end]),
-        b2: bytemuck_vec(&payload[w2_end..CRITIC_PAYLOAD_BYTES]),
+        w1: decode_f32_le(&payload[0..w1_end]),
+        b1: decode_f32_le(&payload[w1_end..b1_end]),
+        w2: decode_f32_le(&payload[b1_end..w2_end]),
+        b2: decode_f32_le(&payload[w2_end..CRITIC_PAYLOAD_BYTES]),
     })
 }
 
@@ -423,21 +443,14 @@ pub fn load_calibration_bins_bin(path: &Path) -> Result<CalibrationTable, ModelL
     })
 }
 
-/// Zero-copy reinterpretation of a 4-byte-aligned f32 LE slice.
-fn bytemuck_slice(bytes: &[u8]) -> &[f32] {
-    bytemuck_cast(bytes)
-}
-
-/// Copy a 4-byte-aligned f32 LE slice into a `Box<[f32]>`.
-fn bytemuck_vec(bytes: &[u8]) -> Box<[f32]> {
-    bytemuck_cast(bytes).to_vec().into_boxed_slice()
-}
-
-#[cfg(target_endian = "little")]
-fn bytemuck_cast(bytes: &[u8]) -> &[f32] {
-    // SAFETY: every call site slices on 4-byte boundaries derived from the
-    // fixed artifact layout, and f32 has no alignment requirement beyond 1.
-    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4) }
+/// Safe little-endian `f32` decoder (cold load path only; zero `unsafe`,
+/// alignment-independent on every architecture).
+fn decode_f32_le(bytes: &[u8]) -> Box<[f32]> {
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    out.into_boxed_slice()
 }
 
 #[cfg(test)]
@@ -474,11 +487,11 @@ mod tests {
         // ---- KWMST01 student binary ----
         let student_path = dir.join("student.bin");
         let mut payload = Vec::new();
-        // WM_SHAPES order: v_z, u_z, w_o, w_a, b_z, w_out, b_out.
-        push_f32s(&mut payload, &det_vals(WM_LATENT_DIM * WM_LATENT_DIM, 0.01));
+        // WM_SHAPES order: v_z (64×512), u_z (512×64), w_o (512×256), w_a (512×64), b_z, w_out, b_out.
+        push_f32s(&mut payload, &det_vals(WM_RANK * WM_LATENT_DIM, 0.01));
         push_f32s(&mut payload, &det_vals(WM_LATENT_DIM * WM_RANK, 0.02));
-        push_f32s(&mut payload, &det_vals(WM_EVENT_DIM * WM_LATENT_DIM, 0.03));
-        push_f32s(&mut payload, &det_vals(WM_ACTION_DIM * WM_LATENT_DIM, 0.04));
+        push_f32s(&mut payload, &det_vals(WM_LATENT_DIM * WM_EVENT_DIM, 0.03));
+        push_f32s(&mut payload, &det_vals(WM_LATENT_DIM * WM_ACTION_DIM, 0.04));
         push_f32s(&mut payload, &det_vals(WM_LATENT_DIM, 0.05));
         // Distinctive w_out/b_out so the distilled head is verifiable.
         push_f32s(&mut payload, &vec![0.25f32; WM_EVENT_DIM * WM_LATENT_DIM]);

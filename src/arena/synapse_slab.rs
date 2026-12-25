@@ -70,6 +70,10 @@ pub struct SynapseSlabAllocator {
     pub importance: Vec<f32>,
     pub delays_us: Vec<u32>,
     pub alive: Vec<bool>,
+    /// Phase 18.1 — 64-bit packed liveness bitmap (`cap.div_ceil(64)` words,
+    /// 128 KiB at 1M slots — fits inside L2 cache). Enables `trailing_zeros()`
+    /// iteration over alive synapses without scanning all 1_048_576 slots.
+    alive_bitset: Vec<u64>,
 
     // Phase 11 Step 1A: zero-heap intrusive adjacency lists.
     // `first_out[n]` heads the outgoing chain of neuron `n` (linked via
@@ -103,6 +107,7 @@ impl SynapseSlabAllocator {
             importance: vec![0.0; cap],
             delays_us: vec![0; cap],
             alive: vec![false; cap],
+            alive_bitset: vec![0u64; cap.div_ceil(64)],
             first_out: vec![SYNAPSE_NONE; NEURON_CAPACITY],
             next_out: vec![SYNAPSE_NONE; cap],
             first_in: vec![SYNAPSE_NONE; NEURON_CAPACITY],
@@ -187,6 +192,7 @@ impl SynapseSlabAllocator {
         self.importance[slot] = 0.0;
         self.delays_us[slot] = delay_us;
         self.alive[slot] = true;
+        self.alive_bitset[slot >> 6] |= 1u64 << (slot & 63);
         self.alive_count += 1;
         self.link_slot(slot);
         Some(slot as u32)
@@ -197,6 +203,7 @@ impl SynapseSlabAllocator {
         if self.alive[slot] {
             self.unlink_slot(slot);
             self.alive[slot] = false;
+            self.alive_bitset[slot >> 6] &= !(1u64 << (slot & 63));
             // Phase 18 Step 3A: a freed slot must never carry stale
             // lazy-decay state into its next life.
             self.last_elig_us[slot] = 0;
@@ -206,6 +213,39 @@ impl SynapseSlabAllocator {
             self.alive_count -= 1;
             self.free_slots.push(slot as u32);
         }
+    }
+
+    /// Zero-heap bitset-accelerated iteration over every alive synapse slot
+    /// (`trailing_zeros()` skips empty 64-slot blocks in a single instruction).
+    #[inline]
+    pub fn for_each_alive(&self, mut f: impl FnMut(usize)) {
+        for (word_idx, &word_val) in self.alive_bitset.iter().enumerate() {
+            let mut w = word_val;
+            let base = word_idx << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let s = base + tz;
+                if s < self.capacity {
+                    f(s);
+                }
+                w &= w - 1;
+            }
+        }
+    }
+
+    /// Bitset-accelerated mean weight across all alive synapses (zero heap).
+    #[inline]
+    pub fn mean_alive_weight(&self) -> f32 {
+        if self.alive_count == 0 {
+            return 0.0;
+        }
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        self.for_each_alive(|s| {
+            sum += self.weights[s];
+            cnt += 1;
+        });
+        if cnt == 0 { 0.0 } else { sum / cnt as f32 }
     }
 
     /// Public single-slot release: unlinks the slot from the intrusive
@@ -218,12 +258,22 @@ impl SynapseSlabAllocator {
     }
 
     /// Prune synapses with |w| below `threshold` (returns count pruned).
+    /// Phase 18.1: iterates `alive_bitset` via `trailing_zeros()` instead of
+    /// scanning all `1_048_576` slots. Zero heap allocation.
     pub fn prune_weak_synapses(&mut self, threshold: f32) -> usize {
         let mut pruned = 0;
-        for s in 0..self.capacity {
-            if self.alive[s] && self.weights[s].abs() < threshold {
-                self.free_slot(s);
-                pruned += 1;
+        let n_words = self.alive_bitset.len();
+        for word_idx in 0..n_words {
+            let mut w = self.alive_bitset[word_idx];
+            let base = word_idx << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let s = base + tz;
+                w &= w - 1;
+                if s < self.capacity && self.alive[s] && self.weights[s].abs() < threshold {
+                    self.free_slot(s);
+                    pruned += 1;
+                }
             }
         }
         pruned
@@ -233,21 +283,29 @@ impl SynapseSlabAllocator {
     /// unused synapses (|w| < `threshold`) back to the `free_slots` stack,
     /// but NEVER sever an outgoing synapse sourced from an
     /// `EndogenousPacemaker` seed neuron (Boundary 3: the endogenous rhythm
-    /// is guaranteed forever). Zero heap; slots return through the intrusive
-    /// adjacency unlink + fixed `free_slots` stack.
+    /// is guaranteed forever). Zero heap; Phase 18.1 bitset-accelerated.
     pub fn prune_weak_plastic_synapses(
         &mut self,
         arena: &NeuronArena,
         threshold: f32,
     ) -> usize {
         let mut pruned = 0;
-        for s in 0..self.capacity {
-            if self.alive[s]
-                && !arena.is_pacemaker(self.sources[s])
-                && self.weights[s].abs() < threshold
-            {
-                self.free_slot(s);
-                pruned += 1;
+        let n_words = self.alive_bitset.len();
+        for word_idx in 0..n_words {
+            let mut w = self.alive_bitset[word_idx];
+            let base = word_idx << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let s = base + tz;
+                w &= w - 1;
+                if s < self.capacity
+                    && self.alive[s]
+                    && !arena.is_pacemaker(self.sources[s])
+                    && self.weights[s].abs() < threshold
+                {
+                    self.free_slot(s);
+                    pruned += 1;
+                }
             }
         }
         pruned
@@ -291,10 +349,12 @@ impl SynapseSlabAllocator {
         self.next_out.fill(SYNAPSE_NONE);
         self.first_in.fill(SYNAPSE_NONE);
         self.next_in.fill(SYNAPSE_NONE);
+        self.alive_bitset.fill(0);
         let mut alive = 0usize;
         for s in (0..self.capacity).rev() {
             if self.alive[s] {
                 alive += 1;
+                self.alive_bitset[s >> 6] |= 1u64 << (s & 63);
             } else {
                 self.free_slots.push(s as u32);
             }

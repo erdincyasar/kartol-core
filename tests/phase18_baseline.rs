@@ -798,13 +798,16 @@ fn audit_eligibility_vec_and_three_factor_astrocyte_gate() {
         slabs.metaplasticity[syn as usize]
     );
     // The astro gate scales dw: with gate 0.15 the same update moves the
-    // weight by ~0.15x of the ungated delta (metaplasticity reset first).
+    // weight by ~0.15x of the ungated delta (metaplasticity & importance reset
+    // so Phase 18 Step 3C importance protection does not confound the ratio).
     slabs.metaplasticity[syn as usize] = 0.0;
+    slabs.importance[syn as usize] = 0.0;
     slabs.weights[syn as usize] = 1.0;
     let w_before = slabs.weights[syn as usize];
     stdp.apply_astrocyte_gated(&mut slabs, syn, 0.0, 1.0, 0.0, 3.0, 1.0);
     let dw_full = slabs.weights[syn as usize] - w_before;
     slabs.metaplasticity[syn as usize] = 0.0;
+    slabs.importance[syn as usize] = 0.0;
     slabs.weights[syn as usize] = 1.0;
     stdp.apply_astrocyte_gated(&mut slabs, syn, 0.0, 1.0, 0.0, 3.0, 0.15);
     let dw_gated = slabs.weights[syn as usize] - 1.0;
@@ -829,4 +832,108 @@ fn audit_eligibility_vec_and_three_factor_astrocyte_gate() {
          astro scaling verified (full dw={dw_full:.6}, gated dw={dw_gated:.6})",
         stdp.w_max
     );
+}
+
+/// Phase 18.1 — End-to-end Python exporter -> Rust loader binary cross-parity:
+/// runs `split_dataset.py`, `train_world_model_distill.py --dry-run`, and
+/// `train_reward_critic.py --dry-run`, then loads ALL THREE generated binaries
+/// (`student_weights.bin`, `critic_weights.bin`, `calibration_bins.bin`) with
+/// Rust's `load_student_weights_bin`, `load_critic_weights_bin`, and
+/// `load_calibration_bins_bin`, proving exact FNV-1a and matrix shape parity.
+#[test]
+fn python_rust_a100_binary_cross_parity() {
+    use std::fs;
+    use std::process::Command;
+
+    use kartol_core::cognition::{
+        load_calibration_bins_bin, load_critic_weights_bin, load_student_weights_bin, WorldModel,
+        WM_ACTION_DIM, WM_EVENT_DIM,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("kartol_py_rs_parity_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+
+    // 1) Synthetic JSONL event stream -> shared leakage-free split manifest.
+    let events_path = tmp.join("events.jsonl");
+    let mut lines = String::new();
+    for i in 0..60 {
+        lines.push_str(&format!(
+            "{{\"project_id\":\"proj_{}\",\"source\":\"s_{}\",\"text\":\"event {} payload\"}}\n",
+            i % 10,
+            i % 10,
+            i
+        ));
+    }
+    fs::write(&events_path, lines).expect("write events.jsonl");
+
+    let split_dir = tmp.join("split");
+    let st = Command::new("python3")
+        .args([
+            "tools/training/split_dataset.py",
+            "--events",
+            events_path.to_str().unwrap(),
+            "--out-dir",
+            split_dir.to_str().unwrap(),
+        ])
+        .status()
+        .expect("spawn split_dataset.py");
+    assert!(st.success(), "split_dataset.py failed");
+    let manifest = split_dir.join("split_manifest.json");
+
+    // 2) Run Eğitim 2 (--dry-run) -> student_weights.bin (KWMST01).
+    let wm_dir = tmp.join("wm_out");
+    let st = Command::new("python3")
+        .args([
+            "tools/training/train_world_model_distill.py",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--out-dir",
+            wm_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .status()
+        .expect("spawn train_world_model_distill.py");
+    assert!(st.success(), "train_world_model_distill.py --dry-run failed");
+
+    // 3) Run Eğitim 3 (--dry-run) -> critic_weights.bin (KCRIT01) + calibration_bins.bin (KCALB01).
+    let cr_dir = tmp.join("critic_out");
+    let st = Command::new("python3")
+        .args([
+            "tools/training/train_reward_critic.py",
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--out-dir",
+            cr_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .status()
+        .expect("spawn train_reward_critic.py");
+    assert!(st.success(), "train_reward_critic.py --dry-run failed");
+
+    // 4) Load ALL THREE Python-produced binaries into Rust!
+    let mut wm = WorldModel::new(99);
+    let mut slabs = SynapseSlabAllocator::new(4_096);
+    load_student_weights_bin(&wm_dir.join("student_weights.bin"), &mut wm, &mut slabs)
+        .expect("Rust must load Python-exported KWMST01 student_weights.bin");
+    let pred = wm.step_and_predict(&[0.25f32; WM_EVENT_DIM], &[0.1f32; WM_ACTION_DIM]);
+    assert!(pred.iter().all(|v| v.is_finite()));
+    assert!(slabs.alive_count > 0, "sparse synapse packets must populate slabs");
+
+    let critic = load_critic_weights_bin(&cr_dir.join("critic_weights.bin"))
+        .expect("Rust must load Python-exported KCRIT01 critic_weights.bin");
+    let q_vals = critic.predict_action_values(&[0.1f32; 512]);
+    assert!(q_vals.iter().all(|v| v.is_finite()));
+
+    let calib = load_calibration_bins_bin(&cr_dir.join("calibration_bins.bin"))
+        .expect("Rust must load Python-exported KCALB01 calibration_bins.bin");
+    let p_lo = calib.calibrate(0.1);
+    let p_hi = calib.calibrate(0.9);
+    assert!(
+        (0.0..=1.0).contains(&p_lo) && (0.0..=1.0).contains(&p_hi) && p_hi >= p_lo,
+        "calibrated probabilities must be monotonic in [0, 1] (lo={p_lo}, hi={p_hi})"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+    println!("Python->Rust A100 binary cross-parity OK (KWMST01 + KCRIT01 + KCALB01)");
 }

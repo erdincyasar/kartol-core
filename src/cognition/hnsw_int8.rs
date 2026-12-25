@@ -19,7 +19,8 @@
 //!   worker whose `try_submit` NEVER blocks — a full queue drops the request
 //!   and returns `false` immediately.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -59,56 +60,80 @@ const MAGIC: &[u8; 5] = b"KHNSW";
 pub struct QuantizedVec1024 {
     pub q: [i8; HNSW_DIM],
     pub scale: f32,
+    /// Precomputed `1.0 / ||q||_2` (0.0 for zero vectors). Eliminates
+    /// recomputing 2048 `i8->f32` conversions + 2 `sqrt`s on every edge.
+    pub inv_norm: f32,
 }
 
 impl QuantizedVec1024 {
-    /// Quantize a 1024-D f32 vector.
+    /// Quantize a 1024-D f32 vector and cache its inverse integer L2 norm.
     pub fn from_f32(x: &[f32; HNSW_DIM]) -> Self {
         let max_abs = x
             .iter()
             .fold(0.0f32, |m, v| if v.abs() > m { v.abs() } else { m });
         let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
         let mut q = [0i8; HNSW_DIM];
+        let mut norm_sq = 0i64;
         for (i, v) in x.iter().enumerate() {
             let r = v / scale;
             let r = if r > 127.5 { 127.0 } else if r < -127.5 { -127.0 } else { r };
-            q[i] = r.round() as i8;
+            let qi = r.round() as i8;
+            q[i] = qi;
+            let qi64 = i64::from(qi);
+            norm_sq += qi64 * qi64;
         }
-        QuantizedVec1024 { q, scale }
+        let inv_norm = if norm_sq > 0 {
+            1.0 / (norm_sq as f32).sqrt()
+        } else {
+            0.0
+        };
+        QuantizedVec1024 { q, scale, inv_norm }
     }
 
-    /// Exact integer dot product of two quantized vectors.
+    /// Reconstruct from persisted `q` and `scale`, computing `inv_norm` once.
+    pub fn from_raw(q: [i8; HNSW_DIM], scale: f32) -> Self {
+        let mut norm_sq = 0i64;
+        for &qi in &q {
+            let qi64 = i64::from(qi);
+            norm_sq += qi64 * qi64;
+        }
+        let inv_norm = if norm_sq > 0 {
+            1.0 / (norm_sq as f32).sqrt()
+        } else {
+            0.0
+        };
+        QuantizedVec1024 { q, scale, inv_norm }
+    }
+
+    /// Exact integer dot product of two quantized vectors (4-way unrolled for
+    /// LLVM AVX2 auto-vectorization).
+    #[inline]
     pub fn dot_i32(&self, other: &QuantizedVec1024) -> i64 {
-        let mut acc = 0i64;
-        for i in 0..HNSW_DIM {
-            acc += i64::from(self.q[i]) * i64::from(other.q[i]);
+        let mut s0 = 0i32;
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
+        let mut s3 = 0i32;
+        for k in 0..(HNSW_DIM / 4) {
+            let i = k * 4;
+            s0 += i32::from(self.q[i]) * i32::from(other.q[i]);
+            s1 += i32::from(self.q[i + 1]) * i32::from(other.q[i + 1]);
+            s2 += i32::from(self.q[i + 2]) * i32::from(other.q[i + 2]);
+            s3 += i32::from(self.q[i + 3]) * i32::from(other.q[i + 3]);
         }
-        acc
+        i64::from(s0) + i64::from(s1) + i64::from(s2) + i64::from(s3)
     }
 
-    /// Cosine similarity reconstructed from the quantized values.
-    ///
-    /// `dot(q_a, q_b) / (||q_a|| * ||q_b||)` — the per-vector scales cancel
-    /// in the ratio; within 0.01 of the exact cosine on unit-norm inputs.
+    /// Cosine similarity reconstructed from the quantized values using cached
+    /// `inv_norm` (O(1024) integer MACs only; zero `sqrt` on the hot path).
+    #[inline]
     pub fn cosine_approx(&self, other: &QuantizedVec1024) -> f32 {
-        let dot = self.dot_i32(other) as f32;
-        let na = norm_i32(&self.q);
-        let nb = norm_i32(&other.q);
-        if na == 0.0 || nb == 0.0 {
+        let prod = self.inv_norm * other.inv_norm;
+        if prod == 0.0 {
             0.0
         } else {
-            dot / (na * nb)
+            (self.dot_i32(other) as f32) * prod
         }
     }
-}
-
-fn norm_i32(q: &[i8; HNSW_DIM]) -> f32 {
-    let mut acc = 0.0f32;
-    for v in q {
-        let f = f32::from(*v);
-        acc += f * f;
-    }
-    acc.sqrt()
 }
 
 /// Exact cosine of two f32 vectors — the brute-force ground truth used by the
@@ -165,12 +190,61 @@ pub struct HnswSearchHit {
     pub score: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MaxCand {
+    score: f32,
+    node: usize,
+}
+impl PartialEq for MaxCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.node == other.node
+    }
+}
+impl Eq for MaxCand {}
+impl PartialOrd for MaxCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MaxCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| self.node.cmp(&other.node))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MinCand {
+    score: f32,
+    node: usize,
+}
+impl PartialEq for MinCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.node == other.node
+    }
+}
+impl Eq for MinCand {}
+impl PartialOrd for MinCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MinCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| other.node.cmp(&self.node))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Node {
     doc_id: u64,
     qv: QuantizedVec1024,
-    /// `links[layer][slot]` = neighbor node id (index into `nodes`).
-    links: Vec<Vec<usize>>,
+    /// `links[layer][slot]` = neighbor node id (`u32` halves link RAM at 1M scale).
+    links: Vec<Vec<u32>>,
 }
 
 /// HNSW graph over INT8-quantized 1024-D vectors (pure std, CPU-only).
@@ -227,7 +301,7 @@ impl HnswInt8Index {
             cur = self.greedy_descend(cur, node_id, l);
         }
 
-        // Beam-search insertion on each layer the node occupies.
+        // Beam-search insertion on each layer the node occupies (O(log ef) heaps).
         let mut top_candidates: Vec<(f32, usize)> = Vec::new();
         for l in (0..=level.min(self.top_layer)).rev() {
             let mut ep: Vec<usize> = top_candidates.iter().map(|&(_, c)| c).collect();
@@ -235,33 +309,39 @@ impl HnswInt8Index {
                 ep.push(cur);
             }
             let mut visited: HashSet<usize> = ep.iter().copied().collect();
-            let mut frontier: Vec<(f32, usize)> =
-                ep.iter().map(|&e| (self.sim(node_id, e), e)).collect();
-            let mut results: Vec<(f32, usize)> = frontier.clone();
-            while !frontier.is_empty() {
-                let (cf, c) = pop_max(&mut frontier);
-                let worst = min_score(&results);
-                if results.len() >= HNSW_EF_CONSTRUCTION && cf < worst {
+            let mut frontier: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(HNSW_EF_CONSTRUCTION);
+            let mut results: BinaryHeap<MinCand> = BinaryHeap::with_capacity(HNSW_EF_CONSTRUCTION + 1);
+            for &e in &ep {
+                let s = self.sim(node_id, e);
+                frontier.push(MaxCand { score: s, node: e });
+                results.push(MinCand { score: s, node: e });
+            }
+            while let Some(MaxCand { score: cf, node: c }) = frontier.pop() {
+                if results.len() >= HNSW_EF_CONSTRUCTION
+                    && results.peek().is_some_and(|w| cf < w.score)
+                {
                     break;
                 }
-                let neighbors = self.nodes[c].links[l].clone();
-                for n in neighbors {
+                for &n_u32 in &self.nodes[c].links[l] {
+                    let n = n_u32 as usize;
                     if !visited.insert(n) {
                         continue;
                     }
                     let s = self.sim(node_id, n);
-                    let worst = min_score(&results);
-                    if results.len() < HNSW_EF_CONSTRUCTION || s > worst {
-                        frontier.push((s, n));
-                        results.push((s, n));
+                    if results.len() < HNSW_EF_CONSTRUCTION
+                        || results.peek().is_none_or(|w| s > w.score)
+                    {
+                        frontier.push(MaxCand { score: s, node: n });
+                        results.push(MinCand { score: s, node: n });
                         if results.len() > HNSW_EF_CONSTRUCTION {
-                            pop_min(&mut results);
+                            results.pop();
                         }
                     }
                 }
             }
-            let mut conn = results;
-            conn.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut conn: Vec<(f32, usize)> =
+                results.into_iter().map(|r| (r.score, r.node)).collect();
+            conn.sort_by(|a, b| b.0.total_cmp(&a.0));
             conn.truncate(HNSW_EF_CONSTRUCTION);
             top_candidates = conn.clone();
             let m = if l == 0 { HNSW_M0 } else { HNSW_M };
@@ -273,17 +353,17 @@ impl HnswInt8Index {
                 if cand == node_id {
                     continue;
                 }
-                self.nodes[node_id].links[l].push(cand);
-                self.nodes[cand].links[l].push(node_id);
+                self.nodes[node_id].links[l].push(cand as u32);
+                self.nodes[cand].links[l].push(node_id as u32);
                 selected += 1;
                 // Shrink over-connected neighbors back to M (M0 on layer 0).
                 let cap = if l == 0 { HNSW_M0 } else { HNSW_M };
                 if self.nodes[cand].links[l].len() > cap {
-                    let mut nl: Vec<(f32, usize)> = self.nodes[cand].links[l]
+                    let mut nl: Vec<(f32, u32)> = self.nodes[cand].links[l]
                         .iter()
-                        .map(|&x| (self.sim(cand, x), x))
+                        .map(|&x| (self.sim(cand, x as usize), x))
                         .collect();
-                    nl.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                    nl.sort_by(|a, b| b.0.total_cmp(&a.0));
                     nl.truncate(cap);
                     self.nodes[cand].links[l] = nl.into_iter().map(|(_, x)| x).collect();
                 }
@@ -297,6 +377,7 @@ impl HnswInt8Index {
     }
 
     /// Approximate top-k cosine search; hits sorted by score descending.
+    /// Zero per-node neighbor cloning; O(log ef) BinaryHeap frontier/results.
     pub fn search(
         &self,
         query: &[f32; HNSW_DIM],
@@ -313,41 +394,40 @@ impl HnswInt8Index {
             cur = self.greedy_descend_q(cur, &qv, l);
         }
         let ef = ef_search.max(k).max(1);
-        let mut visited: HashSet<usize> = HashSet::new();
+        let mut visited: HashSet<usize> = HashSet::with_capacity(ef * 2);
         visited.insert(cur);
         let s0 = self.sim_q(&qv, cur);
-        let mut frontier: Vec<(f32, usize)> = vec![(s0, cur)];
-        let mut results: Vec<(f32, usize)> = vec![(s0, cur)];
-        while !frontier.is_empty() {
-            let (cf, c) = pop_max(&mut frontier);
-            let worst = min_score(&results);
-            if results.len() >= ef && cf < worst {
+        let mut frontier: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef);
+        let mut results: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef + 1);
+        frontier.push(MaxCand { score: s0, node: cur });
+        results.push(MinCand { score: s0, node: cur });
+        while let Some(MaxCand { score: cf, node: c }) = frontier.pop() {
+            if results.len() >= ef && results.peek().is_some_and(|w| cf < w.score) {
                 break;
             }
-            let neighbors = self.nodes[c].links[0].clone();
-            for n in neighbors {
+            for &n_u32 in &self.nodes[c].links[0] {
+                let n = n_u32 as usize;
                 if !visited.insert(n) {
                     continue;
                 }
                 let s = self.sim_q(&qv, n);
-                let worst = min_score(&results);
-                if results.len() < ef || s > worst {
-                    frontier.push((s, n));
-                    results.push((s, n));
+                if results.len() < ef || results.peek().is_none_or(|w| s > w.score) {
+                    frontier.push(MaxCand { score: s, node: n });
+                    results.push(MinCand { score: s, node: n });
                     if results.len() > ef {
-                        pop_min(&mut results);
+                        results.pop();
                     }
                 }
             }
         }
         let mut hits: Vec<HnswSearchHit> = results
             .into_iter()
-            .map(|(s, n)| HnswSearchHit {
-                doc_id: self.nodes[n].doc_id,
-                score: s,
+            .map(|r| HnswSearchHit {
+                doc_id: self.nodes[r.node].doc_id,
+                score: r.score,
             })
             .collect();
-        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(k);
         hits
     }
@@ -362,14 +442,14 @@ impl HnswInt8Index {
         self.nodes.is_empty()
     }
 
-    /// Rough RAM estimate (quantized vectors + link lists + maps + slack).
+    /// Rough RAM estimate (quantized vectors + u32 link lists + maps + slack).
     pub fn estimated_ram_bytes(&self) -> usize {
-        let vecs = self.nodes.len() * (HNSW_DIM + 4);
+        let vecs = self.nodes.len() * (HNSW_DIM + 8);
         let links: usize = self
             .nodes
             .iter()
             .flat_map(|n| n.links.iter())
-            .map(|l| l.len() * std::mem::size_of::<usize>())
+            .map(|l| l.len() * std::mem::size_of::<u32>())
             .sum();
         vecs + links + self.nodes.len() * 64 + (1 << 16)
     }
@@ -452,7 +532,7 @@ impl HnswInt8Index {
             p += 8;
             let nlev = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
             p += 4;
-            let mut links: Vec<Vec<usize>> = Vec::with_capacity(nlev);
+            let mut links: Vec<Vec<u32>> = Vec::with_capacity(nlev);
             for _ in 0..nlev {
                 let llen = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize;
                 p += 4;
@@ -464,7 +544,7 @@ impl HnswInt8Index {
                 }
                 let mut l = Vec::with_capacity(llen);
                 for _ in 0..llen {
-                    l.push(u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as usize);
+                    l.push(u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()));
                     p += 4;
                 }
                 links.push(l);
@@ -472,7 +552,7 @@ impl HnswInt8Index {
             doc_to_node.insert(doc_id, node_id);
             nodes.push(Node {
                 doc_id,
-                qv: QuantizedVec1024 { q, scale },
+                qv: QuantizedVec1024::from_raw(q, scale),
                 links,
             });
         }
@@ -511,7 +591,8 @@ impl HnswInt8Index {
         let mut best = self.sim(target, cur);
         loop {
             let mut improved = false;
-            for &n in &self.nodes[cur].links[layer] {
+            for &n_u32 in &self.nodes[cur].links[layer] {
+                let n = n_u32 as usize;
                 let s = self.sim(target, n);
                 if s > best {
                     best = s;
@@ -529,7 +610,8 @@ impl HnswInt8Index {
         let mut best = self.sim_q(qv, cur);
         loop {
             let mut improved = false;
-            for &n in &self.nodes[cur].links[layer] {
+            for &n_u32 in &self.nodes[cur].links[layer] {
+                let n = n_u32 as usize;
                 let s = self.sim_q(qv, n);
                 if s > best {
                     best = s;
@@ -555,39 +637,6 @@ fn read_u64(buf: &[u8], p: &mut usize) -> Result<[u8; 8], std::io::Error> {
     a.copy_from_slice(&buf[*p..*p + 8]);
     *p += 8;
     Ok(a)
-}
-
-/// Remove and return the element with the highest score (max-first pop).
-fn pop_max(v: &mut Vec<(f32, usize)>) -> (f32, usize) {
-    let mut mi = 0;
-    for i in 1..v.len() {
-        if v[i].0 > v[mi].0 {
-            mi = i;
-        }
-    }
-    v.swap_remove(mi)
-}
-
-/// Remove and return the element with the lowest score (min-first pop).
-fn pop_min(v: &mut Vec<(f32, usize)>) -> (f32, usize) {
-    let mut mi = 0;
-    for i in 1..v.len() {
-        if v[i].0 < v[mi].0 {
-            mi = i;
-        }
-    }
-    v.swap_remove(mi)
-}
-
-/// Lowest score currently held (the beam's cutoff), or `-inf` when empty.
-fn min_score(v: &[(f32, usize)]) -> f32 {
-    let mut m = f32::NEG_INFINITY;
-    for &(s, _) in v {
-        if m == f32::NEG_INFINITY || s < m {
-            m = s;
-        }
-    }
-    m
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -655,20 +704,20 @@ pub struct HnswJobResult {
 /// NEVER blocks: when the bounded queue (capacity 16) is full it returns
 /// `false` immediately and the caller drops the request.
 pub struct HnswWorkerHandle {
-    tx: SyncSender<HnswJob>,
+    tx: Option<SyncSender<HnswJob>>,
     rx: Mutex<Receiver<HnswJobResult>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HnswWorkerHandle {
-    /// Spawn the worker around a cloned index snapshot.
+    /// Spawn the worker around an index snapshot.
     pub fn spawn(index: HnswInt8Index) -> Self {
         let (tx, rx): (SyncSender<HnswJob>, Receiver<HnswJob>) = mpsc::sync_channel(16);
         let (rtx, rrx): (SyncSender<HnswJobResult>, Receiver<HnswJobResult>) =
             mpsc::sync_channel(16);
         let idx = Arc::new(Mutex::new(index));
         let handle = std::thread::spawn(move || {
-            // Drain loop: exits when the sender is dropped.
+            // Drain loop: exits cleanly as soon as `tx` is dropped.
             while let Ok(job) = rx.recv() {
                 let t0 = Instant::now();
                 let hits = {
@@ -684,7 +733,7 @@ impl HnswWorkerHandle {
             }
         });
         HnswWorkerHandle {
-            tx,
+            tx: Some(tx),
             rx: Mutex::new(rrx),
             worker: Mutex::new(Some(handle)),
         }
@@ -693,7 +742,7 @@ impl HnswWorkerHandle {
     /// Try to enqueue a job WITHOUT blocking. Returns `false` when the
     /// bounded queue is full or the worker is gone (hot loop must not stall).
     pub fn try_submit(&self, job: HnswJob) -> bool {
-        self.tx.try_send(job).is_ok()
+        self.tx.as_ref().is_some_and(|tx| tx.try_send(job).is_ok())
     }
 
     /// Poll one completed job result without blocking. `None` = nothing ready.
@@ -709,9 +758,12 @@ impl HnswWorkerHandle {
         }
     }
 
-    /// Wait for the worker to drain its queue and exit (cold path only —
-    /// never call from the SNN hot loop).
-    pub fn join(self) {
+    /// Close the submission channel and wait for the worker to drain and exit
+    /// (cold path only — never call from the SNN hot loop).
+    pub fn join(mut self) {
+        // Drop sender BEFORE joining so the worker's `rx.recv()` loop exits
+        // instead of deadlocking forever.
+        drop(self.tx.take());
         if let Some(h) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
@@ -866,7 +918,13 @@ mod tests {
 
     #[test]
     fn hnsw_worker_bounded_queue_never_blocks_hot_loop() {
-        let index = HnswInt8Index::new(3);
+        // Non-empty index so the worker does real search work while the hot
+        // loop floods the bounded queue (capacity 16).
+        let corpus = clustered_corpus(128, 909);
+        let mut index = HnswInt8Index::new(3);
+        for (i, v) in corpus.iter().enumerate() {
+            index.insert(i as u64, v);
+        }
         let handle = HnswWorkerHandle::spawn(index);
         // Submit far more jobs than the bounded capacity (16). None may block;
         // once full, try_submit returns false immediately.
@@ -875,15 +933,15 @@ mod tests {
         for i in 0..64 {
             if handle.try_submit(HnswJob {
                 doc_id: i as u64,
-                query: [0.0; HNSW_DIM],
+                query: corpus[i % corpus.len()],
             }) {
                 accepted += 1;
             }
         }
         let elapsed = t0.elapsed();
         assert!(
-            accepted <= 16,
-            "bounded queue overflowed: {accepted} accepted"
+            accepted >= 1 && accepted < 64,
+            "bounded queue must accept work and drop overflow cleanly (accepted={accepted})"
         );
         assert!(
             elapsed < std::time::Duration::from_millis(10),
@@ -891,5 +949,7 @@ mod tests {
         );
         // Poll never blocks either.
         let _ = handle.try_poll();
+        // Clean shutdown via join() must NEVER deadlock.
+        handle.join();
     }
 }

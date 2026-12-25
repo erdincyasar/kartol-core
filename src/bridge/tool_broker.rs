@@ -616,8 +616,7 @@ impl HostToolBroker {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let mut timeout_secs: u64 = 5;
-        if hnsw_index.is_some() || reranker_onnx.is_some() {
+        let timeout_secs: u64 = if hnsw_index.is_some() || reranker_onnx.is_some() {
             // Locate the reranker CLI relative to the broker root, with the
             // same current-dir fallback used for the query CLI.
             let reranker = self.root().join("tools/knowledge/reranker.py");
@@ -646,7 +645,7 @@ impl HostToolBroker {
                 cmd.arg("--reranker-onnx").arg(p);
             }
             // ONNX model loading can be slow on a cold cache.
-            timeout_secs = 12;
+            12
         } else {
             cmd.arg(&script)
                 .arg("--db")
@@ -678,8 +677,8 @@ impl HostToolBroker {
                 cmd.arg("--embed-model").arg(model).arg("--device").arg("cpu");
             }
             // Model loading can be slow on a cold cache; pure FTS5 stays snappy.
-            timeout_secs = if embed_model.is_some() { 12 } else { 5 };
-        }
+            if embed_model.is_some() { 12 } else { 5 }
+        };
         let mut child = match cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

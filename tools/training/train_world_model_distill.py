@@ -58,12 +58,13 @@ SNN_NEURONS = 65_536
 SNN_SYNAPSES = 1_048_576
 ESTIMATED_A100_HOURS = 30.0
 
-# Fixed order + shapes of the exported WorldModel matrices.
+# Fixed order + shapes of the exported WorldModel matrices (exact row-major
+# match with Rust `WorldModel` rank-64 factorized transition + readout).
 WM_SHAPES = (
-    ("v_z", (WM_LATENT_DIM, WM_LATENT_DIM)),
+    ("v_z", (WM_RANK, WM_LATENT_DIM)),
     ("u_z", (WM_LATENT_DIM, WM_RANK)),
-    ("w_o", (WM_EVENT_DIM, WM_LATENT_DIM)),
-    ("w_a", (WM_ACTION_DIM, WM_LATENT_DIM)),
+    ("w_o", (WM_LATENT_DIM, WM_EVENT_DIM)),
+    ("w_a", (WM_LATENT_DIM, WM_ACTION_DIM)),
     ("b_z", (WM_LATENT_DIM,)),
     ("w_out", (WM_EVENT_DIM, WM_LATENT_DIM)),
     ("b_out", (WM_EVENT_DIM,)),

@@ -696,3 +696,108 @@ fn full_phase18_stack_200_task_learning_and_forgetting_limits() {
     assert!(full.sm_selection_success > 0.7);
     assert!(full.epi_retention >= 0.5);
 }
+
+/// Phase 18.1 — Unified coupled cognitive loop integration proof:
+/// runs Sensory -> GlobalWorkspaceV2 (64×512D) -> WorldModel (512D/256D/64D)
+/// -> NeuromodulatorBus::route_prediction_error -> SelfModel (64×64) ->
+/// IntrinsicMotivation -> ActionSelection::select_contextual_with_motivation
+/// in ONE coupled loop, confirming non-zero broadcast flow, WM MSE drop vs
+/// persistence baseline, and verified SelfModel capability learning.
+#[test]
+fn coupled_cognitive_loop_gw_wm_sm_im_bg_end_to_end() {
+    use kartol_core::action::ActionSelection;
+    use kartol_core::modulator::NeuromodulatorBus;
+
+    let mut gw = GlobalWorkspaceV2::new();
+    let mut wm = WorldModel::new(0x1810);
+    let mut sm = SelfModel::default();
+    let im = IntrinsicMotivation::default();
+    let mut bg = ActionSelection::default();
+    let mut bus = NeuromodulatorBus::default();
+    bus.acetylcholine = 0.6;
+    bus.dopamine = 0.5;
+
+    let mut pattern_a = [0.0f32; 512];
+    let mut pattern_b = [0.0f32; 512];
+    for i in 0..512 {
+        pattern_a[i] = if i < 256 { 0.8 } else { -0.4 };
+        pattern_b[i] = if i < 256 { -0.4 } else { 0.8 };
+    }
+
+    let mut prev_event = [0.0f32; WM_EVENT_DIM];
+    let mut has_pred = false;
+    let mut wm_mse_late = 0.0f32;
+    let mut pers_mse_late = 0.0f32;
+    let mut late_steps = 0usize;
+
+    for step in 0..160usize {
+        let features = if step % 2 == 0 { pattern_a } else { pattern_b };
+        gw.submit_item(WorkspaceItem {
+            active: true,
+            source: WorkspaceSource::Sensory,
+            salience: 0.9,
+            novelty: 0.4,
+            prediction_error: 0.2,
+            confidence: 0.8,
+            timestamp_us: (step as u64) * 10_000,
+            features,
+        });
+        assert!(gw.compete_and_broadcast(bus.acetylcholine).is_some());
+
+        let mut wm_event = [0.0f32; WM_EVENT_DIM];
+        for i in 0..WM_EVENT_DIM {
+            wm_event[i] = 0.5 * (gw.broadcast_state[2 * i] + gw.broadcast_state[2 * i + 1]);
+        }
+        // Verify non-zero signal flows from GW into WM (never an all-zero echo chamber).
+        let norm_sq: f32 = wm_event.iter().map(|v| v * v).sum();
+        assert!(norm_sq > 1.0, "GW->WM event must carry live non-zero energy");
+
+        if has_pred {
+            let err = wm.observe_next_and_update(&wm_event, 0.05);
+            bus.route_prediction_error(err.mse.sqrt());
+            if step >= 100 {
+                wm_mse_late += err.mse;
+                pers_mse_late += WorldModel::persistence_mse(&prev_event, &wm_event);
+                late_steps += 1;
+            }
+        }
+        prev_event = wm_event;
+
+        let mut inputs = ActionUtilityInputs::default();
+        inputs.v_goal = [0.2, 0.5, 0.3, 0.2, 0.4, 0.1, 0.1, 0.1];
+        inputs.info_gain = [0.1, 0.7, 0.4, 0.1, 0.6, 0.2, 0.2, 0.0];
+        let (vals, probs) = im.evaluate(&inputs);
+        let prior = IntrinsicMotivation::project_to_core_evidence(&probs, &vals);
+        let chosen = bg.select_contextual_with_motivation(
+            [0.5, 0.5, 0.2, 0.1],
+            [0.2, 0.3, 0.1, 0.05],
+            prior,
+            bus.dopamine,
+        );
+        // Externally verified capability observation updates SelfModel.
+        sm.observe_capability(ActionSelection::core_index(chosen), true, 1.0, true);
+        // Unverified claim must NOT inflate slot 3.
+        sm.observe_capability(3, true, 1.0, false);
+
+        let mut wm_action = [0.0f32; WM_ACTION_DIM];
+        wm_action[(chosen as usize) % WM_ACTION_DIM] = 0.5;
+        let _ = wm.step_and_predict(&wm_event, &wm_action);
+        has_pred = true;
+    }
+
+    let avg_wm = wm_mse_late / late_steps as f32;
+    let avg_pers = pers_mse_late / late_steps as f32;
+    assert!(
+        avg_wm < avg_pers * 0.85,
+        "coupled GW->WM must beat persistence by >=15% (wm={avg_wm:.5}, pers={avg_pers:.5})"
+    );
+    assert_eq!(sm.capabilities[3].unverified_claims, 160);
+    assert!(
+        (sm.capabilities[3].expected_success() - 0.5).abs() < 1e-6,
+        "unverified claims must never inflate SelfModel slot 3"
+    );
+    assert!(
+        sm.capabilities.iter().any(|c| c.observations > 0 && c.expected_success() > 0.8),
+        "verified outcomes must update SelfModel Beta posteriors"
+    );
+}

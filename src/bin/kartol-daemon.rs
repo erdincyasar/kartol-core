@@ -1696,14 +1696,19 @@ fn main() -> io::Result<()> {
                     }
                     // Attentional prior (gamma_llm <= 0.25); full credit waits for world/social feedback.
                     bus.acetylcholine = (bus.acetylcholine + 0.15).min(1.0);
-                    // Phase 18 Step 2D — Qwen wireheading guard: a verdict
-                    // WITHOUT independent evidence (`tool_calls_made == 0` or
-                    // empty `evidence_summary`) is unverified self-talk and
-                    // must never earn a positive reward — no positive
-                    // `reinforce_context`, no positive delayed credit, and no
-                    // SelfModel confidence increase (the daemon has no live
-                    // SelfModel writes here; the guard simply keeps it that way).
+                    // Phase 18 Step 2D / 18.1 — Qwen wireheading guard + live
+                    // SelfModel Beta capability update: a verdict WITHOUT
+                    // independent evidence (`verdict_verified == false`) is
+                    // unverified self-talk — `observe_capability` records only
+                    // `unverified_claims` and never inflates `alpha`/`beta`,
+                    // while verified verdicts genuinely update the SelfModel.
                     let verdict_verified = verdict_has_independent_evidence(&v);
+                    self_model.observe_capability(
+                        ActionSelection::core_index(ActionCore::N_SUMMON_LLM),
+                        v.verdict == VerdictKind::Supported,
+                        v.confidence.clamp(0.05, 1.0),
+                        verdict_verified,
+                    );
                     if v.verdict == VerdictKind::Supported && verdict_verified {
                         action_sel.reinforce_context(
                             last_ctx_features,
@@ -2324,35 +2329,57 @@ fn main() -> io::Result<()> {
             let ws_focus = workspace.compete_and_broadcast();
             last_ws_focus = ws_focus;
 
-            // Phase 18 Step 6A — GlobalWorkspaceV2 ↔ WorldModel coupling.
-            // The V2 broadcast (512D) is folded to a 256D event vector; the
-            // WorldModel then (a) updates online on the previous prediction
-            // and routes the prediction error ONLY through
-            // `route_prediction_error` (ACh/NE — Boundary 1: serotonin is
-            // never touched), and (b) predicts the next event for the
-            // following cycle. Zero heap: fixed-size stack buffers only.
+            // Phase 18 Step 6A / 18.1 — Live GlobalWorkspaceV2 ↔ WorldModel
+            // coupling (zero-heap, stack-only). Populate a real 512D feature
+            // vector from live SNN sensory/associative membrane states,
+            // slow NMDA traces, and cognitive/epistemic signals so `gw_v2`
+            // and `world_model` never run in an all-zero echo chamber.
+            let mut gw_features = [0.0f32; 512];
+            for i in 0..384 {
+                gw_features[i] = arena.v[i].clamp(-2.0, 2.0) * 0.5;
+            }
+            for i in 0..64 {
+                gw_features[384 + i] = arena.s_trace[i].clamp(0.0, 2.0) * 0.5;
+            }
+            gw_features[448] = bus.dopamine.clamp(0.0, 1.0);
+            gw_features[449] = bus.noradrenaline.clamp(0.0, 1.0);
+            gw_features[450] = bus.acetylcholine.clamp(0.0, 1.0);
+            gw_features[451] = bus.serotonin.clamp(0.0, 1.0);
+            gw_features[452] = last_epistemic_err.clamp(0.0, 2.0) * 0.5;
+            gw_features[453] = ws_focus.salience.clamp(0.0, 2.2) / 2.2;
+            gw_features[454] = (last_surprise_z / 5.0).clamp(-1.0, 1.0);
+            gw_features[455] = last_wm_pe.clamp(0.0, 2.0) * 0.5;
+            for c in 0..4 {
+                gw_features[456 + c] = last_ctx_features[c].clamp(0.0, 1.0);
+            }
+            let gw_item = WorkspaceItem {
+                active: true,
+                source: if ws_focus.active {
+                    WorkspaceSource::Sensory
+                } else {
+                    WorkspaceSource::Internal
+                },
+                salience: (ws_focus.salience + 0.35 * last_epistemic_err + 0.25 * last_wm_pe)
+                    .clamp(0.0, 2.0),
+                novelty: last_wm_pe.min(1.0),
+                prediction_error: last_epistemic_err.max(last_wm_pe),
+                confidence: (1.0 - last_wm_pe).clamp(0.0, 1.0),
+                timestamp_us: now_us,
+                features: gw_features,
+            };
+            let _ = gw_v2.submit_item(gw_item);
+            let gw_ignited = gw_v2.compete_and_broadcast(bus.acetylcholine).is_some();
+
             let mut wm_event = [0.0f32; WM_EVENT_DIM];
             for i in 0..WM_EVENT_DIM {
                 wm_event[i] = 0.5
                     * (gw_v2.broadcast_state[2 * i] + gw_v2.broadcast_state[2 * i + 1]);
             }
-            if last_wm_pred.is_some() {
+            if last_wm_pred.is_some() && (gw_ignited || last_wm_pe > 1e-3) {
                 let err = world_model.observe_next_and_update(&wm_event, WM_ONLINE_LR);
                 last_wm_pe = err.mse.sqrt();
                 bus.route_prediction_error(last_wm_pe);
             }
-            let gw_item = WorkspaceItem {
-                active: true,
-                source: WorkspaceSource::Internal,
-                salience: (ws_focus.salience + 0.5 * last_wm_pe).clamp(0.0, 2.0),
-                novelty: last_wm_pe.min(1.0),
-                prediction_error: last_wm_pe,
-                confidence: (1.0 - last_wm_pe).clamp(0.0, 1.0),
-                timestamp_us: now_us,
-                features: gw_v2.broadcast_state,
-            };
-            let _ = gw_v2.submit_item(gw_item);
-            let _ = gw_v2.compete_and_broadcast(bus.acetylcholine);
             let mut wm_action = [0.0f32; WM_ACTION_DIM];
             wm_action[(last_action as usize) % WM_ACTION_DIM] = 0.5;
             last_wm_pred = Some(world_model.step_and_predict(&wm_event, &wm_action));
@@ -2769,17 +2796,14 @@ fn main() -> io::Result<()> {
                             let mut tagged_syns = [0u32; 8];
                             let mut n_tag = active_syns.snapshot_alive(&slabs, &mut tagged_syns);
                             if n_tag == 0 {
-                                // Fallback ONLY before any synapse has fired: scan
-                                // up to 4 alive synapses as before.
-                                for s in 0..slabs.capacity {
-                                    if slabs.alive[s] {
+                                // Fallback ONLY before any synapse has fired: pick
+                                // up to 4 alive synapses via bitset (never scans 1M).
+                                slabs.for_each_alive(|s| {
+                                    if n_tag < 4 {
                                         tagged_syns[n_tag] = s as u32;
                                         n_tag += 1;
-                                        if n_tag >= 4 {
-                                            break;
-                                        }
                                     }
-                                }
+                                });
                             }
                             let tag_id = stc.tag_episode(
                                 now_us,
@@ -2945,15 +2969,7 @@ fn main() -> io::Result<()> {
             let firing_hz = window_spikes as f32 / (active as f32 * dt_s);
             let _ = gate.update(firing_hz);
 
-            let mut w_sum = 0.0f32;
-            let mut w_cnt = 0usize;
-            for s in 0..slabs.capacity {
-                if slabs.alive[s] {
-                    w_sum += slabs.weights[s];
-                    w_cnt += 1;
-                }
-            }
-            let mean_weight = if w_cnt > 0 { w_sum / w_cnt as f32 } else { 0.0 };
+            let mean_weight = slabs.mean_alive_weight();
             // Phase 8 Step 2B: compact INTERNAL_STATE snapshot (cold path only).
             let internal_snap =
                 InternalStateSummary::from_live(&bus, last_surprise_z, last_epistemic_err, last_ws_focus);

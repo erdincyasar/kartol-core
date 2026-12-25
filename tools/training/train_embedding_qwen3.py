@@ -38,7 +38,7 @@ ESTIMATED_A100_HOURS = 16.0
 INT8_MAGIC = b"KEMB1024"
 INT8_BLOCK_SIZE = 32  # matches semantic_eye.py blockwise quantization
 FNV64_OFFSET = 0xCBF29CE484222325
-FNV64_PRIME = 0x10000000165
+FNV64_PRIME = 0x100000001B3
 
 
 # ---------------------------------------------------------------------------

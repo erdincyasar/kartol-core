@@ -553,18 +553,19 @@ pub fn apply_multiplicative_scaling(
     scaled_neurons
 }
 
-/// Mean metaplasticity across all alive synapses (zero heap allocation):
-/// returns `0.0` when no synapse is alive. Used as the neurogenesis gate
-/// input (`mean_mu > MU_NEUROGENESIS_GATE`).
+/// Mean metaplasticity across all alive synapses (zero heap allocation,
+/// Phase 18.1 bitset-accelerated): returns `0.0` when no synapse is alive.
+/// Used as the neurogenesis gate input (`mean_mu > MU_NEUROGENESIS_GATE`).
 pub fn mean_alive_metaplasticity(slabs: &SynapseSlabAllocator) -> f32 {
+    if slabs.alive_count == 0 {
+        return 0.0;
+    }
     let mut sum = 0.0f32;
     let mut count = 0usize;
-    for s in 0..slabs.capacity {
-        if slabs.alive[s] {
-            sum += slabs.metaplasticity[s];
-            count += 1;
-        }
-    }
+    slabs.for_each_alive(|s| {
+        sum += slabs.metaplasticity[s];
+        count += 1;
+    });
     if count == 0 {
         0.0
     } else {
