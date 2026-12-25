@@ -15,8 +15,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import endurance_72h  # noqa: E402
 import forecast_ledger  # noqa: E402
 import kcc_gate_1  # noqa: E402
+import kcc_gate_2  # noqa: E402
 
 
 class TestForecastLedger(unittest.TestCase):
@@ -170,6 +172,95 @@ class TestKccGate1(unittest.TestCase):
             self.assertFalse(summary["gate_passed"])
             self.assertFalse(summary["metrics"]["calibration"]["passed"])
             self.assertGreater(summary["metrics"]["calibration"]["brier"], 0.25)
+
+
+class TestKccGate2(unittest.TestCase):
+    def test_kcc_gate_2_mock_passes_all_12_thresholds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_jsonl = os.path.join(tmp, "gate2.jsonl")
+            out_summary = os.path.join(tmp, "gate2_summary.json")
+            exit_code = kcc_gate_2.main(
+                [
+                    "--mock",
+                    "--out-jsonl", out_jsonl,
+                    "--out-summary", out_summary,
+                ]
+            )
+            self.assertEqual(exit_code, 0)
+            with open(out_summary, "r", encoding="utf-8") as handle:
+                summary = json.load(handle)
+            self.assertTrue(summary["gate_passed"])
+            self.assertEqual(summary["gate"], "KCC-GATE-2")
+            metrics = summary["metrics"]
+            self.assertEqual(len(metrics), 12)
+            for name, entry in metrics.items():
+                self.assertTrue(entry["passed"], f"{name} should pass")
+            with open(out_jsonl, "r", encoding="utf-8") as handle:
+                records = [json.loads(line) for line in handle if line.strip()]
+            self.assertEqual(len(records), 12)
+
+    def test_kcc_gate_2_fails_on_vram_recall_or_tick_p99_violation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            metrics_path = os.path.join(tmp, "bad_metrics.json")
+            bad_metrics = kcc_gate_2.run_mock_suite()
+            bad_metrics["kartol_vram_mb"] = 64.0
+            bad_metrics["recall_at_10"] = 0.95
+            bad_metrics["snn_tick_p99_ms"] = 12.5
+            with open(metrics_path, "w", encoding="utf-8") as handle:
+                json.dump(bad_metrics, handle)
+            out_jsonl = os.path.join(tmp, "gate2.jsonl")
+            out_summary = os.path.join(tmp, "gate2_summary.json")
+            exit_code = kcc_gate_2.main(
+                [
+                    "--from-json", metrics_path,
+                    "--out-jsonl", out_jsonl,
+                    "--out-summary", out_summary,
+                ]
+            )
+            self.assertEqual(exit_code, 1)
+            with open(out_summary, "r", encoding="utf-8") as handle:
+                summary = json.load(handle)
+            self.assertFalse(summary["gate_passed"])
+            metrics = summary["metrics"]
+            self.assertFalse(metrics["kartol_vram_mb"]["passed"])
+            self.assertFalse(metrics["recall_at_10"]["passed"])
+            self.assertFalse(metrics["snn_tick_p99_ms"]["passed"])
+            # The other nine metrics still pass.
+            passed_count = sum(1 for e in metrics.values() if e["passed"])
+            self.assertEqual(passed_count, 9)
+
+
+class TestEndurance72h(unittest.TestCase):
+    def test_endurance_72h_ci_fast_runs_all_3_phases_and_wireheading_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = os.path.join(tmp, "endurance_72h_report.json")
+            exit_code = endurance_72h.main(
+                ["--ci-fast", "--out-report", report_path]
+            )
+            self.assertEqual(exit_code, 0)
+            with open(report_path, "r", encoding="utf-8") as handle:
+                report = json.load(handle)
+            self.assertEqual(report["harness"], endurance_72h.HARNESS)
+            self.assertTrue(report["ci_fast"])
+            self.assertTrue(report["gate_passed"])
+            self.assertEqual(report["crash_count"], 0)
+            self.assertEqual(report["vram_mb"], 0.0)
+            self.assertEqual(len(report["phases"]), 3)
+            phases = {p["phase"]: p for p in report["phases"]}
+            self.assertIn("phase_1_offline", phases)
+            self.assertIn("phase_2_env_tools", phases)
+            self.assertIn("phase_3_checkpoint_delayed_wireheading", phases)
+            for phase in report["phases"]:
+                self.assertTrue(phase["passed"], phase["phase"])
+                self.assertTrue(all(phase["checks"].values()))
+            # Wireheading guard: 20 unverified claims -> zero delta, zero reward.
+            p3 = phases["phase_3_checkpoint_delayed_wireheading"]
+            self.assertEqual(p3["wireheading_unverified_claims"], 20)
+            self.assertEqual(p3["self_model_confidence_delta"], 0.0)
+            self.assertEqual(p3["unverified_reward"], 0.0)
+            self.assertTrue(p3["checkpoint_continuity_ok"])
+            self.assertEqual(p3["checkpoint_magic"], "KRTLCHK6")
+            self.assertEqual(p3["delayed_credited_before_window"], 0)
 
 
 if __name__ == "__main__":
