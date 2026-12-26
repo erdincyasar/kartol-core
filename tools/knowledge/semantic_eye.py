@@ -174,10 +174,14 @@ def export_blockwise_int8_onnx(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     try:
-        # `eager` attention avoids Qwen3 GQA SDPA opset issues during ONNX export.
-        model = AutoModel.from_pretrained(model_id, attn_implementation="eager")
+        # `eager` + explicit FP32 (`torch.float32`) avoids both Qwen3 GQA SDPA
+        # opset issues AND bfloat16 (`elem_type=16`) CPU ORT incompatibilities!
+        model = AutoModel.from_pretrained(
+            model_id, attn_implementation="eager", torch_dtype=torch.float32
+        )
     except Exception:
         model = AutoModel.from_pretrained(model_id)
+    model = model.float()
     if hasattr(model, "config"):
         model.config.use_cache = False
     model.eval()
@@ -264,8 +268,24 @@ def export_blockwise_int8_onnx(
                 **export_kwargs,
             )
             tmp_int8 = output_path + ".tmp"
-            from onnxruntime.quantization import QuantType, quantize_dynamic
-            quantize_dynamic(fp32_onnx, tmp_int8, weight_type=QuantType.QInt8)
+            from onnxruntime.quantization.matmul_nbits_quantizer import (
+                DefaultWeightOnlyQuantConfig,
+                MatMulNBitsQuantizer,
+            )
+            import onnx as _onnx
+
+            qcfg = DefaultWeightOnlyQuantConfig(
+                block_size=BLOCK_SIZE,
+                is_symmetric=True,
+                bits=8,
+            )
+            quant = MatMulNBitsQuantizer(fp32_onnx, algo_config=qcfg)
+            quant.process()
+            _onnx.save_model(
+                quant.model.model,
+                tmp_int8,
+                save_as_external_data=False,
+            )
             os.replace(tmp_int8, output_path)
             onnx_exported = True
 

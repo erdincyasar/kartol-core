@@ -860,7 +860,7 @@ impl HostToolBroker {
             .stdout
             .take()
             .map(|p| spawn_bounded_reader_limit(p, 65_536));
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,

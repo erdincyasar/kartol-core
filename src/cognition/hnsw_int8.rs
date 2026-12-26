@@ -261,6 +261,9 @@ pub struct HnswInt8Index {
     m_l: f64,
     rng: SplitMix64,
     seed: u64,
+    /// Generation-stamped visited array for O(1) zero-SipHash beam search in `insert`.
+    visited_tag: Vec<u32>,
+    visit_gen: u32,
 }
 
 impl HnswInt8Index {
@@ -274,7 +277,19 @@ impl HnswInt8Index {
             m_l: 1.0 / (HNSW_M as f64).ln(),
             rng: SplitMix64::new(seed),
             seed,
+            visited_tag: Vec::new(),
+            visit_gen: 1,
         }
+    }
+
+    #[inline]
+    fn next_visit_gen(&mut self) -> u32 {
+        self.visit_gen = self.visit_gen.wrapping_add(1);
+        if self.visit_gen == 0 {
+            self.visited_tag.fill(0);
+            self.visit_gen = 1;
+        }
+        self.visit_gen
     }
 
     /// Insert one 1024-D vector (quantized to INT8 internally).
@@ -282,11 +297,17 @@ impl HnswInt8Index {
         let qv = QuantizedVec1024::from_f32(emb);
         let level = self.sample_level();
         let node_id = self.nodes.len();
+        let mut node_links = Vec::with_capacity(level + 1);
+        for l in 0..=level {
+            let cap = if l == 0 { HNSW_M0 + 1 } else { HNSW_M + 1 };
+            node_links.push(Vec::with_capacity(cap));
+        }
         self.nodes.push(Node {
             doc_id,
             qv,
-            links: vec![Vec::new(); level + 1],
+            links: node_links,
         });
+        self.visited_tag.push(0);
         self.doc_to_node.insert(doc_id, node_id);
 
         let mut cur = match self.entry {
@@ -303,17 +324,25 @@ impl HnswInt8Index {
             cur = self.greedy_descend(cur, node_id, l);
         }
 
-        // Beam-search insertion on each layer the node occupies (O(log ef) heaps).
-        let mut top_candidates: Vec<(f32, usize)> = Vec::new();
+        // Beam-search insertion on each layer the node occupies (O(1) visited tag + O(log ef) heaps).
+        let mut top_candidates: Vec<(f32, usize)> = Vec::with_capacity(HNSW_EF_CONSTRUCTION);
+        let mut frontier: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(HNSW_EF_CONSTRUCTION);
+        let mut results: BinaryHeap<MinCand> = BinaryHeap::with_capacity(HNSW_EF_CONSTRUCTION + 1);
+        let mut ep: Vec<usize> = Vec::with_capacity(HNSW_EF_CONSTRUCTION);
+        let mut nl: Vec<(f32, u32)> = Vec::with_capacity(HNSW_M0 + 2);
+
         for l in (0..=level.min(self.top_layer)).rev() {
-            let mut ep: Vec<usize> = top_candidates.iter().map(|&(_, c)| c).collect();
-            if ep.is_empty() {
+            ep.clear();
+            if top_candidates.is_empty() {
                 ep.push(cur);
+            } else {
+                ep.extend(top_candidates.iter().map(|&(_, c)| c));
             }
-            let mut visited: HashSet<usize> = ep.iter().copied().collect();
-            let mut frontier: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(HNSW_EF_CONSTRUCTION);
-            let mut results: BinaryHeap<MinCand> = BinaryHeap::with_capacity(HNSW_EF_CONSTRUCTION + 1);
+            let gen = self.next_visit_gen();
+            frontier.clear();
+            results.clear();
             for &e in &ep {
+                self.visited_tag[e] = gen;
                 let s = self.sim(node_id, e);
                 frontier.push(MaxCand { score: s, node: e });
                 results.push(MinCand { score: s, node: e });
@@ -326,9 +355,10 @@ impl HnswInt8Index {
                 }
                 for &n_u32 in &self.nodes[c].links[l] {
                     let n = n_u32 as usize;
-                    if !visited.insert(n) {
+                    if self.visited_tag[n] == gen {
                         continue;
                     }
+                    self.visited_tag[n] = gen;
                     let s = self.sim(node_id, n);
                     if results.len() < HNSW_EF_CONSTRUCTION
                         || results.peek().is_none_or(|w| s > w.score)
@@ -341,14 +371,14 @@ impl HnswInt8Index {
                     }
                 }
             }
-            let mut conn: Vec<(f32, usize)> =
-                results.into_iter().map(|r| (r.score, r.node)).collect();
-            conn.sort_by(|a, b| b.0.total_cmp(&a.0));
-            conn.truncate(HNSW_EF_CONSTRUCTION);
-            top_candidates = conn.clone();
+            top_candidates.clear();
+            top_candidates.extend(results.drain().map(|r| (r.score, r.node)));
+            top_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+            top_candidates.truncate(HNSW_EF_CONSTRUCTION);
+
             let m = if l == 0 { HNSW_M0 } else { HNSW_M };
             let mut selected = 0;
-            for &(_, cand) in conn.iter() {
+            for &(_, cand) in top_candidates.iter() {
                 if selected >= m {
                     break;
                 }
@@ -361,13 +391,15 @@ impl HnswInt8Index {
                 // Shrink over-connected neighbors back to M (M0 on layer 0).
                 let cap = if l == 0 { HNSW_M0 } else { HNSW_M };
                 if self.nodes[cand].links[l].len() > cap {
-                    let mut nl: Vec<(f32, u32)> = self.nodes[cand].links[l]
-                        .iter()
-                        .map(|&x| (self.sim(cand, x as usize), x))
-                        .collect();
+                    nl.clear();
+                    for &x in &self.nodes[cand].links[l] {
+                        nl.push((self.sim(cand, x as usize), x));
+                    }
                     nl.sort_by(|a, b| b.0.total_cmp(&a.0));
                     nl.truncate(cap);
-                    self.nodes[cand].links[l] = nl.into_iter().map(|(_, x)| x).collect();
+                    let links_mut = &mut self.nodes[cand].links[l];
+                    links_mut.clear();
+                    links_mut.extend(nl.iter().map(|&(_, x)| x));
                 }
             }
         }
@@ -559,6 +591,8 @@ impl HnswInt8Index {
             });
         }
         Ok(HnswInt8Index {
+            visited_tag: vec![0u32; nodes.len()],
+            visit_gen: 1,
             nodes,
             doc_to_node,
             entry: if entry_raw == u64::MAX {
@@ -621,6 +655,7 @@ impl HnswInt8Index {
         let target = limit.map(|l| l.min(count)).unwrap_or(count);
         let mut index = HnswInt8Index::new(seed);
         index.nodes.reserve(target);
+        index.visited_tag.reserve(target);
         index.doc_to_node.reserve(target);
         let mut vec_f32 = [0.0f32; HNSW_DIM];
         for i in 0..target {

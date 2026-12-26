@@ -12,3 +12,4 @@ __pycache__/
 *.pyc
 .venv/
 /docs/KAGGLE_ADIM_ADIM_REHBER.md
+colab/*.log
