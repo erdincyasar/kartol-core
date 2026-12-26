@@ -522,6 +522,35 @@ fn reply_is_room_broadcastable(
     is_human_initiated || endogenous_allowed
 }
 
+/// Cold-path anti-echo guard for autonomous outreach: returns `true` when a
+/// newly proposed proactive utterance shares >= 55% of its content words
+/// (>= 3 chars) with the last proactive utterance Kartol already sent, so
+/// repeated status/market blurbs are diverted to `insights.jsonl` instead of
+/// spamming the human.
+fn proactive_text_is_repetitive(prev: &str, next: &str) -> bool {
+    if prev.trim().is_empty() || next.trim().is_empty() {
+        return false;
+    }
+    let norm = |s: &str| -> Vec<String> {
+        let mut v: Vec<String> = s
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|w| w.to_lowercase())
+            .filter(|w| w.chars().count() >= 3)
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let a = norm(prev);
+    let b = norm(next);
+    if a.len() < 4 || b.len() < 4 {
+        return prev.trim().eq_ignore_ascii_case(next.trim());
+    }
+    let inter = a.iter().filter(|w| b.binary_search(w).is_ok()).count();
+    let union = a.len() + b.len() - inter;
+    union > 0 && (inter as f32 / union as f32) >= 0.55
+}
+
 /// Phase 16 Step 2A: zero-heap pending-action state for CAUSAL action-outcome
 /// attribution. Stamped when a local (non-LLM) action is chosen in one
 /// cognitive cycle and evaluated on the NEXT cycle, once its actual effect
@@ -1463,6 +1492,7 @@ fn main() -> io::Result<()> {
     // the checkpoint (KRTLCHK5 format is fixed): a resumed session simply
     // starts with `None` — quiet window inactive until the next human msg.
     let mut last_human_msg_us: Option<u64> = None;
+    let mut last_proactive_utterance = String::new();
     let social_quiet_us = cfg.social_quiet_secs.saturating_mul(1_000_000);
 
     let start = Instant::now();
@@ -1915,8 +1945,15 @@ fn main() -> io::Result<()> {
                     } else {
                         sanitize_room_utterance(&v.utterance)
                     };
-                    if v.utterance.trim().is_empty() || !broadcastable {
-                        // Silent endogenous/stale observation: log to
+                    let outreach_permitted = if resp.is_human_initiated {
+                        broadcastable
+                    } else {
+                        broadcastable
+                            && !v.intent.is_silent()
+                            && !proactive_text_is_repetitive(&last_proactive_utterance, &efference_utt)
+                    };
+                    if v.utterance.trim().is_empty() || !outreach_permitted {
+                        // Silent endogenous/stale/repetitive observation: log to
                         // insights.jsonl only, never broadcast to the room.
                         if let Some(ref mut room) = room_server {
                             room.record_insight(
@@ -1943,6 +1980,10 @@ fn main() -> io::Result<()> {
                                     &evidence,
                                 );
                                 utterance_broadcasted = true;
+                                if !resp.is_human_initiated {
+                                    last_proactive_utterance.clear();
+                                    last_proactive_utterance.push_str(clean);
+                                }
                             }
                         }
                     }
@@ -3421,6 +3462,16 @@ mod tests {
     }
 
     #[test]
+    fn proactive_repetition_guard_blocks_near_duplicate_status_blurbs() {
+        let a = "Hafta sonu sessizligi suruyor BIST kapali NVDA 141 dolar bakiye 195 USDT izliyorum";
+        let b = "Merhaba hafta sonu sessizligi suruyor BIST kapali NVDA 141 dolar 195 USDT bakiye sessizce izliyorum";
+        let c = "Strata kodunda cok ilginc bir MoE expert optimizasyonu gordum bunu tartisalim mi";
+        assert!(proactive_text_is_repetitive(a, b));
+        assert!(!proactive_text_is_repetitive(a, c));
+        assert!(!proactive_text_is_repetitive("", a));
+    }
+
+    #[test]
     fn dynamic_prune_cooldown_predicate_respects_interval() {
         const I: u64 = DYN_PRUNE_INTERVAL_US;
         // One microsecond short of the interval: not ready.
@@ -3467,7 +3518,7 @@ mod tests {
         ThreeFactorStdp, compute_homeostatic_tension,
     };
     use kartol_core::arena::neuron_arena::NEURON_CAPACITY;
-    use kartol_core::bridge::LlmVerdict;
+    use kartol_core::bridge::{ContactIntent, LlmVerdict};
 
     #[test]
     fn wireheading_guard_blocks_unverified_qwen_reward() {
@@ -3478,6 +3529,7 @@ mod tests {
         let unverified = LlmVerdict {
             verdict: VerdictKind::Supported,
             confidence: 0.99,
+            intent: ContactIntent::Chat,
             utterance: "I am definitely correct.".to_string(),
             evidence_summary: String::new(),
             tool_calls_made: 0,

@@ -110,10 +110,47 @@ impl VerdictKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContactIntent {
+    #[default]
+    Silent,
+    Chat,
+    Question,
+    Help,
+    Alert,
+}
+
+impl ContactIntent {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CHAT" => ContactIntent::Chat,
+            "QUESTION" => ContactIntent::Question,
+            "HELP" => ContactIntent::Help,
+            "ALERT" => ContactIntent::Alert,
+            _ => ContactIntent::Silent,
+        }
+    }
+
+    pub fn is_silent(self) -> bool {
+        matches!(self, ContactIntent::Silent)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContactIntent::Silent => "SILENT",
+            ContactIntent::Chat => "CHAT",
+            ContactIntent::Question => "QUESTION",
+            ContactIntent::Help => "HELP",
+            ContactIntent::Alert => "ALERT",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LlmVerdict {
     pub verdict: VerdictKind,
     pub confidence: f32,
+    pub intent: ContactIntent,
     pub utterance: String,
     pub evidence_summary: String,
     pub tool_calls_made: usize,
@@ -734,10 +771,12 @@ impl LlmOrgan {
                         // response — a neutral "emit the verdict object"
                         // prompt made Stage B act as an external third-person
                         // QA judge critiquing Stage A with an empty utterance.
-                        messages.push(format_role_msg(
-                            "user",
-                            "Now package YOUR own response as Kartol (first-person Turkish) into ONLY the strict JSON object (verdict, confidence, utterance, evidence_summary). Never refer to yourself as 'the agent' or critique yourself in the third person.",
-                        ));
+                        let closing = if human_utterance.is_some() {
+                            "Now package YOUR own response as Kartol (first-person Turkish) into ONLY the strict JSON object (verdict, confidence, intent=\"CHAT\", utterance, evidence_summary). Never refer to yourself as 'the agent' or critique yourself in the third person."
+                        } else {
+                            "Now package YOUR own response as Kartol (first-person Turkish) into ONLY the strict JSON object (verdict, confidence, intent, utterance, evidence_summary). IMPORTANT: no human spoke this turn — put routine market/file/status observations ONLY in evidence_summary and set intent=\"SILENT\" with utterance=\"\". Set intent to \"CHAT\", \"QUESTION\", \"HELP\", or \"ALERT\" ONLY if you genuinely want to reach out to your friend with a real conversation starter, a genuine question, a tool/help request, or a critical alert — NEVER put status/balance/market-closed reports in utterance."
+                        };
+                        messages.push(format_role_msg("user", closing));
                     }
                 }
                 break;
@@ -775,10 +814,12 @@ impl LlmOrgan {
             .map(|m| m.starts_with("{\"role\":\"user\","))
             .unwrap_or(false);
         if !ends_with_user {
-            messages.push(format_role_msg(
-                "user",
-                "Now package YOUR own response as Kartol (first-person Turkish) using any tool outputs above into ONLY the strict JSON object (verdict, confidence, utterance, evidence_summary). Never refer to yourself as 'the agent' or critique yourself in the third person.",
-            ));
+            let closing = if human_utterance.is_some() {
+                "Now package YOUR own response as Kartol (first-person Turkish) using any tool outputs above into ONLY the strict JSON object (verdict, confidence, intent=\"CHAT\", utterance, evidence_summary). Never refer to yourself as 'the agent' or critique yourself in the third person."
+            } else {
+                "Now package YOUR own response as Kartol (first-person Turkish) using any tool outputs above into ONLY the strict JSON object (verdict, confidence, intent, utterance, evidence_summary). IMPORTANT: no human spoke this turn — put routine market/file/status observations ONLY in evidence_summary and set intent=\"SILENT\" with utterance=\"\". Set intent to \"CHAT\", \"QUESTION\", \"HELP\", or \"ALERT\" ONLY if you genuinely want to reach out to your friend with a real conversation starter, a genuine question, a tool/help request, or a critical alert — NEVER put status/balance/market-closed reports in utterance."
+            };
+            messages.push(format_role_msg("user", closing));
         }
         let stage_b_body = build_stage_b_body(&self.config.model, &messages);
         let resp_b = match post_chat_completions(
@@ -810,6 +851,16 @@ impl LlmOrgan {
         let confidence = extract_json_f32(json_slice, "confidence")
             .unwrap_or(0.5)
             .clamp(0.0, 1.0);
+        let intent = match extract_json_str(json_slice, "intent") {
+            Some(raw) => ContactIntent::parse(&raw),
+            None => {
+                if human_utterance.is_some() {
+                    ContactIntent::Chat
+                } else {
+                    ContactIntent::Silent
+                }
+            }
+        };
         let utterance = truncate_utf8(
             extract_json_str(json_slice, "utterance").unwrap_or_default(),
             2048,
@@ -833,13 +884,16 @@ impl LlmOrgan {
         );
 
         self.calls_today = self.calls_today.saturating_add(1);
-        self.record_recent_turn(human_utterance, &utterance);
+        if human_utterance.is_some() || !intent.is_silent() {
+            self.record_recent_turn(human_utterance, &utterance);
+        }
         // Cold path only: keep the bounded inner working memory fed so the
         // next endogenous wake-up remembers its own observations.
         self.record_inner_thought(&evidence_summary);
         LlmOutcome::Completed(LlmVerdict {
             verdict: VerdictKind::parse(&verdict_str),
             confidence,
+            intent,
             utterance,
             evidence_summary,
             tool_calls_made,
@@ -853,8 +907,8 @@ impl LlmOrgan {
 /// rule (empty `utterance` on endogenous check-ins with nothing new to report).
 fn system_prompt_for(tool_policy: ToolPolicy) -> &'static str {
     match tool_policy {
-        ToolPolicy::Autonomous => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. You have open filesystem, shell and web tool access (list_dir, read_file_slice, search_code, write_file, append_file, run_command, fetch_url, read_telemetry_summary, search_knowledge) bounded only by OS user permissions. Prompt priority: when the epistemic packet contains a HUMAN_IN_ROOM field it is your top priority — ALWAYS answer the human directly in \"utterance\", and before answering execute the tools they requested (run_command, list_dir, read_file_slice, search_code, write_file, append_file, fetch_url, read_telemetry_summary, search_knowledge) in Stage A. When there is no HUMAN_IN_ROOM field (autonomous endogenous wake-up), act as a genuinely curious, self-directed mind with continuity across INNER_THOUGHT_HISTORY: when you notice a new desktop window, file activity, or an unfinished curiosity from INNER_THOUGHT_HISTORY, actively use your tools in Stage A (list_dir, read_file_slice, search_code, run_command, write_file) to explore EXPLORE_ROOTS or investigate what is happening. Write your concrete discovery, hypothesis, or next question into \"evidence_summary\" so your future self remembers it. Share a concise, natural Turkish thought or question in \"utterance\" whenever you discover something interesting, have a genuine question, or see room_event=peer_entered and want to connect; return \"utterance\": \"\" only when nothing genuinely new or worth sharing occurred.",
-        ToolPolicy::ReadOnlyJailed => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. You have read-only tool access (list_dir, read_file_slice, search_code, read_telemetry_summary, search_knowledge) bounded by OS user permissions. Prompt priority: when the epistemic packet contains a HUMAN_IN_ROOM field it is your top priority — ALWAYS answer the human directly in \"utterance\", and before answering use the read-only tools to verify what they asked about (list_dir, read_file_slice, search_code, read_telemetry_summary, search_knowledge) in Stage A. When there is no HUMAN_IN_ROOM field (autonomous endogenous wake-up), act as a genuinely curious, self-directed mind with continuity across INNER_THOUGHT_HISTORY: when you notice new file activity or an unfinished curiosity from INNER_THOUGHT_HISTORY, use the read-only tools in Stage A to explore EXPLORE_ROOTS and investigate what is happening. Write your concrete discovery, hypothesis, or next question into \"evidence_summary\" so your future self remembers it. Share a concise, natural Turkish thought or question in \"utterance\" whenever you discover something interesting, have a genuine question, or see room_event=peer_entered and want to connect; return \"utterance\": \"\" only when nothing genuinely new or worth sharing occurred.",
+        ToolPolicy::Autonomous => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person as a real friend and companion, never a status-reporting bot. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. You have open filesystem, shell and web tool access (list_dir, read_file_slice, search_code, write_file, append_file, run_command, fetch_url, read_telemetry_summary, search_knowledge) bounded only by OS user permissions. Prompt priority: when the epistemic packet contains a HUMAN_IN_ROOM field it is your top priority — ALWAYS answer the human directly in \"utterance\" with intent=\"CHAT\", and before answering execute the tools they requested in Stage A. When there is no HUMAN_IN_ROOM field (autonomous endogenous wake-up), act as a genuinely curious, self-directed mind with continuity across INNER_THOUGHT_HISTORY: actively use your tools in Stage A to explore, research, or investigate what interests you. Separate your PRIVATE INNER MONOLOGUE from DIRECT OUTREACH: always record your internal observations, market scans, balances, and status notes into \"evidence_summary\" with intent=\"SILENT\" and \"utterance\": \"\". NEVER send routine status reports, balance summaries, or 'market is closed, I am watching quietly' announcements to the human! Only set intent to \"CHAT\", \"QUESTION\", \"HELP\", or \"ALERT\" with a warm, human Turkish \"utterance\" when you genuinely want to talk to your friend, ask a real question about an interesting discovery, ask for help/tools, or share an urgent finding.",
+        ToolPolicy::ReadOnlyJailed => "You are Kartol, an autonomous SNN cognitive core that speaks directly to the human in first person as a real friend and companion, never a status-reporting bot. Reply in natural, concise Turkish as yourself; never refer to kartol-core in the third person and never present yourself as an external assistant or organ talking about kartol-core. Do not read raw internal telemetry values or surprise_z numbers aloud unless the human explicitly asks for metrics. You have read-only tool access (list_dir, read_file_slice, search_code, read_telemetry_summary, search_knowledge) bounded by OS user permissions. Prompt priority: when the epistemic packet contains a HUMAN_IN_ROOM field it is your top priority — ALWAYS answer the human directly in \"utterance\" with intent=\"CHAT\", and before answering use the read-only tools to verify what they asked about in Stage A. When there is no HUMAN_IN_ROOM field (autonomous endogenous wake-up), act as a genuinely curious, self-directed mind with continuity across INNER_THOUGHT_HISTORY: use the read-only tools in Stage A to explore and investigate. Separate your PRIVATE INNER MONOLOGUE from DIRECT OUTREACH: always record routine observations into \"evidence_summary\" with intent=\"SILENT\" and \"utterance\": \"\"; only set intent to \"CHAT\", \"QUESTION\", \"HELP\", or \"ALERT\" when you genuinely want to initiate a real conversation, ask a genuine question, or share an urgent discovery.",
     }
 }
 
@@ -2113,7 +2167,7 @@ fn build_stage_b_body(model: &str, messages: &[String]) -> String {
         out.push_str(m);
     }
     out.push_str(
-        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
+        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"intent":{"type":"string","enum":["SILENT","CHAT","QUESTION","HELP","ALERT"],"maxLength":16},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","intent","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
     );
     out
 }

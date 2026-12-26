@@ -72,7 +72,7 @@ pub use cognition::{
     load_critic_weights_bin, load_student_weights_bin,
 };
 pub use bridge::{
-    HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse, LlmVerdict,
-    LlmWorkerHandle, PolicyConfig, ToolPolicy, VerdictKind,
+    ContactIntent, HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse,
+    LlmVerdict, LlmWorkerHandle, PolicyConfig, ToolPolicy, VerdictKind,
 };
 pub use ipc::{default_socket_path, RoomInbound, RoomServer, SOCIAL_CHANNEL};
