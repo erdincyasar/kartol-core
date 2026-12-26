@@ -198,7 +198,11 @@ impl FeatureChunker {
     #[inline]
     pub fn get(&self, id: u16) -> Option<&FeatureChunk> {
         let idx = id as usize;
-        (idx < self.len).then_some(&self.chunks[idx])
+        // Lazy `then`: `then_some` evaluates its argument eagerly, which would
+        // index `chunks[idx]` even when `idx >= self.len` and panic (release
+        // mode, observed: len 128, index 129). Same class as the
+        // episodic_replay `last()` fix.
+        (idx < self.len).then(|| &self.chunks[idx])
     }
 }
 

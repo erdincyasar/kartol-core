@@ -1355,7 +1355,9 @@ fn load_core_payload(
         for n in &mut nodes {
             *n = cur.read_u32()?;
         }
-        let n_nodes = cur.read_u8()?;
+        // Defensive clamp: a corrupt/foreign checkpoint must never restore an
+        // n_nodes > TRACE_NODES (would index OOB in EpisodicTrace accessors).
+        let n_nodes = cur.read_u8()?.min(TRACE_NODES as u8);
         let reward = cur.read_f32()?;
         dmn.push(EpisodicTrace {
             t_us: tr_t,

@@ -2777,10 +2777,22 @@ fn main() -> io::Result<()> {
                 ActionCore::N_SUMMON_LLM => {
                     llm_summon_requests += 1;
                     if let Some(ref worker) = llm_worker {
-                        if !llm_busy
-                            && governor.state != SafetyMachine::Braked
-                            && governor.can_enter_regime_b(0)
-                            && llm_backoff.can_attempt(now_us)
+                        // A pending human utterance bypasses the metabolic
+                        // brake (RAM/CPU/GPU-util): the design already grants
+                        // human messages privileged treatment (refractory
+                        // exemption below), and the LLM runs in an external
+                        // shared server, so a host-RAM brake dominated by that
+                        // server would otherwise silence Kartol exactly when
+                        // the user is talking to it. The GPU thermal gate
+                        // still applies unconditionally.
+                        let human_pending = pending_human_msg.is_some();
+                        let thermal_ok = governor
+                            .last_gpu_temp_c
+                            .map_or(true, |t| t < governor.gpu_temp_brake_c);
+                        let brake_ok = human_pending
+                            || (governor.state != SafetyMachine::Braked
+                                && governor.can_enter_regime_b(0));
+                        if !llm_busy && brake_ok && thermal_ok && llm_backoff.can_attempt(now_us)
                         {
                             let had_human_msg = pending_human_msg.is_some();
                             if had_human_msg {

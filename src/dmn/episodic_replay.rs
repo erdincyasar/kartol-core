@@ -91,7 +91,11 @@ impl EpisodicTrace {
 
     #[inline]
     pub fn last(&self) -> Option<u32> {
-        (self.n_nodes > 0).then_some(self.nodes[(self.n_nodes - 1) as usize])
+        // NOTE: `then_some` evaluates its argument eagerly — with n_nodes == 0
+        // the `n_nodes - 1` would wrap to 255 in release mode and index OOB.
+        // Use the lazy `then` so the index expression is only evaluated when
+        // the trace is non-empty.
+        (self.n_nodes > 0).then(|| self.nodes[(self.n_nodes - 1) as usize])
     }
 }
 
