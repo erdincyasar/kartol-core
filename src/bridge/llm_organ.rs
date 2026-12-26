@@ -133,12 +133,22 @@ pub enum LlmOutcome {
 }
 
 /// Bounded ring-buffer capacity for the short-term room memory (cold path).
-const RECENT_TURNS_CAP: usize = 6;
+const RECENT_TURNS_CAP: usize = 16;
 
 /// Bounded ring-buffer capacity for the inner working memory: Kartol's own
 /// autonomous observations / hypotheses carried across endogenous wake-ups
 /// (`INNER_THOUGHT_HISTORY` section, cold path only).
-const INNER_THOUGHTS_CAP: usize = 6;
+const INNER_THOUGHTS_CAP: usize = 12;
+
+/// Bounded ring-buffer capacity for compacted older turns evicted from
+/// `recent_turns` (rolling compaction, persisted as `COMPACT\t...` lines).
+const COMPACTED_TURNS_CAP: usize = 20;
+
+/// Max byte length per compacted turn summary.
+const COMPACTED_LINE_CAP: usize = 180;
+
+/// Default persistent tool/skill registry path (overridable via `KARTOL_TOOLS_REGISTRY`).
+const DEFAULT_TOOLS_REGISTRY_PATH: &str = "/storage/llm/kartol-cc/state/tools_registry.json";
 
 /// Phase 18 Step 4D: byte cap for the autobiographical summary line (`AUTOBIO`).
 /// The summary is rebuilt cold-path from the episodic SQLite store; the sidecar
@@ -149,6 +159,127 @@ const AUTOBIO_SUMMARY_CAP: usize = 4096;
 /// verbatim across save/load roundtrips (forward compatibility: a future
 /// format never loses data an older build wrote).
 const PRESERVED_LINES_CAP: usize = 32;
+
+/// Cold-path: read the persistent tool/skill registry JSON and append a compact
+/// one-line-per-tool index (`REGISTERED_TOOLS:`) so Kartol never forgets
+/// installed tools or their exact paths across restarts or long chats.
+fn append_tools_registry_index(user_content: &mut String) {
+    let reg_path = std::env::var("KARTOL_TOOLS_REGISTRY")
+        .unwrap_or_else(|_| DEFAULT_TOOLS_REGISTRY_PATH.to_string());
+    if !Path::new(&reg_path).is_file() {
+        return;
+    }
+    let script = r#"
+import json, sys
+p = sys.argv[1]
+try:
+    data = json.load(open(p, encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+for t in data.get("tools", [])[:20]:
+    name = t.get("name", "?")
+    entry = t.get("entry", t.get("path", ""))
+    readme = t.get("readme", "")
+    summary = str(t.get("summary", ""))[:160]
+    rules = str(t.get("rules", ""))[:180]
+    line = f"- {name}: entry=`{entry}`"
+    if readme:
+        line += f" | readme={readme}"
+    if summary:
+        line += f" | {summary}"
+    if rules:
+        line += f" | Kurallar: {rules}"
+    print(line)
+"#;
+    if let Ok(out) = std::process::Command::new("python3")
+        .args(["-c", script, &reg_path])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                user_content.push_str("\nREGISTERED_TOOLS:\n");
+                user_content.push_str(trimmed);
+                user_content.push('\n');
+            }
+        }
+    }
+}
+
+/// Cold-path: automatically retrieve up to 4 relevant persistent rules/facts
+/// from `dynamic_knowledge.db` (FTS5 + `user_rule` priority) and inject them
+/// as `AUTO_RECALLED_MEMORY:` before Stage A so strategic rules survive any
+/// context-window rotation.
+fn append_auto_recall(user_content: &mut String, query: &str) {
+    let db_path = std::env::var("KARTOL_DYNAMIC_DB").ok().or_else(|| {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join(".local/state/kartol/dynamic_knowledge.db")
+                .to_string_lossy()
+                .into_owned()
+        })
+    });
+    let Some(db) = db_path else {
+        return;
+    };
+    if !Path::new(&db).is_file() {
+        return;
+    }
+    let script = r#"
+import re, sqlite3, sys
+db, q = sys.argv[1], sys.argv[2]
+try:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+except Exception:
+    sys.exit(0)
+rows = []
+seen = set()
+toks = [w for w in re.findall(r"[^\W_]+", q.lower()) if len(w) >= 3][:6]
+if toks:
+    fts_q = " OR ".join(f'"{t}"' for t in toks)
+    try:
+        for r in con.execute(
+            "SELECT d.id, d.source, d.text FROM dynamic_fts f JOIN dynamic_entries d ON d.id = f.rowid "
+            "WHERE dynamic_fts MATCH ? AND d.superseded_by IS NULL ORDER BY rank LIMIT 3",
+            (fts_q,),
+        ):
+            if r[0] not in seen:
+                seen.add(r[0])
+                rows.append(r)
+    except Exception:
+        pass
+try:
+    for r in con.execute(
+        "SELECT id, source, text FROM dynamic_entries "
+        "WHERE source = 'user_rule' AND superseded_by IS NULL ORDER BY id DESC LIMIT 4"
+    ):
+        if len(rows) >= 5:
+            break
+        if r[0] not in seen:
+            seen.add(r[0])
+            rows.append(r)
+except Exception:
+    pass
+for _, src, txt in rows[:5]:
+    one = " ".join(str(txt).split())[:320]
+    print(f"- [{src}] {one}")
+"#;
+    if let Ok(out) = std::process::Command::new("python3")
+        .args(["-c", script, &db, query])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                user_content.push_str("\nAUTO_RECALLED_MEMORY:\n");
+                user_content.push_str(trimmed);
+                user_content.push('\n');
+            }
+        }
+    }
+}
 
 /// Phase 16 Step 2B: escape one sidecar field so `\`, `\n`, `\r`, `\t`
 /// survive the line/tab-delimited format. Pure; allocates only on the cold path.
@@ -201,6 +332,8 @@ pub struct LlmOrgan {
     window_start: Instant,
     /// Short-term room memory: bounded `(role, text)` turns, newest last.
     recent_turns: VecDeque<(String, String)>,
+    /// Rolling compacted summaries of older turns evicted from `recent_turns`.
+    compacted_turns: VecDeque<String>,
     /// Inner working memory: bounded first-person observations/hypotheses
     /// written from `evidence_summary` after each completed session, so every
     /// endogenous wake-up keeps continuity instead of starting with inner
@@ -222,6 +355,7 @@ impl LlmOrgan {
             calls_today: 0,
             window_start: Instant::now(),
             recent_turns: VecDeque::with_capacity(RECENT_TURNS_CAP),
+            compacted_turns: VecDeque::with_capacity(COMPACTED_TURNS_CAP),
             inner_thoughts: VecDeque::with_capacity(INNER_THOUGHTS_CAP),
             autobio_summary: String::new(),
             preserved_lines: Vec::new(),
@@ -244,8 +378,20 @@ impl LlmOrgan {
         }
     }
 
+    /// Append rolling compacted summaries of older evicted turns.
+    fn append_compacted_history(&self, user_content: &mut String) {
+        if self.compacted_turns.is_empty() {
+            return;
+        }
+        user_content.push_str("\nCOMPACTED_HISTORY:");
+        for line in &self.compacted_turns {
+            let _ = write!(user_content, "\n- {}", line);
+        }
+    }
+
     /// Record one completed exchange into the bounded ring buffer (max
-    /// `RECENT_TURNS_CAP` turns, oldest evicted first).
+    /// `RECENT_TURNS_CAP` turns). Evicted turns are compacted into
+    /// `compacted_turns` instead of being silently dropped.
     fn record_recent_turn(&mut self, human_utterance: Option<&str>, utterance: &str) {
         if let Some(msg) = human_utterance {
             self.recent_turns.push_back(("user".to_string(), msg.to_string()));
@@ -255,7 +401,14 @@ impl LlmOrgan {
             self.recent_turns.push_back(("kartol".to_string(), clean));
         }
         while self.recent_turns.len() > RECENT_TURNS_CAP {
-            self.recent_turns.pop_front();
+            if let Some((role, text)) = self.recent_turns.pop_front() {
+                let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let summary = truncate_utf8(format!("{}: {}", role, single), COMPACTED_LINE_CAP);
+                self.compacted_turns.push_back(summary);
+                while self.compacted_turns.len() > COMPACTED_TURNS_CAP {
+                    self.compacted_turns.pop_front();
+                }
+            }
         }
     }
 
@@ -362,6 +515,9 @@ impl LlmOrgan {
                 escape_sidecar_field(text)
             );
         }
+        for line in &self.compacted_turns {
+            let _ = writeln!(buf, "COMPACT\t{}", escape_sidecar_field(line));
+        }
         for thought in &self.inner_thoughts {
             let _ = writeln!(buf, "I\t{}", escape_sidecar_field(thought));
         }
@@ -399,6 +555,7 @@ impl LlmOrgan {
             Err(e) => {
                 // Corrupt/unreadable sidecar: continue with EMPTY history.
                 self.recent_turns.clear();
+                self.compacted_turns.clear();
                 self.inner_thoughts.clear();
                 self.autobio_summary.clear();
                 self.preserved_lines.clear();
@@ -406,6 +563,7 @@ impl LlmOrgan {
             }
         };
         self.recent_turns.clear();
+        self.compacted_turns.clear();
         self.inner_thoughts.clear();
         self.autobio_summary.clear();
         self.preserved_lines.clear();
@@ -417,6 +575,11 @@ impl LlmOrgan {
                     if role == "user" || role == "kartol" {
                         self.recent_turns.push_back((role, text));
                     }
+                }
+            } else if let Some(compacted) = line.strip_prefix("COMPACT\t") {
+                let c = unescape_sidecar_field(compacted);
+                if !c.trim().is_empty() {
+                    self.compacted_turns.push_back(truncate_utf8(c, COMPACTED_LINE_CAP));
                 }
             } else if let Some(thought) = line.strip_prefix("I\t") {
                 let t = unescape_sidecar_field(thought);
@@ -441,6 +604,9 @@ impl LlmOrgan {
         }
         while self.recent_turns.len() > RECENT_TURNS_CAP {
             self.recent_turns.pop_front();
+        }
+        while self.compacted_turns.len() > COMPACTED_TURNS_CAP {
+            self.compacted_turns.pop_front();
         }
         while self.inner_thoughts.len() > INNER_THOUGHTS_CAP {
             self.inner_thoughts.pop_front();
@@ -507,6 +673,11 @@ impl LlmOrgan {
             }
             user_content.push('\n');
         }
+        append_tools_registry_index(&mut user_content);
+        if let Some(msg) = human_utterance {
+            append_auto_recall(&mut user_content, msg);
+        }
+        self.append_compacted_history(&mut user_content);
         self.append_recent_history(&mut user_content);
         self.append_inner_thoughts(&mut user_content);
         // Phase 18 Step 4D: episodic-store autobiographical summary (no-op
@@ -1049,9 +1220,12 @@ mod tests {
     use super::{
         build_stage_a_body, build_stage_b_body, escape_sidecar_field,
         post_chat_completions, sanitize_room_utterance, system_prompt_for,
-        unescape_sidecar_field, INNER_THOUGHTS_CAP, LlmConfig, LlmOrgan, LlmOutcome,
-        LlmRequest, LlmWorkerHandle,
+        unescape_sidecar_field, append_auto_recall, append_tools_registry_index,
+        DEFAULT_TOOLS_REGISTRY_PATH, INNER_THOUGHTS_CAP, RECENT_TURNS_CAP, LlmConfig,
+        LlmOrgan, LlmOutcome, LlmRequest, LlmWorkerHandle,
     };
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use crate::bridge::tool_broker::ToolPolicy;
     use std::time::{Duration, Instant};
 
@@ -1279,15 +1453,63 @@ mod tests {
     }
 
     #[test]
-    fn recent_turns_caps_at_six() {
+    fn recent_turns_caps_and_compacts_evicted_turns() {
         let mut organ = LlmOrgan::new(LlmConfig::default());
-        for i in 0..10 {
+        let total = RECENT_TURNS_CAP + 4;
+        for i in 0..total {
             organ.record_recent_turn(None, &format!("tur{}", i));
         }
-        assert_eq!(organ.recent_turns.len(), 6);
+        assert_eq!(organ.recent_turns.len(), RECENT_TURNS_CAP);
+        assert_eq!(organ.compacted_turns.len(), 4);
+        assert_eq!(organ.compacted_turns[0], "kartol: tur0");
+        assert_eq!(organ.compacted_turns[3], "kartol: tur3");
         let turns: Vec<_> = organ.recent_turns.iter().collect();
         assert_eq!(turns[0], &("kartol".to_string(), "tur4".to_string()));
-        assert_eq!(turns[5], &("kartol".to_string(), "tur9".to_string()));
+        assert_eq!(
+            turns[RECENT_TURNS_CAP - 1],
+            &("kartol".to_string(), format!("tur{}", total - 1))
+        );
+    }
+
+    #[test]
+    fn compacted_turns_roundtrip_via_sidecar() {
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        for i in 0..(RECENT_TURNS_CAP + 2) {
+            organ.record_recent_turn(None, &format!("ozet-tur-{}", i));
+        }
+        assert_eq!(organ.compacted_turns.len(), 2);
+
+        let path = std::env::temp_dir().join(format!(
+            "kartol_compact_test_{}.memory",
+            std::process::id()
+        ));
+        organ.save_memory_sidecar(&path).expect("save sidecar");
+
+        let mut loaded = LlmOrgan::new(LlmConfig::default());
+        loaded.load_memory_sidecar(&path).expect("load sidecar");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded.compacted_turns.len(), 2);
+        assert_eq!(loaded.compacted_turns[0], "kartol: ozet-tur-0");
+        assert_eq!(loaded.compacted_turns[1], "kartol: ozet-tur-1");
+    }
+
+    #[test]
+    fn tools_registry_and_auto_recall_append_context() {
+        let mut buf = String::new();
+        append_tools_registry_index(&mut buf);
+        append_auto_recall(&mut buf, "finance komisyon haber");
+        if Path::new(DEFAULT_TOOLS_REGISTRY_PATH).is_file() {
+            assert!(buf.contains("REGISTERED_TOOLS:"));
+            assert!(buf.contains("finance"));
+            assert!(buf.contains("/storage/llm/kartol-cc/finance/cli.js"));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let db = PathBuf::from(home).join(".local/state/kartol/dynamic_knowledge.db");
+            if db.is_file() {
+                assert!(buf.contains("AUTO_RECALLED_MEMORY:"));
+            }
+        }
     }
 
     #[test]
@@ -1465,7 +1687,7 @@ mod tests {
         // The four oldest were evicted; the ring holds thoughts 4..=9.
         let thoughts: Vec<&str> = organ.inner_thoughts.iter().map(String::as_str).collect();
         assert_eq!(thoughts[0], "ic gozlem 4");
-        assert_eq!(thoughts[INNER_THOUGHTS_CAP - 1], "ic gozlem 9");
+        assert_eq!(thoughts[INNER_THOUGHTS_CAP - 1], format!("ic gozlem {}", INNER_THOUGHTS_CAP + 3));
 
         let mut buf = String::new();
         organ.append_inner_thoughts(&mut buf);
