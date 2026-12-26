@@ -1743,9 +1743,12 @@ fn main() -> io::Result<()> {
                         last_human_msg_us = Some(now_us);
                         // u-18-chat-02: preempt any in-flight endogenous
                         // (curiosity/DMN) session so its stale output cannot
-                        // land in the room after this fresh human turn.
-                        if let Some(ref w) = llm_worker {
-                            w.preempt_endogenous();
+                        // land in the room after this fresh human turn. Never
+                        // preempt an in-flight human session.
+                        if llm_busy && !inflight_had_human_msg {
+                            if let Some(ref w) = llm_worker {
+                                w.preempt_endogenous();
+                            }
                         }
                     }
                 }

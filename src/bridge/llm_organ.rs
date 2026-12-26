@@ -809,6 +809,11 @@ impl LlmWorkerHandle {
                     peer_present, room_event, uptime_s
                 );
 
+                let cancel_ref: Option<&AtomicBool> = if req.is_human_initiated {
+                    None
+                } else {
+                    Some(cancel_for_worker.as_ref())
+                };
                 let outcome = match HostToolBroker::new_with_policy_config(
                     &root_dir,
                     req.telemetry_summary,
@@ -820,7 +825,7 @@ impl LlmWorkerHandle {
                         &req.epistemic_packet_json,
                         req.human_utterance.as_deref(),
                         Some(&room_context),
-                        Some(&cancel_for_worker),
+                        cancel_ref,
                     ),
                     Err(e) => LlmOutcome::ProtocolError(format!("tool broker init failed: {}", e)),
                 };
