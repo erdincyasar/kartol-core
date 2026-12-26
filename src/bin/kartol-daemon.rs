@@ -504,16 +504,22 @@ fn human_retry_allowed(
     pending_is_none && !already_retried && inflight_seq > last_answered_seq
 }
 
-/// u-18-chat-02: only a FRESH human-initiated reply whose generation matches
-/// the daemon's current human generation is broadcast to the live room.
-/// Endogenous output and stale replies are diverted to `insights.jsonl` only,
-/// so background curiosity/DMN never splits the chat or reorders answers.
+/// u-18-chat-02 (refined): a fresh human-initiated reply always reaches the
+/// room; a fresh endogenous (curiosity-driven) utterance ALSO reaches the room
+/// when the active-chat quiet window allows it (`endogenous_allowed`), so
+/// Kartol can genuinely reach out when it wants to share something meaningful.
+/// Stale responses from older generations and endogenous outputs generated
+/// during an active human conversation stay in `insights.jsonl` only.
 fn reply_is_room_broadcastable(
     is_human_initiated: bool,
     resp_generation: u64,
     human_generation: u64,
+    endogenous_allowed: bool,
 ) -> bool {
-    is_human_initiated && resp_generation == human_generation
+    if resp_generation != human_generation {
+        return false;
+    }
+    is_human_initiated || endogenous_allowed
 }
 
 /// Phase 16 Step 2A: zero-heap pending-action state for CAUSAL action-outcome
@@ -1782,13 +1788,17 @@ fn main() -> io::Result<()> {
                     pending_summon = None;
                     continue;
                 }
-                // u-18-chat-02: only a fresh human-initiated reply from the
-                // current human generation may reach the room; stale
-                // endogenous output goes to insights.jsonl only.
+                // u-18-chat-02 (refined): fresh human replies always reach the
+                // room; fresh endogenous utterances reach the room when the
+                // active-chat quiet window permits, while stale/quiet-window
+                // endogenous outputs go to insights.jsonl only.
+                let endogenous_allowed =
+                    social_quiet_allows_endogenous(last_human_msg_us, now_us, social_quiet_us);
                 let broadcastable = reply_is_room_broadcastable(
                     resp.is_human_initiated,
                     resp.generation,
                     human_generation,
+                    endogenous_allowed,
                 );
                 if let LlmOutcome::Completed(v) = resp.outcome {
                     llm_backoff.record_success();
@@ -3398,12 +3408,16 @@ mod tests {
 
     #[test]
     fn only_fresh_human_replies_reach_the_room() {
-        // Fresh human-initiated reply from the current generation: broadcast.
-        assert!(reply_is_room_broadcastable(true, 9, 9));
-        // Endogenous (curiosity/DMN) output: insights.jsonl only.
-        assert!(!reply_is_room_broadcastable(false, 9, 9));
-        // Stale reply from an older human generation: diverted.
-        assert!(!reply_is_room_broadcastable(true, 8, 9));
+        // Fresh human-initiated reply from the current generation: always broadcast.
+        assert!(reply_is_room_broadcastable(true, 9, 9, false));
+        assert!(reply_is_room_broadcastable(true, 9, 9, true));
+        // Endogenous (curiosity/DMN) output: allowed outside the active-chat
+        // quiet window, suppressed while the user is actively chatting.
+        assert!(reply_is_room_broadcastable(false, 9, 9, true));
+        assert!(!reply_is_room_broadcastable(false, 9, 9, false));
+        // Stale reply from an older human generation: always diverted.
+        assert!(!reply_is_room_broadcastable(true, 8, 9, true));
+        assert!(!reply_is_room_broadcastable(false, 8, 9, true));
     }
 
     #[test]
