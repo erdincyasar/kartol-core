@@ -12,7 +12,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -124,6 +126,10 @@ pub enum LlmOutcome {
     Offline(String),
     BudgetExhausted,
     ProtocolError(String),
+    /// u-18-chat-02: an endogenous (autonomous curiosity/DMN) session was
+    /// cancelled at a stage boundary because a fresh human message arrived.
+    /// Neutral outcome: no backoff, no room output, no retry consumed.
+    Preempted,
 }
 
 /// Bounded ring-buffer capacity for the short-term room memory (cold path).
@@ -449,7 +455,7 @@ impl LlmOrgan {
         epistemic_packet_json: &str,
         human_utterance: Option<&str>,
     ) -> LlmOutcome {
-        self.run_session_with_context(broker, epistemic_packet_json, human_utterance, None)
+        self.run_session_with_context(broker, epistemic_packet_json, human_utterance, None, None)
     }
 
     /// Same as [`Self::run_session`], but appends a compact room-context line
@@ -461,6 +467,7 @@ impl LlmOrgan {
         epistemic_packet_json: &str,
         human_utterance: Option<&str>,
         room_context: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> LlmOutcome {
         if self.window_start.elapsed() >= Duration::from_secs(86_400) {
             self.calls_today = 0;
@@ -521,6 +528,15 @@ impl LlmOrgan {
             if session_start.elapsed() >= self.config.wall_timeout {
                 break;
             }
+            // u-18-chat-02: cooperative preemption of an endogenous session at a
+            // stage boundary. A fresh human message raises `cancel_endogenous`;
+            // the in-flight background session bails out here instead of racing
+            // the human reply into the live room.
+            if let Some(flag) = cancel {
+                if flag.load(Ordering::Acquire) {
+                    return LlmOutcome::Preempted;
+                }
+            }
             let body = build_stage_a_body(&self.config.model, &messages, self.config.tool_policy);
             let resp_json = match post_chat_completions(
                 &self.config.endpoint,
@@ -556,11 +572,22 @@ impl LlmOrgan {
                 break;
             }
 
+            if let Some(flag) = cancel {
+                if flag.load(Ordering::Acquire) {
+                    return LlmOutcome::Preempted;
+                }
+            }
             messages.push(format_assistant_tool_calls_msg(&calls));
             for tc in calls {
                 tool_calls_made += 1;
                 let result = broker.execute_tool(&tc.name, &tc.arguments);
                 messages.push(format_tool_result_msg(&tc.id, &result));
+            }
+        }
+
+        if let Some(flag) = cancel {
+            if flag.load(Ordering::Acquire) {
+                return LlmOutcome::Preempted;
             }
         }
 
@@ -666,12 +693,25 @@ pub struct LlmRequest {
     pub epistemic_packet_json: String,
     pub human_utterance: Option<String>,
     pub telemetry_summary: String,
+    /// u-18-chat-02: monotonically increasing human-turn generation. Only a
+    /// reply whose `generation` matches the daemon's current human generation
+    /// is broadcast to the live room; stale/endogenous output is discarded.
+    pub generation: u64,
+    /// u-18-chat-02: `true` when this request carries a human utterance. A
+    /// human request clears the endogenous preemption flag; an endogenous
+    /// request queued while the flag is set is dropped as [`LlmOutcome::Preempted`].
+    pub is_human_initiated: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct LlmResponse {
     pub tag_id: u64,
     pub outcome: LlmOutcome,
+    /// u-18-chat-02: echoed request generation so the daemon can gate room
+    /// broadcast on `is_human_initiated && generation == human_generation`.
+    pub generation: u64,
+    /// u-18-chat-02: echoed request flag (human-initiated vs endogenous).
+    pub is_human_initiated: bool,
 }
 
 /// Phase 16 Step 2B: cold-path worker commands. `Run` is the regular LLM
@@ -691,12 +731,19 @@ pub enum LlmWorkerCommand {
 pub struct LlmWorkerHandle {
     tx_req: SyncSender<LlmWorkerCommand>,
     rx_resp: Receiver<LlmResponse>,
+    /// u-18-chat-02: shared preemption flag. Set when a human message arrives
+    /// so an in-flight endogenous session bails out at its next stage boundary.
+    cancel_endogenous: Arc<AtomicBool>,
 }
 
 impl LlmWorkerHandle {
     pub fn spawn(config: LlmConfig, root_dir: PathBuf) -> Self {
         let (tx_req, rx_req) = mpsc::sync_channel::<LlmWorkerCommand>(1);
         let (tx_resp, rx_resp) = mpsc::sync_channel::<LlmResponse>(4);
+        // u-18-chat-02: shared preemption flag handed to both the worker thread
+        // and the handle so the daemon can cancel an in-flight endogenous session.
+        let cancel_endogenous = Arc::new(AtomicBool::new(false));
+        let cancel_for_worker = Arc::clone(&cancel_endogenous);
 
         thread::spawn(move || {
             let policy = config.tool_policy;
@@ -704,7 +751,23 @@ impl LlmWorkerHandle {
             let mut organ = LlmOrgan::new(config);
             while let Ok(cmd) = rx_req.recv() {
                 let req = match cmd {
-                    LlmWorkerCommand::Run(req) => req,
+                    LlmWorkerCommand::Run(req) => {
+                        // u-18-chat-02: a human request clears the preemption flag
+                        // and always runs; an endogenous request queued while the
+                        // flag is set is dropped as `Preempted` without a session.
+                        if req.is_human_initiated {
+                            cancel_for_worker.store(false, Ordering::Release);
+                        } else if cancel_for_worker.load(Ordering::Acquire) {
+                            let _ = tx_resp.send(LlmResponse {
+                                tag_id: req.tag_id,
+                                outcome: LlmOutcome::Preempted,
+                                generation: req.generation,
+                                is_human_initiated: false,
+                            });
+                            continue;
+                        }
+                        req
+                    }
                     // Phase 16 Step 2B: cold-path sidecar load (FIFO ordering
                     // guarantees this runs before the first `Run` session).
                     LlmWorkerCommand::LoadMemorySidecar { path } => {
@@ -757,6 +820,7 @@ impl LlmWorkerHandle {
                         &req.epistemic_packet_json,
                         req.human_utterance.as_deref(),
                         Some(&room_context),
+                        Some(&cancel_for_worker),
                     ),
                     Err(e) => LlmOutcome::ProtocolError(format!("tool broker init failed: {}", e)),
                 };
@@ -764,6 +828,8 @@ impl LlmWorkerHandle {
                     .send(LlmResponse {
                         tag_id: req.tag_id,
                         outcome,
+                        generation: req.generation,
+                        is_human_initiated: req.is_human_initiated,
                     })
                     .is_err()
                 {
@@ -772,12 +838,25 @@ impl LlmWorkerHandle {
             }
         });
 
-        LlmWorkerHandle { tx_req, rx_resp }
+        LlmWorkerHandle { tx_req, rx_resp, cancel_endogenous }
     }
 
     #[inline]
     pub fn try_submit(&self, req: LlmRequest) -> bool {
         self.tx_req.try_send(LlmWorkerCommand::Run(req)).is_ok()
+    }
+
+    /// u-18-chat-02: raise the endogenous preemption flag so the next stage
+    /// boundary of an in-flight background session returns
+    /// [`LlmOutcome::Preempted`]. A subsequent human request clears it.
+    pub fn preempt_endogenous(&self) {
+        self.cancel_endogenous.store(true, Ordering::Release);
+    }
+
+    /// u-18-chat-02: observe the current endogenous preemption state.
+    #[inline]
+    pub fn endogenous_cancelled(&self) -> bool {
+        self.cancel_endogenous.load(Ordering::Acquire)
     }
 
     /// Phase 16 Step 2B: request a cold-path autobiographical sidecar load
@@ -965,10 +1044,11 @@ mod tests {
     use super::{
         build_stage_a_body, build_stage_b_body, escape_sidecar_field,
         post_chat_completions, sanitize_room_utterance, system_prompt_for,
-        unescape_sidecar_field, INNER_THOUGHTS_CAP, LlmConfig, LlmOrgan,
+        unescape_sidecar_field, INNER_THOUGHTS_CAP, LlmConfig, LlmOrgan, LlmOutcome,
+        LlmRequest, LlmWorkerHandle,
     };
     use crate::bridge::tool_broker::ToolPolicy;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn temp_sidecar_path(tag: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
@@ -990,6 +1070,78 @@ mod tests {
         let esc = escape_sidecar_field(nasty);
         assert!(!esc.contains('\n') && !esc.contains('\t') && !esc.contains('\r'));
         assert_eq!(unescape_sidecar_field(&esc), nasty);
+    }
+
+    /// u-18-chat-02: an endogenous request queued while the preemption flag is
+    /// raised is dropped as `Preempted` without running a session. We point the
+    /// endpoint at a closed port so a REAL session would fail fast; reaching the
+    /// response at all with `Preempted` proves the drop happened before HTTP.
+    #[test]
+    fn worker_preempts_queued_endogenous_request() {
+        let mut config = LlmConfig::default();
+        config.endpoint = "127.0.0.1:1".to_string();
+        let handle = LlmWorkerHandle::spawn(config, std::env::temp_dir());
+        handle.preempt_endogenous();
+        assert!(handle.endogenous_cancelled());
+        let submitted = handle.try_submit(LlmRequest {
+            tag_id: 42,
+            epistemic_packet_json: "{}".to_string(),
+            human_utterance: None,
+            telemetry_summary: String::new(),
+            generation: 7,
+            is_human_initiated: false,
+        });
+        assert!(submitted, "endogenous request should enqueue");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let resp = loop {
+            if let Some(r) = handle.try_poll() {
+                break r;
+            }
+            assert!(Instant::now() < deadline, "worker did not respond in time");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(matches!(resp.outcome, LlmOutcome::Preempted));
+        assert_eq!(resp.generation, 7);
+        assert!(!resp.is_human_initiated);
+    }
+
+    /// u-18-chat-02: a human request clears the preemption flag and runs (here
+    /// it fails fast with `Offline` against a closed port — NOT `Preempted`),
+    /// proving the flag was reset before the session started.
+    #[test]
+    fn worker_human_request_clears_cancel_flag() {
+        let mut config = LlmConfig::default();
+        config.endpoint = "127.0.0.1:1".to_string();
+        let handle = LlmWorkerHandle::spawn(config, std::env::temp_dir());
+        handle.preempt_endogenous();
+        assert!(handle.endogenous_cancelled());
+        let submitted = handle.try_submit(LlmRequest {
+            tag_id: 43,
+            epistemic_packet_json: "{}".to_string(),
+            human_utterance: Some("merhaba".to_string()),
+            telemetry_summary: String::new(),
+            generation: 9,
+            is_human_initiated: true,
+        });
+        assert!(submitted, "human request should enqueue");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let resp = loop {
+            if let Some(r) = handle.try_poll() {
+                break r;
+            }
+            assert!(Instant::now() < deadline, "worker did not respond in time");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            !matches!(resp.outcome, LlmOutcome::Preempted),
+            "human request must not be preempted"
+        );
+        assert_eq!(resp.generation, 9);
+        assert!(resp.is_human_initiated);
+        assert!(
+            !handle.endogenous_cancelled(),
+            "human request should clear the preemption flag"
+        );
     }
 
     #[test]

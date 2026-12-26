@@ -459,6 +459,63 @@ fn social_quiet_allows_endogenous(
     }
 }
 
+/// u-18-chat-01: hard execution gate for `N_SUMMON_LLM`. Basal Ganglia may
+/// *select* the summon action autonomously, but execution reaches
+/// `worker.try_submit(...)` ONLY when a human message is pending OR the
+/// endogenous summon gate is open. This is the chokepoint that stops the
+/// 2x-5x duplicate-reply bug where an autonomous re-selection fired while
+/// `social_quiet_secs`/`curiosity_cooldown_us` were suppressing endogenous
+/// activity. Pure predicate: zero heap, no side effects.
+fn summon_execution_allowed(had_human_msg: bool, summon_gate_open: bool) -> bool {
+    had_human_msg || summon_gate_open
+}
+
+/// u-18-chat-01: bounded byte cap for merged human turns. When the user sends
+/// several messages while the LLM is busy they are joined with `\n` into a
+/// single coherent turn; the tail is preserved so the most recent intent wins.
+const HUMAN_MSG_MERGE_CAP: usize = 2048;
+
+/// u-18-chat-01: merge a newly arrived human message with an already-pending
+/// one (LLM busy). The joined text is truncated from the FRONT to `cap` bytes
+/// on a char boundary so the newest content is kept. Pure: returns a String.
+fn merge_human_text(old: &str, new: &str, cap: usize) -> String {
+    let merged = format!("{old}\n{new}");
+    if merged.len() <= cap {
+        return merged;
+    }
+    let mut start = merged.len() - cap;
+    while !merged.is_char_boundary(start) {
+        start += 1;
+    }
+    merged[start..].to_string()
+}
+
+/// u-18-chat-01: sequence-aware retry-once guard. A transient LLM failure may
+/// restore the in-flight human message for ONE retry, but only when nothing is
+/// already pending, the retry has not been consumed, and the in-flight
+/// sequence has NOT yet been answered (`inflight_seq > last_answered_seq`).
+/// This prevents re-submitting a message that already produced a reply.
+fn human_retry_allowed(
+    inflight_seq: u64,
+    last_answered_seq: u64,
+    already_retried: bool,
+    pending_is_none: bool,
+) -> bool {
+    pending_is_none && !already_retried && inflight_seq > last_answered_seq
+}
+
+/// u-18-chat-02: only a FRESH human-initiated reply whose generation matches
+/// the daemon's current human generation is broadcast to the live room.
+/// Endogenous output and stale replies are diverted to `insights.jsonl` only,
+/// so background curiosity/DMN never splits the chat or reorders answers.
+fn reply_is_room_broadcastable(
+    is_human_initiated: bool,
+    resp_generation: u64,
+    human_generation: u64,
+) -> bool {
+    is_human_initiated && resp_generation == human_generation
+}
+
 /// Phase 16 Step 2A: zero-heap pending-action state for CAUSAL action-outcome
 /// attribution. Stamped when a local (non-LLM) action is chosen in one
 /// cognitive cycle and evaluated on the NEXT cycle, once its actual effect
@@ -1363,17 +1420,29 @@ fn main() -> io::Result<()> {
     let mut room_events_buf: Vec<RoomInbound> = Vec::with_capacity(16);
     // Exponential backoff for Regime B LLM submits (2 s base, 60 s ceiling).
     let mut llm_backoff = LlmBackoff::new(2_000_000, 60_000_000);
-    let mut pending_human_msg: Option<String> = None;
+    let mut pending_human_msg: Option<(u64, String)> = None;
     let mut pending_vocal_tag: Option<(u64, u64)> = None;
     let mut llm_busy = false;
     // Set at try_submit success; consumed by the try_poll arm so the social
     // credit timer keys off the human-initiation of the in-flight summon.
     let mut inflight_had_human_msg = false;
-    // Retry-once protection: the human message is kept here while its summon
-    // is in flight, so a single transient LLM failure (timeout/backoff) never
-    // drops the user's text. `human_msg_retried` guarantees at most one restore.
-    let mut inflight_human_msg: Option<String> = None;
+    // Retry-once protection: the human message (with its sequence number) is
+    // kept here while its summon is in flight, so a single transient LLM
+    // failure (timeout/backoff) never drops the user's text.
+    // `human_msg_retried` guarantees at most one restore.
+    let mut inflight_human_msg: Option<(u64, String)> = None;
     let mut human_msg_retried = false;
+    // u-18-chat-01: monotonically increasing human-message sequence numbers.
+    // A sequence is stamped when the message is first enqueued and stamped onto
+    // `last_answered_human_seq` when its reply completes, so an answered
+    // message is never re-submitted. Runtime-only (stack): the KRTLCHK5
+    // checkpoint format is deliberately NOT touched.
+    let mut next_human_msg_seq: u64 = 0;
+    let mut last_answered_human_seq: u64 = 0;
+    // u-18-chat-02: bumped on every fresh human turn. Only replies echoing the
+    // current generation are broadcast to the live room (see
+    // `reply_is_room_broadcastable`).
+    let mut human_generation: u64 = 0;
     let mut last_ctx_features = [0.0f32; 4];
     let mut last_surprise_z = 0.0f32;
     let social_timeout_us = cfg.social_timeout_ms.saturating_mul(1_000);
@@ -1655,10 +1724,29 @@ fn main() -> io::Result<()> {
                                 );
                             }
                         }
-                        pending_human_msg = Some(text);
+                        // u-18-chat-01: assign a monotonic sequence number and
+                        // merge into a single coherent pending turn (bounded,
+                        // tail-preserving) if a previous message is still
+                        // pending, instead of silently overwriting it.
+                        next_human_msg_seq = next_human_msg_seq.saturating_add(1);
+                        match pending_human_msg.take() {
+                            Some((seq, old)) => {
+                                pending_human_msg = Some((
+                                    seq,
+                                    merge_human_text(&old, &text, HUMAN_MSG_MERGE_CAP),
+                                ));
+                            }
+                            None => pending_human_msg = Some((next_human_msg_seq, text)),
+                        }
                         // Phase 16 Step 2B: stamp the active-chat quiet window
                         // so endogenous summons stay muted while the human chats.
                         last_human_msg_us = Some(now_us);
+                        // u-18-chat-02: preempt any in-flight endogenous
+                        // (curiosity/DMN) session so its stale output cannot
+                        // land in the room after this fresh human turn.
+                        if let Some(ref w) = llm_worker {
+                            w.preempt_endogenous();
+                        }
                     }
                 }
             }
@@ -1684,11 +1772,30 @@ fn main() -> io::Result<()> {
                 governor.set_regime_b_active(false);
                 let was_human_initiated = inflight_had_human_msg;
                 inflight_had_human_msg = false;
+                // u-18-chat-02: a preempted endogenous session is neutral —
+                // no backoff, no room output, no retry consumed. The human
+                // request that caused the preemption will run next.
+                if matches!(resp.outcome, LlmOutcome::Preempted) {
+                    pending_summon = None;
+                    continue;
+                }
+                // u-18-chat-02: only a fresh human-initiated reply from the
+                // current human generation may reach the room; stale
+                // endogenous output goes to insights.jsonl only.
+                let broadcastable = reply_is_room_broadcastable(
+                    resp.is_human_initiated,
+                    resp.generation,
+                    human_generation,
+                );
                 if let LlmOutcome::Completed(v) = resp.outcome {
                     llm_backoff.record_success();
                     // Cumulative tool-call telemetry for the heartbeat line.
                     tool_calls_acc += v.tool_calls_made as u64;
-                    // Summon delivered: drop the retry-once safety copy.
+                    // Summon delivered: record the answered sequence so it is
+                    // never re-submitted, then drop the retry-once safety copy.
+                    if let Some((seq, _)) = inflight_human_msg {
+                        last_answered_human_seq = seq;
+                    }
                     inflight_human_msg = None;
                     human_msg_retried = false;
                     if v.self_actions_made > 0 {
@@ -1795,9 +1902,9 @@ fn main() -> io::Result<()> {
                     } else {
                         sanitize_room_utterance(&v.utterance)
                     };
-                    if v.utterance.trim().is_empty() {
-                        // Silent endogenous observation: log to insights.jsonl
-                        // only, never broadcast to the room.
+                    if v.utterance.trim().is_empty() || !broadcastable {
+                        // Silent endogenous/stale observation: log to
+                        // insights.jsonl only, never broadcast to the room.
                         if let Some(ref mut room) = room_server {
                             room.record_insight(
                                 now_us / 1_000,
@@ -1860,10 +1967,23 @@ fn main() -> io::Result<()> {
                         );
                         pending_summon = None;
                     }
-                    // Retry-once protection: a single transient timeout/backoff
-                    // must never drop the user's message — restore it exactly
-                    // once onto the pending queue.
-                    if pending_human_msg.is_none() && !human_msg_retried {
+                    // u-18-chat-01: retry-once protection — a single transient
+                    // timeout/backoff must never drop the user's message.
+                    // Restore it exactly once onto the pending queue, and only
+                    // if it was not already answered (an answered sequence is
+                    // never re-submitted).
+                    let retry_ok = inflight_human_msg
+                        .as_ref()
+                        .map(|(seq, _)| {
+                            human_retry_allowed(
+                                *seq,
+                                last_answered_human_seq,
+                                human_msg_retried,
+                                pending_human_msg.is_none(),
+                            )
+                        })
+                        .unwrap_or(false);
+                    if retry_ok {
                         pending_human_msg = inflight_human_msg.take();
                         human_msg_retried = true;
                     } else {
@@ -2792,9 +2912,19 @@ fn main() -> io::Result<()> {
                         let brake_ok = human_pending
                             || (governor.state != SafetyMachine::Braked
                                 && governor.can_enter_regime_b(0));
-                        if !llm_busy && brake_ok && thermal_ok && llm_backoff.can_attempt(now_us)
+                        let had_human_msg = pending_human_msg.is_some();
+                        if !llm_busy
+                            && brake_ok
+                            && thermal_ok
+                            && llm_backoff.can_attempt(now_us)
+                            // u-18-chat-01 hard gate: never execute an LLM
+                            // summon without a pending human message or an
+                            // open endogenous summon gate. This stops
+                            // autonomous summons from firing repeatedly after
+                            // a social-quiet window or curiosity cooldown
+                            // expires and repeating one answer.
+                            && summon_execution_allowed(had_human_msg, summon_gate_open)
                         {
-                            let had_human_msg = pending_human_msg.is_some();
                             if had_human_msg {
                                 // Retry-once protection: keep a copy of the
                                 // user's text (cold path) for one restore if
@@ -2872,11 +3002,23 @@ fn main() -> io::Result<()> {
                                 cal.samples,
                                 cal.action_outcome_error,
                             );
+                            // u-18-chat-01: stamp the human generation at submit
+                            // time so the poll arm can tell a fresh human reply
+                            // from a stale endogenous one.
+                            if had_human_msg {
+                                human_generation = human_generation.saturating_add(1);
+                            }
+                            // u-18-chat-01: the tuple form is consumed here; the
+                            // sequence number lives on in the inflight record
+                            // for answered-seq bookkeeping.
+                            let human_utterance = pending_human_msg.take().map(|(_, t)| t);
                             if worker.try_submit(LlmRequest {
                                 tag_id,
                                 epistemic_packet_json: packet,
-                                human_utterance: pending_human_msg.take(),
+                                human_utterance,
                                 telemetry_summary: tel,
+                                generation: human_generation,
+                                is_human_initiated: had_human_msg,
                             }) {
                                 llm_busy = true;
                                 curiosity_evidence = 0.0;
@@ -3193,6 +3335,73 @@ pub(crate) fn verdict_has_independent_evidence(v: &LlmVerdict) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- u-18-chat-01: N_SUMMON_LLM hard execution gate ----
+
+    #[test]
+    fn summon_execution_gate_refuses_autonomous_summon() {
+        // social_quiet_secs / curiosity cooldown active: no human message and
+        // the endogenous gate is closed — even if Basal Ganglia re-selects
+        // N_SUMMON_LLM, execution must be refused (no duplicate replies).
+        assert!(!summon_execution_allowed(false, false));
+        // A pending human message always executes, even with the gate closed.
+        assert!(summon_execution_allowed(true, false));
+        // An open endogenous gate executes even without a human message.
+        assert!(summon_execution_allowed(false, true));
+        // Both open: executes.
+        assert!(summon_execution_allowed(true, true));
+    }
+
+    #[test]
+    fn answered_human_seq_is_never_re_submitted() {
+        // Sequence 7 was answered (last_answered_human_seq = 7). A transient
+        // failure restore must NOT re-submit it, even though nothing is
+        // pending and the retry budget is untouched.
+        assert!(!human_retry_allowed(7, 7, false, true));
+        // A strictly newer in-flight sequence may retry once.
+        assert!(human_retry_allowed(8, 7, false, true));
+        // Retry budget already consumed: never again.
+        assert!(!human_retry_allowed(8, 7, true, true));
+        // A new message arrived meanwhile: do not clobber the pending queue.
+        assert!(!human_retry_allowed(8, 7, false, false));
+    }
+
+    // ---- u-18-chat-01: bounded tail-preserving human-turn merge ----
+
+    #[test]
+    fn merge_human_text_joins_and_preserves_tail() {
+        // Under cap: joined with a newline, nothing lost.
+        let m = merge_human_text("selam", "nasılsın?", 2048);
+        assert_eq!(m, "selam\nnasılsın?");
+        // Exactly at cap: no truncation (2046 + 1 + 1 = 2048).
+        let old = "a".repeat(HUMAN_MSG_MERGE_CAP - 2);
+        let m = merge_human_text(&old, "b", HUMAN_MSG_MERGE_CAP);
+        assert_eq!(m.len(), HUMAN_MSG_MERGE_CAP);
+        assert!(m.ends_with('b'));
+        // Over cap: the FRONT is dropped, the tail (newest intent) survives,
+        // and the cut lands on a char boundary.
+        let old = "x".repeat(3000);
+        let m = merge_human_text(&old, "son-mesaj", 100);
+        assert_eq!(m.len(), "son-mesaj".len() + 1 + (100 - "son-mesaj".len() - 1));
+        assert!(m.ends_with("son-mesaj"));
+        // Multi-byte boundary: cut must not split a UTF-8 char.
+        let old = "ç".repeat(2000); // 3 bytes each
+        let m = merge_human_text(&old, "y", 64);
+        assert!(m.len() <= 64);
+        assert!(m.starts_with('ç'));
+    }
+
+    // ---- u-18-chat-02: room broadcast isolation ----
+
+    #[test]
+    fn only_fresh_human_replies_reach_the_room() {
+        // Fresh human-initiated reply from the current generation: broadcast.
+        assert!(reply_is_room_broadcastable(true, 9, 9));
+        // Endogenous (curiosity/DMN) output: insights.jsonl only.
+        assert!(!reply_is_room_broadcastable(false, 9, 9));
+        // Stale reply from an older human generation: diverted.
+        assert!(!reply_is_room_broadcastable(true, 8, 9));
+    }
 
     #[test]
     fn dynamic_prune_cooldown_predicate_respects_interval() {
