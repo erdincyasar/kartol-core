@@ -190,7 +190,18 @@ impl RoomServer {
                             if let Ok(s) = std::str::from_utf8(&line_bytes) {
                                 let trimmed = s.trim();
                                 if !trimmed.is_empty() {
-                                    out.push(RoomInbound::HumanUtterance(trimmed.to_string()));
+                                    let (origin, clean) = match trimmed.strip_prefix("tg:") {
+                                        Some(rest) => ("telegram", rest.trim()),
+                                        None => ("terminal", trimmed),
+                                    };
+                                    if !clean.is_empty() {
+                                        let t_ms = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as u64)
+                                            .unwrap_or(0);
+                                        self.broadcast_peer_message_except(idx, t_ms, origin, clean);
+                                        out.push(RoomInbound::HumanUtterance(clean.to_string()));
+                                    }
                                 }
                             }
                         }
@@ -270,6 +281,49 @@ impl RoomServer {
         push_escaped(&mut frame, text);
         frame.push_str("\"}\n");
         self.write_frame_to_peers_and_insights(frame.as_bytes());
+    }
+
+    /// Broadcast an incoming human/peer utterance to all OTHER connected room
+    /// peers (`i != sender_idx`) and `insights.jsonl` so messages never echo
+    /// back into the terminal that sent them, while Telegram/other clients stay
+    /// visible everywhere with their origin tag (`telegram` / `terminal`).
+    fn broadcast_peer_message_except(
+        &mut self,
+        sender_idx: usize,
+        t_ms: u64,
+        from: &str,
+        text: &str,
+    ) {
+        let mut frame = String::with_capacity(text.len() + from.len() + 64);
+        let _ = write!(frame, "{{\"t_ms\":{},\"from\":\"", t_ms);
+        push_escaped(&mut frame, from);
+        frame.push_str("\",\"text\":\"");
+        push_escaped(&mut frame, text);
+        frame.push_str("\"}\n");
+        let bytes = frame.as_bytes();
+        let mut s_idx = sender_idx;
+        let mut i = 0usize;
+        while i < self.peers.len() {
+            if i == s_idx {
+                i += 1;
+                continue;
+            }
+            if self.peers[i].stream.write_all(bytes).is_err()
+                || self.peers[i].stream.flush().is_err()
+            {
+                let last = self.peers.len() - 1;
+                self.peers.swap_remove(i);
+                if s_idx == last {
+                    s_idx = i;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(ref mut w) = self.insights {
+            let _ = w.write_all(bytes);
+            let _ = w.flush();
+        }
     }
 
     /// Broadcast an incoming human/peer utterance across all connected room
