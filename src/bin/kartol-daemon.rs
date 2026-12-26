@@ -1676,6 +1676,9 @@ fn main() -> io::Result<()> {
                         }
                     }
                     RoomInbound::HumanUtterance(text) => {
+                        if let Some(ref mut room) = room_server {
+                            room.broadcast_peer_message(now_us / 1_000, "user", &text);
+                        }
                         let sig = fnv1a_64(text.as_bytes());
                         contingency.observe_sensory(SOCIAL_CHANNEL, now_us, sig);
                         bus.dopamine = (bus.dopamine + 0.25).min(1.0);

@@ -241,7 +241,10 @@ impl RoomServer {
         push_escaped(&mut frame, summary);
         frame.push_str("\"}\n");
 
-        let bytes = frame.as_bytes();
+        self.write_frame_to_peers_and_insights(frame.as_bytes());
+    }
+
+    fn write_frame_to_peers_and_insights(&mut self, bytes: &[u8]) {
         let mut i = 0usize;
         while i < self.peers.len() {
             if self.peers[i].stream.write_all(bytes).is_err()
@@ -266,23 +269,20 @@ impl RoomServer {
         let _ = write!(frame, "{{\"t_ms\":{},\"from\":\"system\",\"text\":\"", t_ms);
         push_escaped(&mut frame, text);
         frame.push_str("\"}\n");
+        self.write_frame_to_peers_and_insights(frame.as_bytes());
+    }
 
-        let bytes = frame.as_bytes();
-        let mut i = 0usize;
-        while i < self.peers.len() {
-            if self.peers[i].stream.write_all(bytes).is_err()
-                || self.peers[i].stream.flush().is_err()
-            {
-                self.peers.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
-
-        if let Some(ref mut w) = self.insights {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
-        }
+    /// Broadcast an incoming human/peer utterance across all connected room
+    /// peers and `insights.jsonl` so messages from Telegram or another client
+    /// are visible in every open room terminal.
+    pub fn broadcast_peer_message(&mut self, t_ms: u64, from: &str, text: &str) {
+        let mut frame = String::with_capacity(text.len() + from.len() + 64);
+        let _ = write!(frame, "{{\"t_ms\":{},\"from\":\"", t_ms);
+        push_escaped(&mut frame, from);
+        frame.push_str("\",\"text\":\"");
+        push_escaped(&mut frame, text);
+        frame.push_str("\"}\n");
+        self.write_frame_to_peers_and_insights(frame.as_bytes());
     }
 
     /// Notify the offending peer, `insights.jsonl`, and `stderr` that an
