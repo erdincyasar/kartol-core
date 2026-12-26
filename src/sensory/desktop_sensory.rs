@@ -146,6 +146,19 @@ type FnGetProp = unsafe extern "C" fn(
 ) -> libc::c_int;
 type FnFree = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
 type FnClose = unsafe extern "C" fn(*mut Display) -> libc::c_int;
+type XErrorHandler = unsafe extern "C" fn(*mut Display, *mut libc::c_void) -> libc::c_int;
+type FnSetErr = unsafe extern "C" fn(XErrorHandler) -> *mut libc::c_void;
+
+/// Non-fatal X11 protocol error handler.
+///
+/// By default, `libX11` calls `exit(1)` on asynchronous protocol errors such
+/// as `BadWindow` when a transient popup/window closes between reading
+/// `_NET_ACTIVE_WINDOW` and querying `WM_CLASS` / `_NET_WM_NAME`. Returning 0
+/// tells Xlib to ignore the failed request so `XGetWindowProperty` simply
+/// returns non-zero and the daemon keeps running.
+unsafe extern "C" fn swallow_x11_error(_d: *mut Display, _ev: *mut libc::c_void) -> libc::c_int {
+    0
+}
 
 #[repr(C)]
 struct XssInfo {
@@ -166,6 +179,7 @@ struct X11Lib {
     get_prop: FnGetProp,
     free: FnFree,
     close: FnClose,
+    set_err: FnSetErr,
     xss: Option<FnXssQuery>,
 }
 // Function pointers into process-global shared libraries.
@@ -192,11 +206,15 @@ impl X11Lib {
                 sym(h, b"XGetWindowProperty\0"),
                 sym(h, b"XFree\0"),
                 sym(h, b"XCloseDisplay\0"),
+                sym(h, b"XSetErrorHandler\0"),
             ];
             if s.iter().any(|p| p.is_null()) {
                 libc::dlclose(h);
                 return None;
             }
+            let set_err = std::mem::transmute::<*mut libc::c_void, FnSetErr>(s[6]);
+            // Install the non-fatal X error handler immediately before any X11 requests.
+            set_err(swallow_x11_error);
             let hx = libc::dlopen(
                 b"libXss.so.1\0".as_ptr() as *const libc::c_char,
                 libc::RTLD_NOW | libc::RTLD_LOCAL,
@@ -218,6 +236,7 @@ impl X11Lib {
                 get_prop: std::mem::transmute::<*mut libc::c_void, FnGetProp>(s[3]),
                 free: std::mem::transmute::<*mut libc::c_void, FnFree>(s[4]),
                 close: std::mem::transmute::<*mut libc::c_void, FnClose>(s[5]),
+                set_err,
                 xss,
             })
         }
@@ -269,6 +288,7 @@ struct Session {
 
 fn run_session(lib: &X11Lib, tx: &SyncSender<DesktopEvent>, stop_on_disconnect: &mut bool) {
     unsafe {
+        (lib.set_err)(swallow_x11_error);
         let d = (lib.open)(std::ptr::null());
         if d.is_null() {
             return;
@@ -297,22 +317,24 @@ fn run_session(lib: &X11Lib, tx: &SyncSender<DesktopEvent>, stop_on_disconnect: 
                     let app = parts.next().unwrap_or(first);
                     let mut title = [0u8; 128];
                     let tn = read_prop(lib, s.d, win, s.a_name, s.a_utf8, &mut title);
-                    let mut len = 0usize;
-                    for &b in app.iter().chain(b":".iter()).chain(title[..tn].iter()) {
-                        if len < label.len() {
-                            label[len] = b;
-                            len += 1;
+                    if cn > 0 || tn > 0 {
+                        let mut len = 0usize;
+                        for &b in app.iter().chain(b":".iter()).chain(title[..tn].iter()) {
+                            if len < label.len() {
+                                label[len] = b;
+                                len += 1;
+                            }
                         }
-                    }
-                    let text = match std::str::from_utf8(&label[..len]) {
-                        Ok(t) => t,
-                        Err(e) => std::str::from_utf8(&label[..e.valid_up_to()]).unwrap_or(""),
-                    };
-                    let ev = DesktopEvent::from_label(DesktopEventKind::WindowFocus, text, false);
-                    if let Some(ev) = co.accept(ev) {
-                        if let Err(TrySendError::Disconnected(_)) = tx.try_send(ev) {
-                            *stop_on_disconnect = true;
-                            break;
+                        let text = match std::str::from_utf8(&label[..len]) {
+                            Ok(t) => t,
+                            Err(e) => std::str::from_utf8(&label[..e.valid_up_to()]).unwrap_or(""),
+                        };
+                        let ev = DesktopEvent::from_label(DesktopEventKind::WindowFocus, text, false);
+                        if let Some(ev) = co.accept(ev) {
+                            if let Err(TrySendError::Disconnected(_)) = tx.try_send(ev) {
+                                *stop_on_disconnect = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -424,6 +446,26 @@ mod tests {
         match prev {
             Some(v) => std::env::set_var("DISPLAY", v),
             None => std::env::remove_var("DISPLAY"),
+        }
+    }
+
+    #[test]
+    fn bad_window_x11_query_does_not_abort_process() {
+        let Some(lib) = X11Lib::load() else {
+            return;
+        };
+        unsafe {
+            let d = (lib.open)(std::ptr::null());
+            if d.is_null() {
+                return;
+            }
+            let atom = (lib.intern)(d, b"WM_CLASS\0".as_ptr() as _, 0);
+            let mut buf = [0u8; 64];
+            // Querying a non-existent Window triggers X11 `BadWindow` (opcode 20).
+            // Without `XSetErrorHandler`, Xlib calls `exit(1)` and kills the test runner.
+            let n = read_prop(&lib, d, 0x7fff_fffe, atom, ANY_PROPERTY_TYPE, &mut buf);
+            assert_eq!(n, 0);
+            (lib.close)(d);
         }
     }
 }
