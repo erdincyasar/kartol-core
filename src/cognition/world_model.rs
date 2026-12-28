@@ -39,6 +39,10 @@ const WM_GATE_ALPHA: f32 = 0.35;
 const WM_TRACE_DECAY: f32 = 0.95;
 /// Clamp bound on accumulated eligibility traces to prevent runaway growth.
 const WM_TRACE_CLAMP: f32 = 10.0;
+/// Relative learning rate scale for online transition weight updates (`U_z`, `V_z`).
+const WM_TRANSITION_LR_SCALE: f32 = 0.05;
+/// Weight clamp bound for online transition updates (`U_z`, `V_z`).
+const WM_TRANSITION_WEIGHT_CLAMP: f32 = 2.0;
 /// Little-endian binary codec magic header.
 const WM_BINARY_MAGIC: &[u8; 8] = b"KRTLWM01";
 /// Total floats serialized by [`WorldModel::encode_binary`].
@@ -260,9 +264,12 @@ impl WorldModel {
     }
 
     /// Score the prediction of the previous [`WorldModel::step_and_predict`]
-    /// call against the actually observed next event and apply the online
-    /// (clipped) readout update
-    /// `W_out[i][j] += lr · clamp(e_t[i], −2, 2) · z_t[j]`, clamped to `[-4, 4]`.
+    /// call against the actually observed next event and apply:
+    /// 1. Online clipped readout update (`W_out`, clamped to `[-4, 4]`),
+    /// 2. Phase 3 e-prop transition learning: backproject the readout residual
+    ///    through `W_out^T` onto latent space (`delta_z`) and `U_z^T` onto rank
+    ///    space (`delta_r`), then update `U_z` and `V_z` via their eligibility
+    ///    traces at `0.05 * lr`, clamped to `[-2.0, 2.0]`.
     /// Zero heap allocation.
     pub fn observe_next_and_update(
         &mut self,
@@ -276,12 +283,63 @@ impl WorldModel {
             residual[i] = e;
             sq_sum += e * e;
         }
-        // Online readout update (clipped).
-        for i in 0..WM_EVENT_DIM {
-            let gain = lr * residual[i].clamp(-2.0, 2.0);
-            let row = &mut self.w_out[i * WM_LATENT_DIM..(i + 1) * WM_LATENT_DIM];
-            for (j, slot) in row.iter_mut().enumerate() {
-                *slot = (*slot + gain * self.z[j]).clamp(-4.0, 4.0);
+        if lr > 0.0 {
+            // 1. Backproject clipped readout residual to latent space (pre-update W_out).
+            let mut delta_z = [0.0f32; WM_LATENT_DIM];
+            for i in 0..WM_EVENT_DIM {
+                let e = residual[i].clamp(-2.0, 2.0);
+                let row = &self.w_out[i * WM_LATENT_DIM..(i + 1) * WM_LATENT_DIM];
+                for j in 0..WM_LATENT_DIM {
+                    delta_z[j] += row[j] * e;
+                }
+            }
+            let inv_ev = 1.0 / WM_EVENT_DIM as f32;
+            for dz in delta_z.iter_mut() {
+                *dz = (*dz * inv_ev).clamp(-1.0, 1.0);
+            }
+
+            // 2. Project latent error into rank-64 space (pre-update U_z) for V_z credit.
+            let mut delta_r = [0.0f32; WM_RANK];
+            for i in 0..WM_LATENT_DIM {
+                let dz = delta_z[i];
+                let u_row = &self.u_z[i * WM_RANK..(i + 1) * WM_RANK];
+                for r in 0..WM_RANK {
+                    delta_r[r] += u_row[r] * dz;
+                }
+            }
+            let inv_lat = 1.0 / WM_LATENT_DIM as f32;
+            for dr in delta_r.iter_mut() {
+                *dr = (*dr * inv_lat).clamp(-1.0, 1.0);
+            }
+
+            // 3. Online readout update (clipped).
+            for i in 0..WM_EVENT_DIM {
+                let gain = lr * residual[i].clamp(-2.0, 2.0);
+                let row = &mut self.w_out[i * WM_LATENT_DIM..(i + 1) * WM_LATENT_DIM];
+                for (j, slot) in row.iter_mut().enumerate() {
+                    *slot = (*slot + gain * self.z[j]).clamp(-4.0, 4.0);
+                }
+            }
+
+            // 4. Phase 3 online transition update via eligibility traces (clipped).
+            let lr_trans = WM_TRANSITION_LR_SCALE * lr;
+            for i in 0..WM_LATENT_DIM {
+                let gain = lr_trans * delta_z[i];
+                let u_row = &mut self.u_z[i * WM_RANK..(i + 1) * WM_RANK];
+                let e_row = &self.eligibility_u_z[i * WM_RANK..(i + 1) * WM_RANK];
+                for r in 0..WM_RANK {
+                    u_row[r] = (u_row[r] + gain * e_row[r])
+                        .clamp(-WM_TRANSITION_WEIGHT_CLAMP, WM_TRANSITION_WEIGHT_CLAMP);
+                }
+            }
+            for r in 0..WM_RANK {
+                let gain = lr_trans * delta_r[r];
+                let v_row = &mut self.v_z[r * WM_LATENT_DIM..(r + 1) * WM_LATENT_DIM];
+                let e_row = &self.eligibility_v_z[r * WM_LATENT_DIM..(r + 1) * WM_LATENT_DIM];
+                for j in 0..WM_LATENT_DIM {
+                    v_row[j] = (v_row[j] + gain * e_row[j])
+                        .clamp(-WM_TRANSITION_WEIGHT_CLAMP, WM_TRANSITION_WEIGHT_CLAMP);
+                }
             }
         }
         WorldModelError {
@@ -599,5 +657,48 @@ mod tests {
             (v_norm_after - v_norm * WM_TRACE_DECAY).abs() < 1e-3,
             "eligibility_v_z should decay by trace_decay ({v_norm} -> {v_norm_after})"
         );
+    }
+
+    #[test]
+    fn world_model_phase3_updates_transition_weights_and_stays_bounded() {
+        let states = periodic_states();
+        let mut wm = WorldModel::new(0x5A3E);
+        let u_before: Vec<f32> = wm.u_z.iter().copied().collect();
+        let v_before: Vec<f32> = wm.v_z.iter().copied().collect();
+
+        // lr = 0.0 must leave transition weights bit-exact unchanged.
+        wm.step_and_predict(&states[0], &periodic_action(0));
+        wm.observe_next_and_update(&states[1], 0.0);
+        assert_eq!(wm.u_z.as_slice(), u_before.as_slice());
+        assert_eq!(wm.v_z.as_slice(), v_before.as_slice());
+
+        // Online updates with lr > 0 must adapt both U_z and V_z within [-2, 2].
+        for step in 0..40 {
+            let k = step % 4;
+            wm.step_and_predict(&states[k], &periodic_action(k));
+            wm.observe_next_and_update(&states[(k + 1) % 4], 0.05);
+        }
+        let u_diff: f32 = wm
+            .u_z
+            .iter()
+            .zip(u_before.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        let v_diff: f32 = wm
+            .v_z
+            .iter()
+            .zip(v_before.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(u_diff > 1e-4, "U_z must adapt via eligibility traces (u_diff={u_diff})");
+        assert!(v_diff > 1e-4, "V_z must adapt via eligibility traces (v_diff={v_diff})");
+        assert!(wm
+            .u_z
+            .iter()
+            .all(|&v| v.is_finite() && v.abs() <= WM_TRANSITION_WEIGHT_CLAMP));
+        assert!(wm
+            .v_z
+            .iter()
+            .all(|&v| v.is_finite() && v.abs() <= WM_TRANSITION_WEIGHT_CLAMP));
     }
 }
