@@ -35,6 +35,10 @@ pub const WM_RANK: usize = 64;
 
 /// Gated latent-update mixing coefficient: `z_{t+1} = (1 − α) z_t + α h_t`.
 const WM_GATE_ALPHA: f32 = 0.35;
+/// Default eligibility trace decay factor `λ ∈ [0.9, 0.99]`.
+const WM_TRACE_DECAY: f32 = 0.95;
+/// Clamp bound on accumulated eligibility traces to prevent runaway growth.
+const WM_TRACE_CLAMP: f32 = 10.0;
 /// Little-endian binary codec magic header.
 const WM_BINARY_MAGIC: &[u8; 8] = b"KRTLWM01";
 /// Total floats serialized by [`WorldModel::encode_binary`].
@@ -81,10 +85,27 @@ pub struct WorldModel {
     rank_scratch: [f32; WM_RANK],
     /// Scratch buffer for the hidden state `h_t`.
     hidden_scratch: [f32; WM_LATENT_DIM],
+    /// Pre-update latent state `z_t` captured before the gated update
+    /// `z_{t+1} = (1 − α) z_t + α h_t` (pre-synaptic input to `V_z`).
+    prev_z: [f32; WM_LATENT_DIM],
+    /// Eligibility trace for rank lift `U_z: 512×64` (row-major).
+    eligibility_u_z: Box<[f32; WM_LATENT_DIM * WM_RANK]>,
+    /// Eligibility trace for rank projection `V_z: 64×512` (row-major).
+    eligibility_v_z: Box<[f32; WM_RANK * WM_LATENT_DIM]>,
+    /// Decay factor `λ` for eligibility traces.
+    trace_decay: f32,
     /// Prediction produced by the most recent [`WorldModel::step_and_predict`].
     last_pred: [f32; WM_EVENT_DIM],
     /// Deterministic PRNG, used only during construction.
     rng: ChaCha8Rng,
+}
+
+/// Allocate a zero-initialized heap array directly without a large stack copy.
+fn zeroed_box<const N: usize>() -> Box<[f32; N]> {
+    vec![0.0f32; N]
+        .into_boxed_slice()
+        .try_into()
+        .expect("vec length matches const N")
 }
 
 /// Fill `dst` with deterministic uniforms in `[-scale, +scale]`.
@@ -149,6 +170,10 @@ impl WorldModel {
             b_out: [0.0; WM_EVENT_DIM],
             rank_scratch: [0.0; WM_RANK],
             hidden_scratch: [0.0; WM_LATENT_DIM],
+            prev_z: [0.0; WM_LATENT_DIM],
+            eligibility_u_z: zeroed_box(),
+            eligibility_v_z: zeroed_box(),
+            trace_decay: WM_TRACE_DECAY,
             last_pred: [0.0; WM_EVENT_DIM],
             rng,
         };
@@ -175,6 +200,9 @@ impl WorldModel {
         obs: &[f32; WM_EVENT_DIM],
         action: &[f32; WM_ACTION_DIM],
     ) -> [f32; WM_EVENT_DIM] {
+        // Capture pre-update latent state z_t for V_z eligibility trace.
+        self.prev_z = self.z;
+
         // Rank projection: r = V_z z_t.
         for r in 0..WM_RANK {
             let row = &self.v_z[r * WM_LATENT_DIM..(r + 1) * WM_LATENT_DIM];
@@ -195,6 +223,32 @@ impl WorldModel {
         for i in 0..WM_LATENT_DIM {
             self.z[i] = (1.0 - WM_GATE_ALPHA) * self.z[i] + WM_GATE_ALPHA * self.hidden_scratch[i];
         }
+
+        // Eligibility trace decay + accumulation (zero-heap, e-prop style).
+        // U_z[i, r] sensitivity: ∂z_{t+1}[i] / ∂U_z[i, r] = α (1 − h_t[i]²) r_t[r].
+        let decay = self.trace_decay;
+        for i in 0..WM_LATENT_DIM {
+            let h = self.hidden_scratch[i];
+            let post_deriv = WM_GATE_ALPHA * (1.0 - h * h);
+            let row = &mut self.eligibility_u_z[i * WM_RANK..(i + 1) * WM_RANK];
+            for r in 0..WM_RANK {
+                row[r] = (row[r] * decay + post_deriv * self.rank_scratch[r])
+                    .clamp(-WM_TRACE_CLAMP, WM_TRACE_CLAMP);
+            }
+        }
+        // V_z[r, j] sensitivity: ∂r_t[r] / ∂V_z[r, j] = z_t[j] (prev_z),
+        // damped by positive rank-saturation factor 1 / (1 + r_t[r]²) to
+        // preserve gradient sign while bounding saturated rank channels.
+        for r in 0..WM_RANK {
+            let r_val = self.rank_scratch[r];
+            let rank_gain = WM_GATE_ALPHA / (1.0 + r_val * r_val);
+            let row = &mut self.eligibility_v_z[r * WM_LATENT_DIM..(r + 1) * WM_LATENT_DIM];
+            for j in 0..WM_LATENT_DIM {
+                row[j] = (row[j] * decay + rank_gain * self.prev_z[j])
+                    .clamp(-WM_TRACE_CLAMP, WM_TRACE_CLAMP);
+            }
+        }
+
         // Next-event readout: ô_{t+1} = W_out z_{t+1} + b_out.
         let mut pred = [0.0f32; WM_EVENT_DIM];
         for i in 0..WM_EVENT_DIM {
@@ -260,6 +314,9 @@ impl WorldModel {
         }
         self.w_out.copy_from_slice(w_out);
         self.b_out.copy_from_slice(b_out);
+        self.prev_z.fill(0.0);
+        self.eligibility_u_z.fill(0.0);
+        self.eligibility_v_z.fill(0.0);
         true
     }
 
@@ -295,6 +352,9 @@ impl WorldModel {
         self.b_z.copy_from_slice(b_z);
         self.w_out.copy_from_slice(w_out);
         self.b_out.copy_from_slice(b_out);
+        self.prev_z.fill(0.0);
+        self.eligibility_u_z.fill(0.0);
+        self.eligibility_v_z.fill(0.0);
         true
     }
 
@@ -372,6 +432,10 @@ impl WorldModel {
                 .expect("b_out length validated by take_floats"),
             rank_scratch: [0.0; WM_RANK],
             hidden_scratch: [0.0; WM_LATENT_DIM],
+            prev_z: [0.0; WM_LATENT_DIM],
+            eligibility_u_z: zeroed_box(),
+            eligibility_v_z: zeroed_box(),
+            trace_decay: WM_TRACE_DECAY,
             last_pred: [0.0; WM_EVENT_DIM],
             rng: ChaCha8Rng::seed_from_u64(0),
         })
@@ -486,6 +550,54 @@ mod tests {
         assert!(
             WorldModel::decode_binary(&bytes[..bytes.len() - 1]).is_err(),
             "truncated buffer must fail to decode"
+        );
+    }
+
+    #[test]
+    fn world_model_eligibility_traces_accumulate_and_decay() {
+        let states = periodic_states();
+        let mut wm = WorldModel::new(0xE116);
+        assert!(wm.eligibility_u_z.iter().all(|&v| v == 0.0));
+        assert!(wm.eligibility_v_z.iter().all(|&v| v == 0.0));
+
+        // Step 0 starts from z = 0, so rank_scratch and prev_z are 0;
+        // step 1+ has non-zero z_t and r_t, populating both traces.
+        for step in 0..16 {
+            let k = step % 4;
+            wm.step_and_predict(&states[k], &periodic_action(k));
+        }
+
+        let u_norm: f32 = wm.eligibility_u_z.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let v_norm: f32 = wm.eligibility_v_z.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(u_norm > 1e-3, "eligibility_u_z must accumulate (norm={u_norm})");
+        assert!(v_norm > 1e-3, "eligibility_v_z must accumulate (norm={v_norm})");
+        assert!(
+            wm.eligibility_u_z
+                .iter()
+                .all(|&v| v.is_finite() && v.abs() <= WM_TRACE_CLAMP),
+            "eligibility_u_z must stay finite and within ±WM_TRACE_CLAMP"
+        );
+        assert!(
+            wm.eligibility_v_z
+                .iter()
+                .all(|&v| v.is_finite() && v.abs() <= WM_TRACE_CLAMP),
+            "eligibility_v_z must stay finite and within ±WM_TRACE_CLAMP"
+        );
+
+        // Zeroing latent state and inputs must cause traces to decay strictly.
+        wm.z.fill(0.0);
+        let zero_obs = [0.0f32; WM_EVENT_DIM];
+        let zero_act = [0.0f32; WM_ACTION_DIM];
+        wm.step_and_predict(&zero_obs, &zero_act);
+        let u_norm_after: f32 = wm.eligibility_u_z.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let v_norm_after: f32 = wm.eligibility_v_z.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(
+            (u_norm_after - u_norm * WM_TRACE_DECAY).abs() < 1e-3,
+            "eligibility_u_z should decay by trace_decay ({u_norm} -> {u_norm_after})"
+        );
+        assert!(
+            (v_norm_after - v_norm * WM_TRACE_DECAY).abs() < 1e-3,
+            "eligibility_v_z should decay by trace_decay ({v_norm} -> {v_norm_after})"
         );
     }
 }
