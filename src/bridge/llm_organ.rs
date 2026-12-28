@@ -27,7 +27,7 @@ use crate::bridge::tool_broker::{
 /// Configuration and circuit-breaker limits for `LlmOrgan`.
 pub const COMPACTION_TOKEN_RESERVE: usize = 1024;
 pub const DEFAULT_CONTEXT_WINDOW: usize = 131_072;
-pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 1024;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 2048;
 pub const DEFAULT_COMPACTION_THRESHOLD_PERCENT: u8 = 50;
 
 #[derive(Clone, Debug)]
@@ -73,9 +73,9 @@ impl Default for LlmConfig {
             endpoint: "127.0.0.1:8080".to_string(),
             model: "qwen4-35b-a3b".to_string(),
             daily_budget: 0, // 0 = unlimited locally (cold path); policy.conf can still cap it.
-            max_tool_steps: 12,
-            wall_timeout: Duration::from_secs(180),
-            http_timeout: Duration::from_secs(60),
+            max_tool_steps: 24,
+            wall_timeout: Duration::from_secs(300),
+            http_timeout: Duration::from_secs(90),
             tool_policy: ToolPolicy::Autonomous,
             api_key: None,
             policy_config: PolicyConfig::default(),
@@ -1005,7 +1005,7 @@ impl LlmOrgan {
         };
         let utterance = truncate_utf8(
             extract_json_str(json_slice, "utterance").unwrap_or_default(),
-            2048,
+            4096,
         );
         // Human-reply safety net: when a human spoke this session but Stage B
         // returned an empty/degenerate utterance, fall back to the raw Stage A
@@ -1016,13 +1016,13 @@ impl LlmOrgan {
             if let Some(fallback) = stage_a_fallback.as_deref() {
                 let clean = sanitize_room_utterance(fallback);
                 if !clean.is_empty() {
-                    utterance = truncate_utf8(clean, 2048);
+                    utterance = truncate_utf8(clean, 4096);
                 }
             }
         }
         let evidence_summary = truncate_utf8(
             extract_json_str(json_slice, "evidence_summary").unwrap_or_default(),
-            1024,
+            2048,
         );
 
         self.calls_today = self.calls_today.saturating_add(1);
@@ -1880,7 +1880,7 @@ mod tests {
         let body = build_stage_a_body("qwen4-test", &[], ToolPolicy::Autonomous);
         assert!(body.contains("\"chat_template_kwargs\":{\"enable_thinking\":false}"));
         assert!(body.contains("\"reasoning_format\":\"none\""));
-        assert!(body.contains("\"max_tokens\":1024"));
+        assert!(body.contains("\"max_tokens\":2048"));
         assert!(!body.contains("\"max_tokens\":512"));
     }
 
@@ -2021,7 +2021,7 @@ mod tests {
     #[test]
     fn stage_b_body_uses_1024_max_tokens() {
         let body = build_stage_b_body("qwen4-test", &[]);
-        assert!(body.contains("\"max_tokens\":1024"));
+        assert!(body.contains("\"max_tokens\":2048"));
         assert!(!body.contains("\"max_tokens\":512"));
     }
 
@@ -2526,7 +2526,7 @@ fn build_stage_a_body(model: &str, messages: &[String], policy: ToolPolicy) -> S
     out.push_str(tools_schema_json(policy));
     // Stage A with Qwen4: thinking OFF (same as Stage B) so the model spends its
     // budget on tool_calls instead of hidden reasoning, and a larger token cap.
-    out.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_format\":\"none\",\"tool_choice\":\"auto\",\"max_tokens\":1024}");
+    out.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_format\":\"none\",\"tool_choice\":\"auto\",\"max_tokens\":2048}");
     out
 }
 
@@ -2542,7 +2542,7 @@ fn build_stage_b_body(model: &str, messages: &[String]) -> String {
         out.push_str(m);
     }
     out.push_str(
-        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"intent":{"type":"string","enum":["SILENT","CHAT","QUESTION","HELP","ALERT"],"maxLength":16},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","intent","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
+        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":2048,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"intent":{"type":"string","enum":["SILENT","CHAT","QUESTION","HELP","ALERT"],"maxLength":16},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","intent","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
     );
     out
 }
