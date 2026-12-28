@@ -1275,8 +1275,8 @@ mod tests {
         build_stage_a_body, build_stage_b_body, escape_sidecar_field,
         post_chat_completions, sanitize_room_utterance, system_prompt_for,
         unescape_sidecar_field, append_auto_recall, append_tools_registry_index,
-        DEFAULT_TOOLS_REGISTRY_PATH, INNER_THOUGHTS_CAP, RECENT_TURNS_CAP, LlmConfig,
-        LlmOrgan, LlmOutcome, LlmRequest, LlmWorkerHandle,
+        format_tool_result_msg, DEFAULT_TOOLS_REGISTRY_PATH, INNER_THOUGHTS_CAP,
+        RECENT_TURNS_CAP, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmWorkerHandle,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1546,6 +1546,18 @@ mod tests {
         assert_eq!(loaded.compacted_turns.len(), 2);
         assert_eq!(loaded.compacted_turns[0], "kartol: ozet-tur-0");
         assert_eq!(loaded.compacted_turns[1], "kartol: ozet-tur-1");
+    }
+
+    #[test]
+    fn tool_result_embeds_image_url_when_marker_present() {
+        let img_path = std::env::temp_dir().join(format!("kartol_img_test_{}.png", std::process::id()));
+        fs::write(&img_path, b"\x89PNG\r\n\x1a\n").expect("write mock png");
+        let text = format!("ekran goruntusu alindi\nKARTOL_IMAGE_FILE:{}", img_path.display());
+        let msg = format_tool_result_msg("call_42", &text);
+        let _ = fs::remove_file(&img_path);
+        assert!(msg.contains("\"type\":\"image_url\""));
+        assert!(msg.contains("data:image/png;base64,"));
+        assert!(msg.contains("\"tool_call_id\":\"call_42\""));
     }
 
     #[test]
@@ -2099,7 +2111,62 @@ fn format_role_msg(role: &str, content: &str) -> String {
     out
 }
 
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) & 63] as char);
+        out.push(TABLE[(n >> 12) & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn extract_image_file_marker(content: &str) -> Option<(String, String)> {
+    const MARKER: &str = "KARTOL_IMAGE_FILE:";
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(raw_path) = trimmed.strip_prefix(MARKER) {
+            let p = raw_path.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(p) {
+                if !bytes.is_empty() && bytes.len() <= 4 * 1024 * 1024 {
+                    let mime = if p.ends_with(".jpg") || p.ends_with(".jpeg") {
+                        "image/jpeg"
+                    } else if p.ends_with(".webp") {
+                        "image/webp"
+                    } else {
+                        "image/png"
+                    };
+                    return Some((mime.to_string(), encode_base64(&bytes)));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn format_tool_result_msg(call_id: &str, content: &str) -> String {
+    if let Some((mime, b64)) = extract_image_file_marker(content) {
+        let mut out = String::with_capacity(content.len() + b64.len() + 128);
+        out.push_str("{\"role\":\"tool\",\"tool_call_id\":\"");
+        push_escaped(&mut out, call_id);
+        out.push_str("\",\"content\":[{\"type\":\"text\",\"text\":\"");
+        push_escaped(&mut out, content);
+        out.push_str("\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+        out.push_str(&mime);
+        out.push_str(";base64,");
+        out.push_str(&b64);
+        out.push_str("\"}}]}");
+        return out;
+    }
     let mut out = String::with_capacity(content.len() + 64);
     out.push_str("{\"role\":\"tool\",\"tool_call_id\":\"");
     push_escaped(&mut out, call_id);
