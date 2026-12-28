@@ -27,8 +27,8 @@ use crate::bridge::tool_broker::{
 /// Configuration and circuit-breaker limits for `LlmOrgan`.
 pub const COMPACTION_TOKEN_RESERVE: usize = 1024;
 pub const DEFAULT_CONTEXT_WINDOW: usize = 131_072;
-pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 2048;
-pub const DEFAULT_COMPACTION_THRESHOLD_PERCENT: u8 = 50;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 16_384;
+pub const DEFAULT_COMPACTION_THRESHOLD_PERCENT: u8 = 85;
 
 #[derive(Clone, Debug)]
 pub struct LlmConfig {
@@ -495,7 +495,7 @@ impl LlmOrgan {
         let body = build_compaction_body(
             &self.config.model,
             &messages,
-            self.config.max_output_tokens.min(1024),
+            self.config.max_output_tokens.min(8192),
         );
         let resp_json = match post_chat_completions(
             &self.config.endpoint,
@@ -1005,7 +1005,7 @@ impl LlmOrgan {
         };
         let utterance = truncate_utf8(
             extract_json_str(json_slice, "utterance").unwrap_or_default(),
-            4096,
+            7168,
         );
         // Human-reply safety net: when a human spoke this session but Stage B
         // returned an empty/degenerate utterance, fall back to the raw Stage A
@@ -1016,7 +1016,7 @@ impl LlmOrgan {
             if let Some(fallback) = stage_a_fallback.as_deref() {
                 let clean = sanitize_room_utterance(fallback);
                 if !clean.is_empty() {
-                    utterance = truncate_utf8(clean, 4096);
+                    utterance = truncate_utf8(clean, 7168);
                 }
             }
         }
@@ -1880,7 +1880,7 @@ mod tests {
         let body = build_stage_a_body("qwen4-test", &[], ToolPolicy::Autonomous);
         assert!(body.contains("\"chat_template_kwargs\":{\"enable_thinking\":false}"));
         assert!(body.contains("\"reasoning_format\":\"none\""));
-        assert!(body.contains("\"max_tokens\":2048"));
+        assert!(body.contains("\"max_tokens\":16384"));
         assert!(!body.contains("\"max_tokens\":512"));
     }
 
@@ -2021,7 +2021,7 @@ mod tests {
     #[test]
     fn stage_b_body_uses_1024_max_tokens() {
         let body = build_stage_b_body("qwen4-test", &[]);
-        assert!(body.contains("\"max_tokens\":2048"));
+        assert!(body.contains("\"max_tokens\":16384"));
         assert!(!body.contains("\"max_tokens\":512"));
     }
 
@@ -2074,13 +2074,14 @@ mod tests {
     fn compaction_token_threshold_matches_antigravity_formula() {
         let mut cfg = LlmConfig::default();
         assert_eq!(cfg.context_window, 131_072);
-        assert_eq!(cfg.compaction_threshold_percent, 50);
-        // 50% of 131_072 = 65_536 (< 131_072 - 1024 - 1024)
-        assert_eq!(cfg.compaction_token_threshold(), 65_536);
+        assert_eq!(cfg.max_output_tokens, 16_384);
+        assert_eq!(cfg.compaction_threshold_percent, 85);
+        // 85% of 131_072 = 111_411 (< 131_072 - 16_384 - 1024 = 113_664)
+        assert_eq!(cfg.compaction_token_threshold(), 111_411);
 
         cfg.compaction_threshold_percent = 90;
-        // 90% of 131_072 = 117_964 (< 129_024)
-        assert_eq!(cfg.compaction_token_threshold(), 117_964);
+        // 90% of 131_072 = 117_964 > 113_664 -> capped at 113_664
+        assert_eq!(cfg.compaction_token_threshold(), 113_664);
 
         // Tighter maxOutputTokens forces cap at context_window - max_output - 1024.
         cfg.context_window = 16_000;
@@ -2526,7 +2527,7 @@ fn build_stage_a_body(model: &str, messages: &[String], policy: ToolPolicy) -> S
     out.push_str(tools_schema_json(policy));
     // Stage A with Qwen4: thinking OFF (same as Stage B) so the model spends its
     // budget on tool_calls instead of hidden reasoning, and a larger token cap.
-    out.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_format\":\"none\",\"tool_choice\":\"auto\",\"max_tokens\":2048}");
+    out.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_format\":\"none\",\"tool_choice\":\"auto\",\"max_tokens\":16384}");
     out
 }
 
@@ -2542,7 +2543,7 @@ fn build_stage_b_body(model: &str, messages: &[String]) -> String {
         out.push_str(m);
     }
     out.push_str(
-        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":2048,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"intent":{"type":"string","enum":["SILENT","CHAT","QUESTION","HELP","ALERT"],"maxLength":16},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","intent","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
+        r#"],"chat_template_kwargs":{"enable_thinking":false},"reasoning_format":"none","max_tokens":16384,"response_format":{"type":"json_schema","json_schema":{"name":"kartol_verdict","strict":true,"schema":{"type":"object","properties":{"verdict":{"type":"string","enum":["SUPPORTED","REFUTED","INCONCLUSIVE"],"maxLength":16},"confidence":{"type":"number"},"intent":{"type":"string","enum":["SILENT","CHAT","QUESTION","HELP","ALERT"],"maxLength":16},"utterance":{"type":"string"},"evidence_summary":{"type":"string"}},"required":["verdict","confidence","intent","utterance","evidence_summary"],"additionalProperties":false}}}}"#,
     );
     out
 }
