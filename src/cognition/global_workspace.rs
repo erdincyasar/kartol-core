@@ -815,7 +815,6 @@ impl CausalImpactTracker {
     /// broadcast reduced prediction error (helpful); negative means it
     /// increased error (harmful or misleading).
     pub fn record_post_broadcast(&mut self, error: f32) -> f32 {
-        let prev_ema = self.post_broadcast_error_ema;
         self.post_broadcast_error_ema =
             self.alpha * error + (1.0 - self.alpha) * self.post_broadcast_error_ema;
 
@@ -839,7 +838,8 @@ impl CausalImpactTracker {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
-}    #[test]
+}
+#[cfg(test)]
     #[test]
     fn causal_impact_tracker_measures_broadcast_helpfulness() {
         let mut tracker = CausalImpactTracker::new();
