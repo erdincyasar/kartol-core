@@ -97,6 +97,8 @@ struct Config {
     llm_endpoint: Option<String>,
     llm_model: Option<String>,
     llm_api_key: Option<String>,
+    llm_context_window: Option<usize>,
+    compaction_threshold_percent: Option<u8>,
     social_timeout_ms: u64,
     curiosity_cooldown_secs: u64,
     /// Phase 16 Step 2B: active-chat quiet window (seconds). While a human
@@ -136,6 +138,8 @@ fn parse_args() -> Config {
         llm_endpoint: None,
         llm_model: None,
         llm_api_key: None,
+        llm_context_window: None,
+        compaction_threshold_percent: None,
         social_timeout_ms: 15_000,
         curiosity_cooldown_secs: 45,
         social_quiet_secs: 120,
@@ -215,6 +219,22 @@ fn parse_args() -> Config {
             "--llm-api-key" => {
                 if let Some(k) = args.next() {
                     cfg.llm_api_key = Some(k);
+                }
+            }
+            "--llm-context-window" => {
+                if let Some(v) = args.next() {
+                    if let Ok(n) = v.parse::<usize>() {
+                        if n >= 4096 {
+                            cfg.llm_context_window = Some(n);
+                        }
+                    }
+                }
+            }
+            "--compaction-threshold-percent" => {
+                if let Some(v) = args.next() {
+                    if let Ok(p) = v.parse::<u8>() {
+                        cfg.compaction_threshold_percent = Some(p.clamp(10, 90));
+                    }
                 }
             }
             "--help" | "-h" => {
@@ -1386,6 +1406,22 @@ fn main() -> io::Result<()> {
             });
         if let Some(m) = model {
             lcfg.model = m;
+        }
+        if let Some(ctx_w) = cfg.llm_context_window.or_else(|| {
+            std::env::var("KARTOL_LLM_CONTEXT_WINDOW")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 4096)
+        }) {
+            lcfg.context_window = ctx_w;
+        }
+        if let Some(pct) = cfg.compaction_threshold_percent.or_else(|| {
+            std::env::var("KARTOL_COMPACTION_THRESHOLD_PERCENT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .map(|p| p.clamp(10, 90))
+        }) {
+            lcfg.compaction_threshold_percent = pct;
         }
         // API anahtarı önceliği: --llm-api-key > KARTOL_LLM_API_KEY > OPENAI_API_KEY > None.
         // Güvenlik: anahtar değeri hiçbir log/JSONL çıktısına yazılmaz.

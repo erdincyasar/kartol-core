@@ -25,6 +25,11 @@ use crate::bridge::tool_broker::{
 };
 
 /// Configuration and circuit-breaker limits for `LlmOrgan`.
+pub const COMPACTION_TOKEN_RESERVE: usize = 1024;
+pub const DEFAULT_CONTEXT_WINDOW: usize = 131_072;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 1024;
+pub const DEFAULT_COMPACTION_THRESHOLD_PERCENT: u8 = 50;
+
 #[derive(Clone, Debug)]
 pub struct LlmConfig {
     pub endpoint: String,
@@ -40,6 +45,26 @@ pub struct LlmConfig {
     /// llama-server / Ollama keep working). Never log this value.
     pub api_key: Option<String>,
     pub policy_config: PolicyConfig,
+    /// Model context window in tokens (e.g. 131_072 for Qwen4-35B).
+    pub context_window: usize,
+    /// Max output tokens reserved per response.
+    pub max_output_tokens: usize,
+    /// Antigravity-style compaction trigger percentage (10..=90).
+    pub compaction_threshold_percent: u8,
+}
+
+impl LlmConfig {
+    /// Antigravity-style dynamic compaction token threshold:
+    /// `min(floor(context_window * pct / 100), context_window - max_output_tokens - 1024)`.
+    pub fn compaction_token_threshold(&self) -> usize {
+        let pct = (self.compaction_threshold_percent as usize).clamp(10, 90);
+        let max_limit = self
+            .context_window
+            .saturating_sub(self.max_output_tokens)
+            .saturating_sub(COMPACTION_TOKEN_RESERVE);
+        let pct_limit = self.context_window.saturating_mul(pct) / 100;
+        pct_limit.min(max_limit).max(1024)
+    }
 }
 
 impl Default for LlmConfig {
@@ -54,6 +79,9 @@ impl Default for LlmConfig {
             tool_policy: ToolPolicy::Autonomous,
             api_key: None,
             policy_config: PolicyConfig::default(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            compaction_threshold_percent: DEFAULT_COMPACTION_THRESHOLD_PERCENT,
         }
     }
 }
@@ -183,6 +211,10 @@ const COMPACTED_TURNS_CAP: usize = 20;
 
 /// Max byte length per compacted turn summary.
 const COMPACTED_LINE_CAP: usize = 180;
+/// Number of newest verbatim turns retained after semantic compaction.
+const COMPACT_KEEP_RECENT_TURNS: usize = 4;
+/// Deterministic head+tail cap for oversized Stage A tool outputs.
+const TOOL_OUTPUT_HEAD_TAIL_MAX_BYTES: usize = 9000;
 
 /// Default persistent tool/skill registry path (overridable via `KARTOL_TOOLS_REGISTRY`).
 const DEFAULT_TOOLS_REGISTRY_PATH: &str = "/storage/llm/kartol-cc/state/tools_registry.json";
@@ -383,6 +415,9 @@ pub struct LlmOrgan {
     /// Phase 18 Step 4D: unknown/legacy sidecar lines kept verbatim so
     /// save/load roundtrips never drop data this build does not understand.
     preserved_lines: Vec<String>,
+    /// Latest prompt token count reported by the LLM server (or estimated
+    /// from payload bytes when `usage` is omitted).
+    last_prompt_tokens: usize,
 }
 
 impl LlmOrgan {
@@ -396,7 +431,103 @@ impl LlmOrgan {
             inner_thoughts: VecDeque::with_capacity(INNER_THOUGHTS_CAP),
             autobio_summary: String::new(),
             preserved_lines: Vec::new(),
+            last_prompt_tokens: 0,
         }
+    }
+
+    pub fn last_prompt_tokens(&self) -> usize {
+        self.last_prompt_tokens
+    }
+
+    pub fn needs_semantic_compaction(&self) -> bool {
+        let has_history =
+            self.recent_turns.len() > COMPACT_KEEP_RECENT_TURNS || self.compacted_turns.len() >= 4;
+        has_history && self.last_prompt_tokens >= self.config.compaction_token_threshold()
+    }
+
+    /// Antigravity-style tool-free semantic compaction (cold path only).
+    /// Summarizes older turns, compacted history, and inner thoughts into a
+    /// single clean continuation checkpoint and trims older buffers.
+    pub fn run_semantic_compaction(&mut self) -> bool {
+        if self.recent_turns.is_empty() && self.compacted_turns.is_empty() {
+            return false;
+        }
+        let mut history_blob = String::with_capacity(2048);
+        if !self.compacted_turns.is_empty() {
+            history_blob.push_str("PRIOR_COMPACTED_SUMMARY:\n");
+            for line in &self.compacted_turns {
+                let _ = writeln!(history_blob, "- {}", line);
+            }
+        }
+        let older_count = self
+            .recent_turns
+            .len()
+            .saturating_sub(COMPACT_KEEP_RECENT_TURNS);
+        if older_count > 0 {
+            history_blob.push_str("OLDER_TURNS:\n");
+            for (role, text) in self.recent_turns.iter().take(older_count) {
+                let _ = writeln!(history_blob, "{}: {}", role, truncate_utf8(text.clone(), 400));
+            }
+        }
+        if !self.inner_thoughts.is_empty() {
+            history_blob.push_str("INNER_THOUGHTS:\n");
+            for t in &self.inner_thoughts {
+                let _ = writeln!(history_blob, "- {}", truncate_utf8(t.clone(), 240));
+            }
+        }
+        if history_blob.is_empty() {
+            return false;
+        }
+
+        let messages = [
+            format_role_msg(
+                "system",
+                "You are a concise session checkpoint summarizer. Do not call any tools. Respond directly with ONLY a clean continuation summary in Turkish/technical prose.",
+            ),
+            format_role_msg(
+                "user",
+                &format!(
+                    "Compress the session history below into ONE concise continuation summary (max 700 chars) with: (1) Active goals/constraints, (2) Completed work & verified facts, (3) Cancelled/obsolete tasks to drop, (4) Current state.\n\n{}",
+                    history_blob
+                ),
+            ),
+        ];
+        let body = build_compaction_body(
+            &self.config.model,
+            &messages,
+            self.config.max_output_tokens.min(1024),
+        );
+        let resp_json = match post_chat_completions(
+            &self.config.endpoint,
+            &body,
+            self.config.http_timeout,
+            self.config.api_key.as_deref(),
+        ) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let Some(raw_summary) = extract_choice_content(&resp_json) else {
+            return false;
+        };
+        let single = raw_summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clean = truncate_utf8(single, 1024);
+        if clean.is_empty() {
+            return false;
+        }
+
+        self.compacted_turns.clear();
+        self.compacted_turns.push_back(clean);
+        while self.recent_turns.len() > COMPACT_KEEP_RECENT_TURNS {
+            self.recent_turns.pop_front();
+        }
+        while self.inner_thoughts.len() > COMPACT_KEEP_RECENT_TURNS {
+            self.inner_thoughts.pop_front();
+        }
+        self.last_prompt_tokens = 0;
+        true
     }
 
     pub fn calls_today(&self) -> u32 {
@@ -681,6 +812,9 @@ impl LlmOrgan {
         }
 
         let session_start = Instant::now();
+        if cancel.is_none_or(|f| !f.load(Ordering::Acquire)) && self.needs_semantic_compaction() {
+            let _ = self.run_semantic_compaction();
+        }
         let system_prompt = system_prompt_for(self.config.tool_policy);
 
         let mut user_content = String::with_capacity(epistemic_packet_json.len() + 512);
@@ -755,6 +889,8 @@ impl LlmOrgan {
                 Ok(s) => s,
                 Err(e) => return LlmOutcome::Offline(e.to_string()),
             };
+            self.last_prompt_tokens = extract_prompt_tokens(&resp_json)
+                .unwrap_or_else(|| body.len() / 3);
 
             let calls = parse_tool_calls(&resp_json);
             if calls.is_empty() {
@@ -791,7 +927,8 @@ impl LlmOrgan {
             for tc in calls {
                 tool_calls_made += 1;
                 let result = broker.execute_tool(&tc.name, &tc.arguments);
-                messages.push(format_tool_result_msg(&tc.id, &result));
+                let clamped = clamp_tool_output_head_tail(&result, TOOL_OUTPUT_HEAD_TAIL_MAX_BYTES);
+                messages.push(format_tool_result_msg(&tc.id, &clamped));
             }
         }
 
@@ -831,6 +968,11 @@ impl LlmOrgan {
             Ok(s) => s,
             Err(e) => return LlmOutcome::Offline(e.to_string()),
         };
+        if let Some(pt) = extract_prompt_tokens(&resp_b) {
+            self.last_prompt_tokens = pt;
+        } else {
+            self.last_prompt_tokens = self.last_prompt_tokens.max(stage_b_body.len() / 3);
+        }
 
         let Some(content) = extract_choice_content(&resp_b) else {
             return LlmOutcome::ProtocolError("missing choices[0].message.content".to_string());
@@ -1272,14 +1414,19 @@ fn is_degenerate_text(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_stage_a_body, build_stage_b_body, escape_sidecar_field,
-        post_chat_completions, sanitize_room_utterance, system_prompt_for,
-        unescape_sidecar_field, append_auto_recall, append_tools_registry_index,
-        format_tool_result_msg, DEFAULT_TOOLS_REGISTRY_PATH, INNER_THOUGHTS_CAP,
+        build_stage_a_body, build_stage_b_body, clamp_tool_output_head_tail,
+        escape_sidecar_field, extract_prompt_tokens, post_chat_completions,
+        sanitize_room_utterance, system_prompt_for, unescape_sidecar_field,
+        append_auto_recall, append_tools_registry_index, format_tool_result_msg,
+        COMPACT_KEEP_RECENT_TURNS, DEFAULT_TOOLS_REGISTRY_PATH, INNER_THOUGHTS_CAP,
         RECENT_TURNS_CAP, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmWorkerHandle,
     };
     use std::fs;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::thread;
     use crate::bridge::tool_broker::ToolPolicy;
     use std::time::{Duration, Instant};
 
@@ -1922,6 +2069,97 @@ mod tests {
         assert!(msg.contains("400"), "status in error: {}", msg);
         assert!(msg.contains("bad template"), "body snippet in error: {}", msg);
     }
+
+    #[test]
+    fn compaction_token_threshold_matches_antigravity_formula() {
+        let mut cfg = LlmConfig::default();
+        assert_eq!(cfg.context_window, 131_072);
+        assert_eq!(cfg.compaction_threshold_percent, 50);
+        // 50% of 131_072 = 65_536 (< 131_072 - 1024 - 1024)
+        assert_eq!(cfg.compaction_token_threshold(), 65_536);
+
+        cfg.compaction_threshold_percent = 90;
+        // 90% of 131_072 = 117_964 (< 129_024)
+        assert_eq!(cfg.compaction_token_threshold(), 117_964);
+
+        // Tighter maxOutputTokens forces cap at context_window - max_output - 1024.
+        cfg.context_window = 16_000;
+        cfg.max_output_tokens = 4_096;
+        cfg.compaction_threshold_percent = 90; // 14_400 > 16_000 - 4_096 - 1024 = 10_880
+        assert_eq!(cfg.compaction_token_threshold(), 10_880);
+    }
+
+    #[test]
+    fn extract_prompt_tokens_reads_usage_and_timings() {
+        let openai = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":42150,"completion_tokens":120}}"#;
+        assert_eq!(extract_prompt_tokens(openai), Some(42150));
+
+        let llama = r#"{"content":"ok","timings":{"prompt_n":31800,"predicted_n":45}}"#;
+        assert_eq!(extract_prompt_tokens(llama), Some(31800));
+    }
+
+    #[test]
+    fn clamp_tool_output_head_tail_preserves_head_and_tail() {
+        let head = "HEADER_LINE\n".repeat(20);
+        let middle = "NOISE_LINE\n".repeat(1200);
+        let tail = "\nEXIT_CODE=0\nSUMMARY_OK";
+        let raw = format!("{}{}{}", head, middle, tail);
+        let clamped = clamp_tool_output_head_tail(&raw, 1024);
+        assert!(clamped.len() <= 1024);
+        assert!(clamped.starts_with("HEADER_LINE"));
+        assert!(clamped.ends_with("SUMMARY_OK"));
+        assert!(clamped.contains("Yerel Bağlam Koruması"));
+    }
+
+    #[test]
+    fn run_semantic_compaction_replaces_history_with_tool_free_summary() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock llm");
+        let port = listener.local_addr().unwrap().port();
+        let captured_req = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_req);
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            *captured_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"choices":[{"message":{"content":"Aktif hedef: kartol-core testleri. Eski Firefox isi iptal edildi."}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let mut cfg = LlmConfig::default();
+        cfg.endpoint = format!("127.0.0.1:{}", port);
+        cfg.context_window = 10_000;
+        cfg.compaction_threshold_percent = 50; // 5000 tokens
+        let mut organ = LlmOrgan::new(cfg);
+
+        for i in 0..8 {
+            organ.record_recent_turn(
+                Some(&format!("soru {}", i)),
+                &format!("cevap {}", i),
+            );
+        }
+        organ.record_inner_thought("eski dusunce 1");
+        organ.last_prompt_tokens = 5500;
+        assert!(organ.needs_semantic_compaction());
+
+        assert!(organ.run_semantic_compaction());
+        server.join().expect("server");
+
+        let req_text = captured_req.lock().unwrap().clone();
+        assert!(!req_text.contains("\"tools\":"), "compaction must be tool-free");
+        assert!(!req_text.contains("\"response_format\":"), "compaction must not force verdict schema");
+        assert_eq!(organ.compacted_turns.len(), 1);
+        assert!(organ.compacted_turns[0].contains("Aktif hedef"));
+        assert_eq!(organ.recent_turns.len(), COMPACT_KEEP_RECENT_TURNS);
+        assert_eq!(organ.last_prompt_tokens(), 0);
+    }
 }
 
 /// Pure-Rust HTTP/1.1 `POST /v1/chat/completions` over `std::net::TcpStream`.
@@ -2201,6 +2439,76 @@ fn format_assistant_tool_calls_msg(calls: &[ParsedToolCall]) -> String {
     }
     out.push_str("]}");
     out
+}
+
+fn build_compaction_body(model: &str, messages: &[String], max_tokens: usize) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str("{\"model\":\"");
+    push_escaped(&mut out, model);
+    out.push_str("\",\"messages\":[");
+    for (i, m) in messages.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(m);
+    }
+    let _ = write!(
+        out,
+        "],\"chat_template_kwargs\":{{\"enable_thinking\":false}},\"reasoning_format\":\"none\",\"max_tokens\":{}}}",
+        max_tokens.max(128)
+    );
+    out
+}
+
+/// Deterministic head+tail clamper for oversized Stage A tool outputs
+/// (mirrors `antigravity-add-model`'s `clampTerminalOutputDeterministically`),
+/// keeping the opening header and trailing exit code/summary so one noisy
+/// command never triggers premature compaction.
+pub fn clamp_tool_output_head_tail(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes || max_bytes < 256 {
+        return raw.to_string();
+    }
+    let notice = format!(
+        "\n\n...[Yerel Bağlam Koruması: {} baytlık araç çıktısı erken sıkıştırmayı önlemek için baş+son korunarak {} bayta kısaltıldı]...\n\n",
+        raw.len(),
+        max_bytes
+    );
+    let budget = max_bytes.saturating_sub(notice.len());
+    if budget < 64 {
+        return truncate_utf8(raw.to_string(), max_bytes);
+    }
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+
+    let mut head_end = head_budget.min(raw.len());
+    while head_end > 0 && !raw.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = raw.len().saturating_sub(tail_budget);
+    while tail_start < raw.len() && !raw.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return truncate_utf8(raw.to_string(), max_bytes);
+    }
+    let mut out = String::with_capacity(max_bytes);
+    out.push_str(&raw[..head_end]);
+    out.push_str(&notice);
+    out.push_str(&raw[tail_start..]);
+    out
+}
+
+/// Extract prompt token count from OpenAI (`usage.prompt_tokens`) or
+/// llama.cpp (`timings.prompt_n`) response JSON.
+pub fn extract_prompt_tokens(resp_json: &str) -> Option<usize> {
+    for key in ["prompt_tokens", "prompt_n"] {
+        if let Some(v) = extract_json_f32(resp_json, key) {
+            if v.is_finite() && v >= 0.0 {
+                return Some(v as usize);
+            }
+        }
+    }
+    None
 }
 
 fn build_stage_a_body(model: &str, messages: &[String], policy: ToolPolicy) -> String {
