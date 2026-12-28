@@ -767,3 +767,108 @@ mod tests {
         assert_eq!(gw.cycle_count, 100);
     }
 }
+// ---------------------------------------------------------------------------
+// Phase 18 Step 2B — Causal Impact Metric (Zero-Heap).
+// ---------------------------------------------------------------------------
+
+/// Lightweight causal impact tracker: measures whether the broadcast actually
+/// changed downstream behavior. Zero-heap, fixed-size arrays only.
+#[derive(Clone, Copy, Debug)]
+pub struct CausalImpactTracker {
+    /// EMA of prediction error before broadcast (baseline expectation).
+    pub pre_broadcast_error_ema: f32,
+    /// EMA of prediction error after broadcast (actual outcome).
+    pub post_broadcast_error_ema: f32,
+    /// Cumulative causal delta: sum of (pre - post) over all broadcasts.
+    pub cumulative_impact: f32,
+    /// Number of observed broadcasts for normalization.
+    pub broadcast_count: u64,
+    /// EMA smoothing factor (alpha = 0.15).
+    pub alpha: f32,
+}
+
+impl Default for CausalImpactTracker {
+    fn default() -> Self {
+        Self {
+            pre_broadcast_error_ema: 0.0,
+            post_broadcast_error_ema: 0.0,
+            cumulative_impact: 0.0,
+            broadcast_count: 0,
+            alpha: 0.15,
+        }
+    }
+}
+
+impl CausalImpactTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the pre-broadcast prediction error (baseline).
+    pub fn record_pre_broadcast(&mut self, error: f32) {
+        self.pre_broadcast_error_ema =
+            self.alpha * error + (1.0 - self.alpha) * self.pre_broadcast_error_ema;
+    }
+
+    /// Record the post-broadcast prediction error and compute causal delta.
+    /// Returns the instantaneous impact (pre - post). Positive means the
+    /// broadcast reduced prediction error (helpful); negative means it
+    /// increased error (harmful or misleading).
+    pub fn record_post_broadcast(&mut self, error: f32) -> f32 {
+        let prev_ema = self.post_broadcast_error_ema;
+        self.post_broadcast_error_ema =
+            self.alpha * error + (1.0 - self.alpha) * self.post_broadcast_error_ema;
+
+        // Causal delta: how much did the broadcast change the expected outcome?
+        let impact = self.pre_broadcast_error_ema - self.post_broadcast_error_ema;
+        self.cumulative_impact += impact;
+        self.broadcast_count += 1;
+
+        impact
+    }
+
+    /// Average causal impact per broadcast (normalized).
+    pub fn mean_impact(&self) -> f32 {
+        if self.broadcast_count == 0 {
+            return 0.0;
+        }
+        self.cumulative_impact / self.broadcast_count as f32
+    }
+
+    /// Reset all accumulated state (e.g., after a regime change).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}    #[test]
+    #[test]
+    fn causal_impact_tracker_measures_broadcast_helpfulness() {
+        let mut tracker = CausalImpactTracker::new();
+
+        // Simulate: broadcast helps reduce prediction error.
+        // Pre-broadcast EMA converges to ~0.775, post-broadcast drops to 0.6.
+        tracker.record_pre_broadcast(0.8);
+        tracker.record_pre_broadcast(0.75);
+        let impact1 = tracker.record_post_broadcast(0.6);
+        assert!(impact1 > 0.0, "broadcast should have positive impact");
+
+        // Simulate: harmful broadcast in a new context (reset first).
+        tracker.reset();
+        tracker.record_pre_broadcast(0.5);
+        let impact2 = tracker.record_post_broadcast(0.7);
+        assert!(impact2 < 0.0, "harmful broadcast should have negative impact");
+
+        // Verify mean impact is reasonable.
+        assert!(tracker.mean_impact() < 0.0);
+    }
+
+    #[test]
+    fn causal_impact_tracker_reset_clears_state() {
+        let mut tracker = CausalImpactTracker::new();
+        tracker.record_pre_broadcast(1.0);
+        tracker.record_post_broadcast(0.5);
+        assert!(tracker.broadcast_count > 0);
+
+        tracker.reset();
+        assert_eq!(tracker.broadcast_count, 0);
+        assert_eq!(tracker.cumulative_impact, 0.0);
+    }
