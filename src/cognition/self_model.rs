@@ -219,6 +219,9 @@ impl SelfModel {
         weight: f32,
         externally_verified: bool,
     ) {
+        // Compute ECE before mutable borrow to avoid borrow checker conflict
+        let ece = self.calibration_ece();
+        
         let Some(cap) = self.capabilities.get_mut(slot) else {
             return;
         };
@@ -241,10 +244,22 @@ impl SelfModel {
         u.bin_conf_sum[bin] += observed_conf;
         u.bin_outcome_sum[bin] += if success { 1.0 } else { 0.0 };
         u.total_observations += 1;
-        // Soft forgetting for non-stationarity.
-        if cap.alpha + cap.beta > SOFT_FORGET_SUM {
-            cap.alpha = (cap.alpha * SOFT_FORGET_SCALE).max(BETA_FLOOR);
-            cap.beta = (cap.beta * SOFT_FORGET_SCALE).max(BETA_FLOOR);
+        
+        // Adaptive soft forgetting for non-stationarity (Boundary 1 compliant).
+        // Volatility computed from SelfModel's own cognitive surprise, NOT HardwareGovernor.
+        let outcome = if success { 1.0 } else { 0.0 };
+        
+        // Compute surprise and forget_scale before using cap mutably
+        let surprise = ((outcome - observed_conf).abs() + 0.5 * ece).clamp(0.0, 1.0);
+        let forget_scale = (SOFT_FORGET_SCALE - 0.15 * surprise).clamp(0.75, SOFT_FORGET_SCALE);
+        
+        // Trigger on sum threshold OR regime change (high surprise with moderate evidence)
+        let current_sum = cap.alpha + cap.beta;
+        let regime_change = surprise >= 0.55 && current_sum > 20.0;
+        
+        if current_sum > SOFT_FORGET_SUM || regime_change {
+            cap.alpha = (cap.alpha * forget_scale).max(BETA_FLOOR);
+            cap.beta = (cap.beta * forget_scale).max(BETA_FLOOR);
         }
     }
 
