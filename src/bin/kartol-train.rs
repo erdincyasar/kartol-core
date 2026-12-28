@@ -36,8 +36,9 @@ use kartol_core::cognition::{
 };
 use kartol_core::cognition::SemanticProjector;
 use kartol_core::dmn::episodic_replay::{
-    apply_dmn_synaptogenesis, consolidate_replay_into_rules, run_dmn_replay_step, AssocLink,
-    EpisodicBuffer, EpisodicTrace, MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
+    apply_dmn_synaptogenesis, compute_trace_priority_signals, consolidate_replay_into_rules,
+    run_dmn_replay_step, AssocLink, EpisodicBuffer, EpisodicTrace, MAX_LINKS,
+    REPLAY_MIN_QUIET_WINDOWS,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::modulator::NeuromodulatorBus;
@@ -715,6 +716,29 @@ fn run(args: &TrainArgs) -> Result<TrainMetrics, String> {
                                     // real FeatureIds < MAX_FEATURES, no duplicate mid-node),
                                     // daemon-identical.
                                     let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
+                                    let mut imp_sum = 0.0f32;
+                                    let mut imp_cnt = 0usize;
+                                    let mut s_imp = slabs.first_out[ev.neuron as usize];
+                                    while s_imp != SYNAPSE_NONE && imp_cnt < 8 {
+                                        let si = s_imp as usize;
+                                        s_imp = slabs.next_out[si];
+                                        if slabs.alive[si] {
+                                            imp_sum += slabs.importance[si].max(0.0);
+                                            imp_cnt += 1;
+                                        }
+                                    }
+                                    let (nov, pe_sig, imp, corr) = compute_trace_priority_signals(
+                                        z,
+                                        sig.prediction_error,
+                                        imp_sum,
+                                        imp_cnt,
+                                        metacog.calibration_state().action_outcome_error,
+                                        sig.violated_rule.is_some(),
+                                    );
+                                    tr.novelty = nov;
+                                    tr.prediction_error = pe_sig;
+                                    tr.importance = imp;
+                                    tr.correction = corr;
                                     if let Some(p2) = prev2_promoted_feat {
                                         if p2 != prev_fid && p2 != fid {
                                             tr.push_node(p2 as u32);
@@ -1194,5 +1218,35 @@ mod tests {
         assert_eq!(single.len(), 200);
         assert_eq!(single, multi);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn train_episodic_trace_signals_populate_and_rank_nonzero() {
+        let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let mut low = EpisodicTrace::new(100, 0.4);
+        let (n0, pe0, imp0, corr0) = compute_trace_priority_signals(0.5, 0.05, 0.2, 2, 0.0, false);
+        low.novelty = n0;
+        low.prediction_error = pe0;
+        low.importance = imp0;
+        low.correction = corr0;
+        dmn.push(low);
+
+        let mut high = EpisodicTrace::new(200, 0.7);
+        let (n1, pe1, imp1, corr1) = compute_trace_priority_signals(4.5, 0.9, 1.6, 2, 0.25, true);
+        high.novelty = n1;
+        high.prediction_error = pe1;
+        high.importance = imp1;
+        high.correction = corr1;
+        dmn.push(high);
+
+        let w = kartol_core::dmn::episodic_replay::ReplayPriorityWeights::default();
+        let mut idx = [0usize; 2];
+        let n = kartol_core::dmn::episodic_replay::select_top_priority_traces(&dmn, w, &mut idx);
+        assert_eq!(n, 2);
+        assert_eq!(idx[0], 1, "high-signal trace must outrank low-signal trace");
+        assert!(dmn.get(1).unwrap().novelty > 0.8);
+        assert!(dmn.get(1).unwrap().prediction_error > 0.8);
+        assert!(dmn.get(1).unwrap().importance > 0.7);
+        assert!(dmn.get(1).unwrap().correction > 0.5);
     }
 }

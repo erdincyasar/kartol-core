@@ -34,10 +34,10 @@ use kartol_core::cognition::{
     load_critic_weights_bin, load_student_weights_bin,
 };
 use kartol_core::dmn::episodic_replay::{
-    apply_dmn_synaptogenesis, consolidate_replay_into_rules, counterfactual_replay_credit,
-    replay_learning_rate, run_dmn_replay_step, select_top_priority_traces, AssocLink,
-    EpisodicBuffer, EpisodicTrace, ReplayPriorityWeights, MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
-    REPLAY_PAIR_BUFFER,
+    apply_dmn_synaptogenesis, compute_trace_priority_signals, consolidate_replay_into_rules,
+    counterfactual_replay_credit, replay_learning_rate, run_dmn_replay_step,
+    select_top_priority_traces, AssocLink, EpisodicBuffer, EpisodicTrace, ReplayPriorityWeights,
+    MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS, REPLAY_PAIR_BUFFER,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
 use kartol_core::governor::{HardwareGovernor, SafetyMachine};
@@ -520,27 +520,6 @@ fn reply_is_room_broadcastable(
         return false;
     }
     is_human_initiated || endogenous_allowed
-}
-
-/// Pure zero-heap computation of the 4 prioritized-replay signals for a live
-/// `EpisodicTrace`: `(novelty, prediction_error, importance, correction)`.
-fn compute_trace_priority_signals(
-    surprise_z: f32,
-    pred_err: f32,
-    importance_sum: f32,
-    importance_cnt: usize,
-    action_outcome_err: f32,
-    violated: bool,
-) -> (f32, f32, f32, f32) {
-    let novelty = (surprise_z.abs() / 5.0).clamp(0.0, 1.0);
-    let prediction_error = pred_err.clamp(0.0, 1.0);
-    let importance = if importance_cnt > 0 {
-        (importance_sum / importance_cnt as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let correction = (action_outcome_err.max(0.0) + if violated { 0.35 } else { 0.0 }).clamp(0.0, 1.0);
-    (novelty, prediction_error, importance, correction)
 }
 
 /// Cold-path anti-echo guard for autonomous outreach: returns `true` when a

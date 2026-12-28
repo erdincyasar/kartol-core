@@ -226,6 +226,28 @@ pub fn counterfactual_replay_credit(tr: &EpisodicTrace) -> (f32, f32) {
     (weight_scale, regret)
 }
 
+/// Pure zero-heap computation of the 4 prioritized-replay signals for a live
+/// `EpisodicTrace`: `(novelty, prediction_error, importance, correction)`.
+#[inline]
+pub fn compute_trace_priority_signals(
+    surprise_z: f32,
+    pred_err: f32,
+    importance_sum: f32,
+    importance_cnt: usize,
+    action_outcome_err: f32,
+    violated: bool,
+) -> (f32, f32, f32, f32) {
+    let novelty = (surprise_z.abs() / 5.0).clamp(0.0, 1.0);
+    let prediction_error = pred_err.clamp(0.0, 1.0);
+    let importance = if importance_cnt > 0 {
+        (importance_sum / importance_cnt as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let correction = (action_outcome_err.max(0.0) + if violated { 0.35 } else { 0.0 }).clamp(0.0, 1.0);
+    (novelty, prediction_error, importance, correction)
+}
+
 /// DMN ring buffer over episodic traces (spec capacity: 4096).
 pub type EpisodicBuffer = RingBuffer<EpisodicTrace, 4096>;
 
