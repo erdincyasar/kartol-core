@@ -34,9 +34,9 @@ use kartol_core::cognition::{
     load_critic_weights_bin, load_student_weights_bin,
 };
 use kartol_core::dmn::episodic_replay::{
-    apply_dmn_synaptogenesis, consolidate_replay_into_rules, replay_learning_rate,
-    run_dmn_replay_step, select_top_priority_traces, AssocLink, EpisodicBuffer,
-    EpisodicTrace, ReplayPriorityWeights, MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
+    apply_dmn_synaptogenesis, consolidate_replay_into_rules, counterfactual_replay_credit,
+    replay_learning_rate, run_dmn_replay_step, select_top_priority_traces, AssocLink,
+    EpisodicBuffer, EpisodicTrace, ReplayPriorityWeights, MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS,
     REPLAY_PAIR_BUFFER,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
@@ -520,6 +520,27 @@ fn reply_is_room_broadcastable(
         return false;
     }
     is_human_initiated || endogenous_allowed
+}
+
+/// Pure zero-heap computation of the 4 prioritized-replay signals for a live
+/// `EpisodicTrace`: `(novelty, prediction_error, importance, correction)`.
+fn compute_trace_priority_signals(
+    surprise_z: f32,
+    pred_err: f32,
+    importance_sum: f32,
+    importance_cnt: usize,
+    action_outcome_err: f32,
+    violated: bool,
+) -> (f32, f32, f32, f32) {
+    let novelty = (surprise_z.abs() / 5.0).clamp(0.0, 1.0);
+    let prediction_error = pred_err.clamp(0.0, 1.0);
+    let importance = if importance_cnt > 0 {
+        (importance_sum / importance_cnt as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let correction = (action_outcome_err.max(0.0) + if violated { 0.35 } else { 0.0 }).clamp(0.0, 1.0);
+    (novelty, prediction_error, importance, correction)
 }
 
 /// Cold-path anti-echo guard for autonomous outreach: returns `true` when a
@@ -1801,6 +1822,7 @@ fn main() -> io::Result<()> {
                             &mut slabs,
                             &mut action_sel,
                         );
+                        dmn.boost_recent_correction(now_us, 30_000_000, 0.30);
                     }
                 }
             }
@@ -1928,6 +1950,7 @@ fn main() -> io::Result<()> {
                                         &mut slabs,
                                         &mut action_sel,
                                     );
+                                    dmn.boost_recent_correction(now_us, 30_000_000, 0.45);
                                 }
                                 VerdictKind::Supported | VerdictKind::Inconclusive => {}
                             }
@@ -2239,6 +2262,24 @@ fn main() -> io::Result<()> {
                                 // instead of fabricated neuron-id neighbors, so sleep
                                 // replay consolidates genuine transitive experiences.
                                 let mut tr = EpisodicTrace::new(ev.t_us, bus.dopamine);
+                                let mut imp_buf = [0u32; 8];
+                                let n_imp = active_syns.snapshot_alive(&slabs, &mut imp_buf);
+                                let mut imp_sum = 0.0f32;
+                                for &si in &imp_buf[..n_imp] {
+                                    imp_sum += slabs.importance[si as usize].max(0.0);
+                                }
+                                let (nov, pe_sig, imp, corr) = compute_trace_priority_signals(
+                                    last_surprise_z,
+                                    sig.prediction_error.max(last_epistemic_err),
+                                    imp_sum,
+                                    n_imp,
+                                    metacog.calibration_state().action_outcome_error,
+                                    epistemic_resolved_this_cycle == Some(false),
+                                );
+                                tr.novelty = nov;
+                                tr.prediction_error = pe_sig;
+                                tr.importance = imp;
+                                tr.correction = corr;
                                 if let Some(p2) = prev2_promoted_feat {
                                     if p2 != prev_fid && p2 != fid {
                                         tr.push_node(p2 as u32);
@@ -2877,6 +2918,15 @@ fn main() -> io::Result<()> {
                             let Some(tr) = dmn.get(replay_idx_buf[k]) else {
                                 continue;
                             };
+                            let (weight_scale, cf_regret) = counterfactual_replay_credit(&tr);
+                            if cf_regret > 0.15 {
+                                action_sel.reinforce_context(
+                                    last_ctx_features,
+                                    ActionCore::N_EXPLORE,
+                                    0.08 * cf_regret,
+                                    0.05,
+                                );
+                            }
                             let nn = tr.n_nodes as usize;
                             for i in 1..nn {
                                 let a = tr.nodes[i - 1];
@@ -2893,11 +2943,13 @@ fn main() -> io::Result<()> {
                                     steps += 1;
                                     if slabs.alive[si] && slabs.targets[si] == b {
                                         let w = slabs.weights[si];
-                                        // Importance-protected gentle reinforcement.
+                                        // Importance-protected gentle reinforcement
+                                        // dampened on high-correction traces.
                                         let protect = 1.0
                                             / (1.0 + stdp.kappa_importance
                                                 * slabs.importance[si].max(0.0));
                                         let dw = replay_eta
+                                            * weight_scale
                                             * protect
                                             * (1.0 - (w / stdp.w_max)).max(0.0);
                                         slabs.weights[si] = (w + dw).clamp(0.0, stdp.w_max);
@@ -3469,6 +3521,18 @@ mod tests {
         assert!(proactive_text_is_repetitive(a, b));
         assert!(!proactive_text_is_repetitive(a, c));
         assert!(!proactive_text_is_repetitive("", a));
+    }
+
+    #[test]
+    fn trace_priority_signals_clamp_and_track_violation() {
+        let (n, pe, imp, corr) = compute_trace_priority_signals(-7.5, 1.4, 1.6, 2, 0.2, true);
+        assert!((n - 1.0).abs() < 1e-6);
+        assert!((pe - 1.0).abs() < 1e-6);
+        assert!((imp - 0.8).abs() < 1e-6);
+        assert!((corr - 0.55).abs() < 1e-6);
+
+        let (n0, pe0, imp0, corr0) = compute_trace_priority_signals(0.0, 0.0, 0.0, 0, 0.0, false);
+        assert_eq!((n0, pe0, imp0, corr0), (0.0, 0.0, 0.0, 0.0));
     }
 
     #[test]

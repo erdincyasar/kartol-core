@@ -187,6 +187,43 @@ impl RingBuffer<EpisodicTrace, 4096> {
             }
         }
     }
+
+    /// Causal Counterfactual Replay: retroactively raise `correction` on recent
+    /// traces inside `window_us` when a delayed refutation or timeout arrives,
+    /// so the next sleep-consolidation pass prioritizes reviewing them (zero heap).
+    pub fn boost_recent_correction(&mut self, now_us: u64, window_us: u64, delta: f32) -> usize {
+        if delta <= 0.0 || self.len == 0 {
+            return 0;
+        }
+        let mut updated = 0usize;
+        for i in (0..self.len).rev() {
+            if let Some(tr) = self.get_mut(i) {
+                if now_us.saturating_sub(tr.t_us) > window_us {
+                    break;
+                }
+                tr.correction = (tr.correction + delta).clamp(0.0, 1.0);
+                updated += 1;
+            }
+        }
+        updated
+    }
+}
+
+/// Causal Counterfactual Replay modulation for one selected trace (zero heap).
+///
+/// Returns `(weight_scale, counterfactual_regret)`:
+/// - `weight_scale` in `[0.35, 1.0]`: dampens blind reinforcement of traces
+///   carrying high `correction` so mistakes are not over-consolidated.
+/// - `counterfactual_regret` in `[0.0, 1.0]`: non-zero when `correction` or
+///   `prediction_error` signals that an alternative exploratory policy should
+///   gain counterfactual credit during sleep replay.
+#[inline]
+pub fn counterfactual_replay_credit(tr: &EpisodicTrace) -> (f32, f32) {
+    let corr = tr.correction.clamp(0.0, 1.0);
+    let pe = tr.prediction_error.clamp(0.0, 1.0);
+    let weight_scale = (1.0 - 0.65 * corr).clamp(0.35, 1.0);
+    let regret = (0.60 * corr + 0.40 * pe).clamp(0.0, 1.0);
+    (weight_scale, regret)
 }
 
 /// DMN ring buffer over episodic traces (spec capacity: 4096).
@@ -694,5 +731,39 @@ mod tests {
         assert!((replay_learning_rate(0.01, 0.10) - 0.001).abs() < 1e-9);
         assert!((replay_learning_rate(0.01, 0.001) - 0.0005).abs() < 1e-9); // clamped to 0.05
         assert!((replay_learning_rate(0.01, 1.0) - 0.002).abs() < 1e-9); // clamped to 0.20
+    }
+
+    #[test]
+    fn boost_recent_correction_only_updates_within_window() {
+        let mut buf = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let mut old = EpisodicTrace::new(10_000_000, 0.2);
+        old.correction = 0.1;
+        buf.push(old);
+
+        let recent1 = EpisodicTrace::new(45_000_000, 0.2);
+        let recent2 = EpisodicTrace::new(55_000_000, 0.2);
+        buf.push(recent1);
+        buf.push(recent2);
+
+        let updated = buf.boost_recent_correction(60_000_000, 20_000_000, 0.45);
+        assert_eq!(updated, 2);
+        assert!((buf.get(0).unwrap().correction - 0.1).abs() < 1e-6);
+        assert!((buf.get(1).unwrap().correction - 0.45).abs() < 1e-6);
+        assert!((buf.get(2).unwrap().correction - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn counterfactual_replay_credit_scales_with_correction_and_pe() {
+        let neutral = EpisodicTrace::new(100, 0.5);
+        let (w0, r0) = counterfactual_replay_credit(&neutral);
+        assert!((w0 - 1.0).abs() < 1e-6);
+        assert!((r0 - 0.0).abs() < 1e-6);
+
+        let mut errored = EpisodicTrace::new(100, 0.5);
+        errored.correction = 0.8;
+        errored.prediction_error = 0.7;
+        let (w1, r1) = counterfactual_replay_credit(&errored);
+        assert!(w1 < 0.6 && w1 >= 0.35);
+        assert!(r1 > 0.7);
     }
 }
