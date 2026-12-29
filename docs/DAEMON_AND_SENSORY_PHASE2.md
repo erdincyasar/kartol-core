@@ -66,3 +66,9 @@ Phase 11 Step 2A appends `"alive_synapses":<usize>` (`slabs.alive_count`) to eve
 | `tests/daemon_phase2.rs` :: `test_kartol_daemon_live_smoke_and_graceful_exit` | 2 s live run (`--report-ms 500`) with 50 file mutations | Exit `0`; 3 JSONL heartbeats; `raw_inotify = 100`; `firing_hz = 0.45–0.77 Hz` | **PASS** |
 | `tests/daemon_phase2.rs` :: `test_kartol_daemon_sigterm_shutdown` | Unbounded run terminated via `libc::SIGTERM` after 500 ms | Clean exit `0` within `< 2 s` | **PASS** |
 | **Live 12 s Burst Calibration** (`commit 7d6a478`) | 150-file create wave (`t=3 s`) + delete wave (`t=7 s`), `--report-ms 1000` | `firing_hz = 1.43–6.50 Hz` (`1.0..=15.0 Hz`), `raw_inotify = 450`, `coalesced = 322`, `overflows = 0`, `N_EXPLORE` on burst, `mean_weight: 2.954 -> 3.236` | **PASS** |
+
+---
+
+## 5. Phase 20 Visual Sensory Extension (`KOBS/1` & `VisionTransducer`)
+
+Phase 20 Step 1A extends `src/sensory/` with `vision_protocol.rs` (`KOBS/1` fixed 32-byte header + CRC32, `<= 512 B` datagrams, zero heap) and `vision_transducer.rs` (`UnixDatagram` / `UdpSocket` non-blocking latest-frame-wins receiver). See `docs/VISUAL_CORTEX_PHASE20.md` for the full visual cortex architecture.

@@ -45,7 +45,14 @@ pub use runtime::{
     SimScenario,
 };
 pub use runtime::GpuWorkerController;
-pub use sensory::{DesktopEvent, DesktopEventKind, DesktopSensoryHandle, EventCoalescer, GpuMetrics, InotifyTransducer, NvmlObserver, PollStats, ProcObserver, SystemMetrics};
+pub use sensory::{
+    decode_packet, encode_attention_request, encode_dorsal, encode_expert_label, encode_foveal,
+    encode_health, AttentionRequestKind, AttentionRequestPayload, DesktopEvent, DesktopEventKind,
+    DesktopSensoryHandle, DorsalObservationPayload, EventCoalescer, ExpertLabelPayload,
+    FovealEmbeddingPayload, GpuMetrics, HealthTelemetryPayload, InotifyTransducer, KobsError,
+    KobsHeader, KobsMsgType, KobsPacket, NvmlObserver, PollStats, ProcObserver, SystemMetrics,
+    VisionPollBatch, VisionTransducer, VisionTransducerStats, KOBS_MAX_PACKET_BYTES,
+};
 pub use persistence::{
     load_checkpoint, load_checkpoint_v2, save_checkpoint_atomic, save_checkpoint_v2_atomic,
     CheckpointError, CheckpointHeader, CheckpointState, CognitiveStateMut, CognitiveStateRef,
