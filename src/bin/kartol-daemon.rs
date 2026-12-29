@@ -29,7 +29,7 @@ use kartol_core::cognition::{
     WorkspaceBroadcast, WorkspaceChannel, WorkspaceFocus, ActionUtilityInputs,
     IntrinsicMotivation, DEFAULT_SDR_ACTIVE_BITS,
     // Phase 18 Step 6A: full cognitive loop organs + Rust binary loaders.
-    CalibrationTable, GlobalWorkspaceV2, RewardCriticHead, SelfModel, WorldModel, WorkspaceItem,
+    CalibrationTable, CausalImpactTracker, GlobalWorkspaceV2, RewardCriticHead, SelfModel, WorldModel, WorkspaceItem,
     WorkspaceSource, WM_ACTION_DIM, WM_EVENT_DIM, load_calibration_bins_bin,
     load_critic_weights_bin, load_student_weights_bin,
 };
@@ -1208,6 +1208,7 @@ fn main() -> io::Result<()> {
     let mut world_model = WorldModel::new(WM_FRESH_SEED);
     let mut self_model = SelfModel::default();
     let mut gw_v2 = GlobalWorkspaceV2::new();
+    let mut causal_tracker = CausalImpactTracker::new();
     if let Some(path) = &cfg.student_weights {
         match load_student_weights_bin(path, &mut world_model, &mut slabs) {
             Ok(()) => eprintln!(
@@ -2598,7 +2599,11 @@ fn main() -> io::Result<()> {
                 features: gw_features,
             };
             let _ = gw_v2.submit_item(gw_item);
+            // Adım 5: Record pre-broadcast prediction error for causal impact tracking.
             let gw_ignited = gw_v2.compete_and_broadcast(bus.acetylcholine).is_some();
+            if gw_ignited {
+                causal_tracker.record_pre_broadcast(last_wm_pe);
+            }
 
             let mut wm_event = [0.0f32; WM_EVENT_DIM];
             for i in 0..WM_EVENT_DIM {
@@ -2609,6 +2614,10 @@ fn main() -> io::Result<()> {
                 let err = world_model.observe_next_and_update(&wm_event, WM_ONLINE_LR);
                 last_wm_pe = err.mse.sqrt();
                 bus.route_prediction_error(last_wm_pe);
+            }
+            // Adım 5: Record post-broadcast prediction error and compute causal delta.
+            if gw_ignited {
+                let _impact = causal_tracker.record_post_broadcast(last_wm_pe);
             }
             let mut wm_action = [0.0f32; WM_ACTION_DIM];
             wm_action[(last_action as usize) % WM_ACTION_DIM] = 0.5;
