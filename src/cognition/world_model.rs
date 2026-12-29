@@ -260,7 +260,27 @@ impl WorldModel {
                     .clamp(-WM_TRACE_CLAMP, WM_TRACE_CLAMP);
             }
         }
+        // Phase 19 Step 2: W_o[i, j] sensitivity: ∂h_t[i] / ∂W_o[i, j] = obs[j] * (1 - h_t[i]²).
+        for i in 0..WM_LATENT_DIM {
+            let h = self.hidden_scratch[i];
+            let post_deriv = WM_GATE_ALPHA * (1.0 - h * h);
+            let row = &mut self.eligibility_w_o[i * WM_EVENT_DIM..(i + 1) * WM_EVENT_DIM];
+            for j in 0..WM_EVENT_DIM {
+                row[j] = (row[j] * decay + post_deriv * obs[j])
+                    .clamp(-WM_TRACE_CLAMP, WM_TRACE_CLAMP);
+            }
+        }
 
+        // Phase 19 Step 2: W_a[i, j] sensitivity: ∂h_t[i] / ∂W_a[i, j] = action[j] * (1 - h_t[i]²).
+        for i in 0..WM_LATENT_DIM {
+            let h = self.hidden_scratch[i];
+            let post_deriv = WM_GATE_ALPHA * (1.0 - h * h);
+            let row = &mut self.eligibility_w_a[i * WM_ACTION_DIM..(i + 1) * WM_ACTION_DIM];
+            for j in 0..WM_ACTION_DIM {
+                row[j] = (row[j] * decay + post_deriv * action[j])
+                    .clamp(-WM_TRACE_CLAMP, WM_TRACE_CLAMP);
+            }
+        }
         // Next-event readout: ô_{t+1} = W_out z_{t+1} + b_out.
         let mut pred = [0.0f32; WM_EVENT_DIM];
         for i in 0..WM_EVENT_DIM {
