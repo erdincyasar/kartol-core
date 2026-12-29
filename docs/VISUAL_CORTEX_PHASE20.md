@@ -45,3 +45,13 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
 - **Log-Luminance Exponential Time-Surface (`time_surface.rs`):** Pre-allocated `[f32; 256]` log LUT, CPC+SNN adaptive low-light threshold (`global_luma_mean < 45`), global mean-log-delta cancellation (suppresses illumination steps in Experiment 6), and `τ = 60 ms` ON/OFF time-surface pooled into 8×8 cells.
 - **V2 Border-Ownership Proto-Object Grouper (`proto_object.rs`):** Weber-contrast normalized 4-orientation edge energy with slow stationary background EMA (`α = 0.001`), keeping stationary objects visible without any detector (Experiment 8).
 - **Detector-Off Verification (`tests/phase20_dorsal.rs` & `vision-dorsal`):** Experiments 1, 2, 6, 8, and 10 verified end-to-end with zero detector/VLM.
+
+---
+
+## 5. Pure-Rust 3D VIO & 4-Stage Parallax Separation (`vision-vio`) — Step 20-3A
+
+- **MIT-Compatible 3D Geometry:** Pure-Rust `vision-vio` (zero GPL-3.0 SLAM dependencies) implements the 4-stage static-parallax vs. dynamic-object filter:
+  1. Row-wise rolling-shutter gyro compensation `R_i = R_imu(t_0 + t_d + (y_i/H) t_r)`.
+  2. Pure rotation guard (`||t|| < t_min`) via `H_R = K R K^-1`.
+  3. Translation regime Sampson epipolar distance (`E = [t]_× R`, `F = K^-T E K^-1`).
+  4. Metric-scale 3D reprojection (`MetricDepthAligner`: `Z_hat = a * d_inv + b` aligned via VIO/ToF/encoders) catching objects approaching directly along the epipolar line and populating `ttc_tof_sectors_q8` (neurons `448..480`).

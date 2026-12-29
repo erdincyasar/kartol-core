@@ -235,3 +235,13 @@ each finally clamped to $[-0.20, +0.30]$. The daemon adds
 $\max(p_i, 0)$ to BG evidence slot $i$ as a purely continuous term —
 $\arg\max_i \text{score}_i$ in §6 remains the sole selector (Boundary 7),
 and $p_3$ is only injected while the LLM summon gate is open.
+
+
+---
+
+## Phase 20 Step 3A — 4-Stage Geometric Parallax vs. Dynamic Object Separation
+
+1. **Rolling-Shutter Gyro Compensation:** $R_i = R_{\text{imu}}\!\left(t_0 + t_d + \frac{y_i}{H} t_r\right)$
+2. **Pure Rotation Guard ($\|\mathbf{t}\| < t_{\min}$):** $H_R = K R_i K^{-1}$, $\mathbf{r}_i = \mathbf{p}_i^{t+1} - \pi(H_R \tilde{\mathbf{p}}_i^t)$
+3. **Sampson Epipolar Distance:** $E = [\mathbf{t}]_\times R_i$, $F = K^{-\top} E K^{-1}$, $d_{\text{Sampson}}^2 = \frac{((\tilde{\mathbf{p}}_i^{t+1})^\top F \tilde{\mathbf{p}}_i^t)^2}{(F\tilde{\mathbf{p}}_i^t)_x^2 + (F\tilde{\mathbf{p}}_i^t)_y^2 + (F^\top \tilde{\mathbf{p}}_i^{t+1})_x^2 + (F^\top \tilde{\mathbf{p}}_i^{t+1})_y^2}$
+4. **Metric-Scale 3D Reprojection & TTC:** $\hat{Z}_i = a d_i^{-1} + b$, $e_i^{\text{3D}} = \|\mathbf{p}_i^{t+1} - \pi(K(R_i \mathbf{X}_i + \mathbf{t}))\|_2$
