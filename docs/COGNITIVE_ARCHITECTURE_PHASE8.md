@@ -713,3 +713,11 @@ verifies the full stack on the 200-task series: learning gain `≥ +10` puan
 (measured `+24.47`) and conflicting-task forgetting `≤ 5%` (measured `0.72%`).
 `cargo test --test phase18_ablation` passes `7/7` in debug and release;
 `cargo clippy --all-targets --all-features` reports 0 warnings for the file.
+
+
+---
+
+## Phase 20 Step 1B — `WorkspaceChannel::VisualPerception`
+
+- `WorkspaceChannel::VisualPerception = 4` (`src/cognition/global_workspace.rs`) adds dorsal/foveal visual salience competition to the WTA workspace while preserving `0..3` legacy channel discriminants.
+- `VisualEventEncoder` (`src/cognition/visual_event_encoder.rs`) projects 128 visual/proprioceptive channels into `REGION_VISUAL` (`384..512`) and gates top-down `AttentionRequest` emission with a 3-frame spatial persistence filter.

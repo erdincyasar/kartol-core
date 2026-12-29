@@ -18,3 +18,15 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
   - `4 = AttentionRequest` (`20 B` payload): top-down saccade / `FovealEncode` / `EdgeMask` / `SemanticExpert` / `GazeShift` command from `kartol-core`.
   - `5 = HealthTelemetry` (`12 B` payload): adapter FPS, dropped frames, RSS MB, temperature, GPU duty cycle.
 - **Transport (`VisionTransducer`):** Non-blocking `UnixDatagram` (Linux PC / Android Standalone) or `UdpSocket` (Tethered Wi-Fi/USB). Drains into a single `[u8; 512]` stack buffer with **latest-frame-wins** semantics (`sequence > last_seq`) and zero heap allocation.
+
+---
+
+## 2. `REGION_VISUAL` (`384..512`), `VisualEventEncoder` & Daemon Wiring — Step 20-1B
+
+- **Dedicated Visual Neuron Band (`src/arena/neuron_arena.rs`):** `REGION_VISUAL = 4` occupies `[384, 512)` (128 neurons), strictly disjoint from text/inotify (`0..64`), associative/DMN (`64..320`), homeostatic (`320..352`), and action (`352..384`).
+  - `384..448`: 8×8 retino-topic dorsal saliency / time-surface / ego-compensated motion.
+  - `448..480`: 32 TTC / ToF proximity sectors.
+  - `480..512`: 6-DoF signed ego-motion, 2D signed gaze, proto-object ROI & luma summary.
+- **Global Workspace Channel (`src/cognition/global_workspace.rs`):** `WorkspaceChannel::VisualPerception = 4` added without altering legacy `0..3` discriminants.
+- **Attention Persistence (`src/cognition/visual_event_encoder.rs`):** `VisualEventEncoder::maybe_emit_attention_request` suppresses single-frame flashes and requires `ATTENTION_SUSTAIN_FRAMES = 3` spatially consistent high-salience frames before emitting a top-down `FovealEncode` request.
+- **Privacy Lock & Checkpoint Compatibility (`src/bin/kartol-daemon.rs`):** `--vision-sock <PATH>` defaults to `None` (OFF). When enabled on a legacy 384-neuron `KRTLCHK6` checkpoint, `ensure_visual_neuron_band` deterministically spawns `384..512` with sparse projections into `80..320` without altering any legacy weights.

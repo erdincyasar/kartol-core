@@ -18,6 +18,8 @@ pub const REGION_ASSOCIATIVE: u8 = 1;
 pub const REGION_HOMEOSTATIC: u8 = 2;
 /// Action region.
 pub const REGION_ACTION: u8 = 3;
+/// Phase 20 Step 1B: Visual & proprioceptive dorsal region (`384..512`).
+pub const REGION_VISUAL: u8 = 4;
 
 /// Fixed-capacity free list. Pre-allocated at construction; `push`/`pop`
 /// never grow the backing `Vec` (zero heap during the simulation loop).

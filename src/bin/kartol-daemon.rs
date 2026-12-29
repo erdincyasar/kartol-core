@@ -62,7 +62,10 @@ use kartol_core::plasticity::stdp_three_factor::{
     apply_multiplicative_scaling, AstrocyteGate, mean_alive_metaplasticity, ThreeFactorStdp,
 };
 use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
-use kartol_core::sensory::{GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver};
+use kartol_core::sensory::{
+    GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver, VisionTransducer,
+};
+use kartol_core::cognition::{ensure_visual_neuron_band, VisualEventEncoder};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -121,6 +124,9 @@ struct Config {
     /// Phase 18 Step 6A: confidence calibration table (`KCALB01`) applied to
     /// critic confidence before the core-evidence prior is computed.
     calibration_bins: Option<PathBuf>,
+    /// Phase 20 Step 1B: optional `KOBS/1` Unix datagram socket for visual cortex.
+    /// Defaults to `None` (privacy lock: camera perception OFF unless explicitly enabled).
+    vision_sock: Option<PathBuf>,
 }
 
 fn parse_args() -> Config {
@@ -151,6 +157,7 @@ fn parse_args() -> Config {
         student_weights: None,
         critic_weights: None,
         calibration_bins: None,
+        vision_sock: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -296,6 +303,11 @@ fn parse_args() -> Config {
             "--calibration-bins" => {
                 if let Some(p) = args.next() {
                     cfg.calibration_bins = Some(PathBuf::from(p));
+                }
+            }
+            "--vision-sock" => {
+                if let Some(p) = args.next() {
+                    cfg.vision_sock = Some(PathBuf::from(p));
                 }
             }
             _ => {}
@@ -1343,6 +1355,33 @@ fn main() -> io::Result<()> {
         }
     }
 
+    // Phase 20 Step 1B: optional KOBS/1 visual cortex socket (privacy-locked OFF by default).
+    // When enabled, deterministically expands 384 -> 512 with REGION_VISUAL (384..512)
+    // without touching existing text/action synapses or breaking legacy KRTLCHK6 files.
+    let mut vision_transducer: Option<VisionTransducer> = match &cfg.vision_sock {
+        Some(path) => match VisionTransducer::bind_unix(path) {
+            Ok(vt) => {
+                let spawned = ensure_visual_neuron_band(&mut arena, &mut slabs);
+                eprintln!(
+                    "[kartol-daemon] KOBS/1 vision socket bound at {} (REGION_VISUAL spawned={})",
+                    path.display(),
+                    spawned
+                );
+                Some(vt)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[kartol-daemon] warn: failed to bind --vision-sock {}: {} (vision disabled)",
+                    path.display(),
+                    e
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let mut visual_encoder = VisualEventEncoder::new();
+
     // Pre-allocated DMN replay scratch buffers (zero heap in loop).
     let mut dmn_links = [AssocLink::default(); MAX_LINKS];
     let mut dmn_hypo = [0.0f32; 512];
@@ -1719,6 +1758,21 @@ fn main() -> io::Result<()> {
         }
 
         // 2b) Poll shared room Unix socket (non-blocking) & delayed LLM worker responses.
+        // Phase 20 Step 1B: non-blocking latest-frame-wins KOBS/1 visual poll (zero heap).
+        if let Some(ref mut vt) = vision_transducer {
+            let vbatch = vt.poll_latest();
+            if let Some((_hdr, dorsal)) = vbatch.dorsal {
+                let _ = visual_encoder.enqueue_dorsal_spikes(&dorsal, now_us, &mut queue);
+                let vis_sal = visual_encoder.compute_dorsal_salience(&dorsal);
+                if vis_sal > 0.15 {
+                    workspace.submit(WorkspaceChannel::VisualPerception, (vis_sal * 1.4).min(2.0));
+                }
+                if let Some(req) = visual_encoder.maybe_emit_attention_request(&dorsal) {
+                    let _ = vt.send_attention_request(now_us * 1_000, &req);
+                }
+            }
+        }
+
         if let Some(ref mut room) = room_server {
             room_events_buf.clear();
             room.poll_inbound(&mut room_events_buf);
@@ -4798,5 +4852,212 @@ mod tests {
         bus.acetylcholine = 0.98;
         bus.acetylcholine = (bus.acetylcholine + 0.05 * hot.salience.min(1.0)).min(1.0);
         assert!((bus.acetylcholine - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn krtlchk6_384_to_512_visual_upgrade_and_reload_roundtrip() {
+        use kartol_core::arena::neuron_arena::{
+            NeuronArena, DEFAULT_PARTITION_SIZE, REGION_ACTION, REGION_ASSOCIATIVE,
+            REGION_HOMEOSTATIC, REGION_SENSORY, REGION_VISUAL,
+        };
+        use kartol_core::arena::synapse_slab::{SynapseSlabAllocator, DEFAULT_SYNAPSE_CAPACITY};
+        use kartol_core::cognition::{
+            ensure_visual_neuron_band, ContingencyTracker, EpistemicPredictionEngine,
+            FeatureChunker, MetacognitiveMonitor, RuleTable, SelfModel, SensoryLexicon,
+            SynapticTagRing, WorldModel, VISUAL_NEURON_END, VISUAL_NEURON_START,
+        };
+        use kartol_core::dmn::episodic_replay::{EpisodicBuffer, EpisodicTrace};
+        use kartol_core::modulator::NeuromodulatorBus;
+        use kartol_core::persistence::checkpoint::{
+            load_checkpoint_v6, save_checkpoint_v6_atomic, Phase18SubjectMut, Phase18SubjectRef,
+        };
+        use kartol_core::plasticity::stdp_three_factor::AstrocyteGate;
+
+        let mut arena = NeuronArena::new(DEFAULT_PARTITION_SIZE);
+        let mut slabs = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
+        for _ in 0..64 {
+            arena.spawn_neuron(REGION_SENSORY, true, false);
+        }
+        for _ in 0..256 {
+            arena.spawn_neuron(REGION_ASSOCIATIVE, true, false);
+        }
+        for _ in 0..32 {
+            arena.spawn_neuron(REGION_HOMEOSTATIC, true, false);
+        }
+        for _ in 0..32 {
+            arena.spawn_neuron(REGION_ACTION, true, false);
+        }
+        assert_eq!(arena.active_count(), 384);
+        let syn_id = slabs.rewire_synapses(10, 90, 2.75, 2_000).expect("syn");
+
+        let mut bus = NeuromodulatorBus::default();
+        let mut dmn = EpisodicBuffer::new(EpisodicTrace::new(0, 0.0));
+        let mut contingency = ContingencyTracker::new();
+        let mut lexicon = SensoryLexicon::new();
+        let mut chunker = FeatureChunker::new();
+        let mut rules = RuleTable::new();
+        let mut tags = SynapticTagRing::new();
+        let mut action_sel = ActionSelection::default();
+        let mut metacog = MetacognitiveMonitor::new();
+        let mut astro = AstrocyteGate::new();
+        let mut epistemic = EpistemicPredictionEngine::new(0);
+        let mut continuity = DaemonContinuityState::default();
+        let mut wm = WorldModel::new(42);
+        let mut sm = SelfModel::default();
+
+        let path384 = std::env::temp_dir().join(format!(
+            "kartol_p20_384_{}.chk",
+            std::process::id()
+        ));
+        let path512 = std::env::temp_dir().join(format!(
+            "kartol_p20_512_{}.chk",
+            std::process::id()
+        ));
+
+        save_checkpoint_v6_atomic(
+            &path384,
+            1_000,
+            &arena,
+            &slabs,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_sel,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &continuity,
+                urchin: None,
+            },
+            None,
+            None,
+            Phase18SubjectRef {
+                world_model: &wm,
+                self_model: &sm,
+            },
+        )
+        .expect("save 384 KRTLCHK6");
+
+        let mut arena2 = NeuronArena::new(DEFAULT_PARTITION_SIZE);
+        let mut slabs2 = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
+        let mut targets = V5ResumeTargets::default();
+        let _ = load_checkpoint_v6(
+            &path384,
+            &mut arena2,
+            &mut slabs2,
+            &mut bus,
+            &mut dmn,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut contingency,
+                        lexicon: &mut lexicon,
+                        chunker: &mut chunker,
+                        rules: &mut rules,
+                        tags: &mut tags,
+                        action_selection: &mut action_sel,
+                    },
+                    metacog: &mut metacog,
+                    astro: &mut astro,
+                    epistemic_engine: &mut epistemic,
+                },
+                continuity: &mut continuity,
+                urchin: None,
+            },
+            &mut targets,
+            Phase18SubjectMut {
+                world_model: &mut wm,
+                self_model: &mut sm,
+            },
+        )
+        .expect("load 384 KRTLCHK6");
+        assert_eq!(arena2.active_count(), 384);
+
+        let spawned = ensure_visual_neuron_band(&mut arena2, &mut slabs2);
+        assert_eq!(spawned, 128);
+        assert_eq!(arena2.active_count(), VISUAL_NEURON_END as usize);
+        assert_eq!(arena2.region_id[VISUAL_NEURON_START as usize], REGION_VISUAL);
+        assert!((slabs2.weights[syn_id as usize] - 2.75).abs() < 1e-6);
+
+        save_checkpoint_v6_atomic(
+            &path512,
+            2_000,
+            &arena2,
+            &slabs2,
+            &bus,
+            &dmn,
+            ContinuityStateRef {
+                ext: ExtendedCognitiveRef {
+                    cog: CognitiveStateRef {
+                        contingency: &contingency,
+                        lexicon: &lexicon,
+                        chunker: &chunker,
+                        rules: &rules,
+                        tags: &tags,
+                        action_selection: &action_sel,
+                    },
+                    metacog: &metacog,
+                    astro: &astro,
+                    epistemic_engine: &epistemic,
+                },
+                continuity: &continuity,
+                urchin: None,
+            },
+            None,
+            None,
+            Phase18SubjectRef {
+                world_model: &wm,
+                self_model: &sm,
+            },
+        )
+        .expect("save 512 KRTLCHK6");
+
+        let mut arena3 = NeuronArena::new(DEFAULT_PARTITION_SIZE);
+        let mut slabs3 = SynapseSlabAllocator::new(DEFAULT_SYNAPSE_CAPACITY);
+        let _ = load_checkpoint_v6(
+            &path512,
+            &mut arena3,
+            &mut slabs3,
+            &mut bus,
+            &mut dmn,
+            ContinuityStateMut {
+                ext: ExtendedCognitiveMut {
+                    cog: CognitiveStateMut {
+                        contingency: &mut contingency,
+                        lexicon: &mut lexicon,
+                        chunker: &mut chunker,
+                        rules: &mut rules,
+                        tags: &mut tags,
+                        action_selection: &mut action_sel,
+                    },
+                    metacog: &mut metacog,
+                    astro: &mut astro,
+                    epistemic_engine: &mut epistemic,
+                },
+                continuity: &mut continuity,
+                urchin: None,
+            },
+            &mut targets,
+            Phase18SubjectMut {
+                world_model: &mut wm,
+                self_model: &mut sm,
+            },
+        )
+        .expect("reload 512 KRTLCHK6");
+        assert_eq!(arena3.active_count(), 512);
+        assert_eq!(arena3.region_id[VISUAL_NEURON_START as usize], REGION_VISUAL);
+        assert!((slabs3.weights[syn_id as usize] - 2.75).abs() < 1e-6);
+
+        let _ = std::fs::remove_file(&path384);
+        let _ = std::fs::remove_file(&path512);
     }
 }

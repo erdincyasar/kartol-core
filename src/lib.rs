@@ -77,6 +77,8 @@ pub use cognition::{
     ActionUtilityInputs, ExtendedAction, IntrinsicMotivation, N_CORE_EVIDENCE, N_EXTENDED_ACTIONS,
     CalibrationTable, ModelLoadError, RewardCriticHead, load_calibration_bins_bin,
     load_critic_weights_bin, load_student_weights_bin,
+    ensure_visual_neuron_band, VisualEventEncoder, ATTENTION_SUSTAIN_FRAMES, VISUAL_NEURON_COUNT,
+    VISUAL_NEURON_END, VISUAL_NEURON_START,
 };
 pub use bridge::{
     ContactIntent, HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse,

@@ -22,6 +22,8 @@ pub enum WorkspaceChannel {
     EpistemicTransition = 1,
     OmissionSweep = 2,
     DmnReplay = 3,
+    /// Phase 20 Step 1B: Dorsal/foveal visual perception salience channel.
+    VisualPerception = 4,
 }
 
 impl WorkspaceChannel {
@@ -31,6 +33,7 @@ impl WorkspaceChannel {
             WorkspaceChannel::EpistemicTransition => "epistemic_transition",
             WorkspaceChannel::OmissionSweep => "omission_sweep",
             WorkspaceChannel::DmnReplay => "dmn_replay",
+            WorkspaceChannel::VisualPerception => "visual_perception",
         }
     }
 }

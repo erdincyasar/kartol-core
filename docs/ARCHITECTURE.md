@@ -261,3 +261,11 @@ Steps 4A–4C (see [PRETRAINING_AND_KNOWLEDGE_PHASE9.md](PRETRAINING_AND_KNOWLED
 - **Daemon cold path (`src/bin/kartol-daemon.rs`):** optional `--episodic-db <PATH>` (default off = zero behavior change). For each causally verified local outcome (`evaluate_local_action_outcome` → `Some`), a non-blocking child `episodic_store.py record` is spawned with `--verified 1` — null stdio, single in-flight child (`episodic_child.is_none()` gate), `CUDA_VISIBLE_DEVICES=""` (0 MB VRAM red line), and never inside the SNN hot loop. Unverified LLM output is never recorded.
 
 Verification (Step 4D): `python3 -m unittest tools.knowledge.test_knowledge` → `33/33`; `cargo test --release --lib bridge::llm_organ` → `22/22`; `cargo test --release --bin kartol-daemon` → `36/36`; `cargo clippy --all-targets --all-features` → 0 new warnings in touched files; 0 MB VRAM throughout.
+
+
+---
+
+## Phase 20 Step 1B — `REGION_VISUAL` (`384..512`) Extension
+
+- `REGION_VISUAL = 4` (`src/arena/neuron_arena.rs`) reserves neurons `384..512` (128 neurons: `384..448` 8×8 dorsal saliency, `448..480` 32 TTC/ToF sectors, `480..512` 32 ego-motion/gaze/proto-ROI) with zero overlap against `0..384`.
+- Enabled only when `--vision-sock <PATH>` is passed to `kartol-daemon` (privacy-locked OFF by default); legacy 384-neuron `KRTLCHK6` files upgrade deterministically to 512 neurons via `ensure_visual_neuron_band`. See `docs/VISUAL_CORTEX_PHASE20.md`.

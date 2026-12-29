@@ -56,3 +56,8 @@ pub use intrinsic_motivation::{
     ActionUtilityInputs, ExtendedAction, IntrinsicMotivation, N_CORE_EVIDENCE,
     N_EXTENDED_ACTIONS,
 };
+pub mod visual_event_encoder;
+pub use visual_event_encoder::{
+    ensure_visual_neuron_band, VisualEventEncoder, ATTENTION_SUSTAIN_FRAMES, VISUAL_NEURON_COUNT,
+    VISUAL_NEURON_END, VISUAL_NEURON_START,
+};
