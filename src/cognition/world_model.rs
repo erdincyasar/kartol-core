@@ -498,6 +498,28 @@ impl WorldModel {
             rng: ChaCha8Rng::seed_from_u64(0),
         })
     }
+
+    /// Compute cognitive uncertainty based on prediction error and model confidence.
+    /// Returns a value in [0, 1] where higher values indicate greater uncertainty.
+    pub fn compute_uncertainty(&self) -> f32 {
+        // Estimate MSE from residual norm if available, otherwise use trace-based heuristic
+        // Since we don't store last_pred_mse, we'll compute a proxy from eligibility traces
+        
+        // Confidence factor: how much the model has learned recently
+        // If eligibility traces are large, we're in a high-learning phase (higher uncertainty)
+        let trace_norm: f32 = self.eligibility_u_z.iter()
+            .chain(self.eligibility_v_z.iter())
+            .map(|x| x.abs())
+            .sum::<f32>() / ((WM_LATENT_DIM * WM_RANK + WM_RANK * WM_LATENT_DIM) as f32);
+        
+        // Normalize trace norm to [0, 1] range (typical values ~0.1-0.5)
+        let learning_phase = (trace_norm * 2.0).min(1.0);
+        
+        // For now, uncertainty is primarily driven by learning phase
+        // In future iterations, we could add actual MSE tracking
+        learning_phase.clamp(0.0, 1.0)
+    }
+
 }
 
 #[cfg(test)]
