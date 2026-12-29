@@ -96,6 +96,12 @@ pub struct WorldModel {
     eligibility_u_z: Box<[f32; WM_LATENT_DIM * WM_RANK]>,
     /// Eligibility trace for rank projection `V_z: 64×512` (row-major).
     eligibility_v_z: Box<[f32; WM_RANK * WM_LATENT_DIM]>,
+    /// Phase 19 Step 2: W_o eligibility traces for event projection learning.
+    eligibility_w_o: Box<[f32; WM_LATENT_DIM * WM_EVENT_DIM]>,
+
+    /// Phase 19 Step 2: W_a eligibility traces for action projection learning.
+    eligibility_w_a: Box<[f32; WM_LATENT_DIM * WM_ACTION_DIM]>,
+
     /// Decay factor `λ` for eligibility traces.
     trace_decay: f32,
     /// Prediction produced by the most recent [`WorldModel::step_and_predict`].
@@ -177,6 +183,8 @@ impl WorldModel {
             prev_z: [0.0; WM_LATENT_DIM],
             eligibility_u_z: zeroed_box(),
             eligibility_v_z: zeroed_box(),
+            eligibility_w_o: zeroed_box(),
+            eligibility_w_a: zeroed_box(),
             trace_decay: WM_TRACE_DECAY,
             last_pred: [0.0; WM_EVENT_DIM],
             rng,
@@ -493,6 +501,8 @@ impl WorldModel {
             prev_z: [0.0; WM_LATENT_DIM],
             eligibility_u_z: zeroed_box(),
             eligibility_v_z: zeroed_box(),
+            eligibility_w_o: zeroed_box(),
+            eligibility_w_a: zeroed_box(),
             trace_decay: WM_TRACE_DECAY,
             last_pred: [0.0; WM_EVENT_DIM],
             rng: ChaCha8Rng::seed_from_u64(0),
