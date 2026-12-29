@@ -79,3 +79,10 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
 - **Permissive Expert Tier (`vision-expert`):** `NanoDet-Plus-m-320/416` / `DEIM-D-FINE-N` (Apache-2.0) with region-based IOR + short `1.5 s` same-region cooldown (instant response to new regions), plus PC-only `Florence-2-base` (MIT) / existing `Qwen4-Vision` with configurable `15–45 s` cooldown (immediately bypassed when a human asks directly).
 - **Configurable `Swap: 0B` `MemoryGuard`:** Samples `/proc/meminfo` `MemAvailable`; `< 2.5 GiB` unloads experts, `< 1.5 GiB` switches to dorsal-only; never touches `serotonin` (Boundary 1) and never restricts Kartol under normal free RAM.
 - **Wireheading Lock (`kartol-daemon.rs`):** `ExpertLabel` packets attach `provenance_expert = true` metadata to `VisualMemoryHnsw` without granting self-reward or raising `SelfModel` confidence.
+
+---
+
+## 9. Android SD845 Embodiment & ESP32-S3 Spinal Cord — Step 20-5B
+
+- **`vision-android` & `native/android-ndk/camera_bridge.cpp`:** CameraX `YUV_420_888` `planes[0]` Y-plane extraction respecting `rowStride`/`pixelStride`, `ThermalGuard` (`> 43°C` step-down, `> 47°C` critical pause, `<= 25%` GPU duty), and 3-second Tethered↔Standalone failover (`ModeSwitcher`) using the exact same `kartol-core` binary.
+- **`vision-body-esp32`:** Fixed 20-byte CRC16 motor/servo frame, deterministic `450 ms` watchdog emergency stop, cliff ToF halt, and front `VL53L0X` ToF safety (`< 150 mm` normal, `< 60 mm` at `<= 0.15` speed in `GRASP_APPROACH`).
