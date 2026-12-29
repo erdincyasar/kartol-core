@@ -30,3 +30,10 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
 - **Global Workspace Channel (`src/cognition/global_workspace.rs`):** `WorkspaceChannel::VisualPerception = 4` added without altering legacy `0..3` discriminants.
 - **Attention Persistence (`src/cognition/visual_event_encoder.rs`):** `VisualEventEncoder::maybe_emit_attention_request` suppresses single-frame flashes and requires `ATTENTION_SUSTAIN_FRAMES = 3` spatially consistent high-salience frames before emitting a top-down `FovealEncode` request.
 - **Privacy Lock & Checkpoint Compatibility (`src/bin/kartol-daemon.rs`):** `--vision-sock <PATH>` defaults to `None` (OFF). When enabled on a legacy 384-neuron `KRTLCHK6` checkpoint, `ensure_visual_neuron_band` deterministically spawns `384..512` with sparse projections into `80..320` without altering any legacy weights.
+
+---
+
+## 3. Portable Capture Layer (`kartol-vision`: `vision-contract` & `vision-linux`) — Step 20-2A
+
+- **Zero-FFmpeg / Zero-OpenCV Linux V4L2 (`vision-linux/src/capture_v4l2.rs`):** Negotiates `NV12` first, falling back cleanly to native `YUYV` (`640×480` on `ACER HD User Facing`), using `V4L2_MEMORY_MMAP` (`4` buffers) and exponential backoff on `EBUSY`.
+- **Zero-RGB Hot Path (`vision-linux/src/yuv_ring.rs`):** Pre-allocated 4-slot YUV Ring Buffer (`~2.5 MiB`) extracts `160×120` 8-bit luma directly via stride reads and computes integer Laplacian variance (`sharpness.rs`). YUV→RGB conversion happens only on demand for the sharpest ROI crop within `max_age_ns`.
