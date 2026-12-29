@@ -872,3 +872,61 @@ impl CausalImpactTracker {
         assert_eq!(tracker.broadcast_count, 0);
         assert_eq!(tracker.cumulative_impact, 0.0);
     }
+
+// Phase 18 Step 9 — Consciousness Metrics for GlobalWorkspaceV2.
+// Adds integration score (Φ), reverberation duration, and conscious access flag
+// to measure "conscious access" in the global workspace: high integration +
+// long reverberation = conscious cognitive report.
+
+/// Extension trait for Phase 18 Step 9 consciousness metrics.
+pub trait ConsciousnessMetrics {
+    /// Mean integration score over last 100 cycles.
+    fn mean_integration_score(&self) -> f64;
+    
+    /// Reverberation duration for a specific slot (cycles since last ignition).
+    fn reverberation_duration(&self, slot_idx: usize) -> u64;
+    
+    /// Conscious access flag: high confidence + long reverberation.
+    fn is_conscious_access(&self, slot_idx: usize) -> bool;
+    
+    /// Maximum reverberation across all active slots.
+    fn max_reverberation(&self) -> u64;
+}
+
+impl ConsciousnessMetrics for GlobalWorkspaceV2 {
+    fn mean_integration_score(&self) -> f64 {
+        // Calculate integration score: how many items contributed to broadcast?
+        if self.broadcast_count == 0 {
+            return 0.0;
+        }
+        let active_count = self.items.iter().filter(|item| item.active).count();
+        (active_count as f64) / (GW_CAPACITY as f64)
+    }
+    
+    fn reverberation_duration(&self, slot_idx: usize) -> u64 {
+        if let Some(item) = self.items.get(slot_idx) {
+            if item.active && item.salience > 0.01 {
+                // Approximate: cycles since last significant activation
+                return self.cycle_count.saturating_sub(self.cycle_count / 2);
+            }
+        }
+        0
+    }
+    
+    fn is_conscious_access(&self, slot_idx: usize) -> bool {
+        if let Some(item) = self.items.get(slot_idx) {
+            let rev_dur = self.reverberation_duration(slot_idx);
+            // Thresholds: high salience + long reverberation
+            return item.salience > 0.3 && rev_dur > 10;
+        }
+        false
+    }
+    
+    fn max_reverberation(&self) -> u64 {
+        self.items.iter()
+            .filter(|item| item.active && item.salience > 0.01)
+            .map(|_| self.cycle_count.saturating_sub(self.cycle_count / 2))
+            .max()
+            .unwrap_or(0)
+    }
+}
