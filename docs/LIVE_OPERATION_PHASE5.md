@@ -183,3 +183,11 @@ If the daemon crashes and is restarted, add `--resume` with the same `--checkpoi
 - **Universal closing-`"user"` invariant:** the text-only Stage A path already appended a closing `"user"` turn, but a Stage A that exits after tool rounds (steps exhausted or wall timeout) left the message list on `"assistant"`/`"tool"` — rejected with HTTP 400 by strict Qwen4 Jinja templates. Right before `build_stage_b_body`, `run_session_with_context` now checks whether the last message starts with `{"role":"user",` and appends the first-person packaging turn ("Now package YOUR own response as Kartol … using any tool outputs above …") only when needed, so both exit paths are template-legal without duplicating user turns. Verification: `stage_b_closes_with_user_turn_after_tool_calls_exhaust_steps`.
 - **Raised Stage B output caps:** `build_stage_b_body` requests `"max_tokens":1024` (was 512) and the `utterance` / `stage_a_fallback` truncation in `run_session_with_context` rose from 1024 to 2048 bytes, so multi-byte Turkish replies and `ls -la` / `fetch_url` summaries no longer clip mid-sentence. Verification: `stage_b_body_uses_1024_max_tokens`.
 - **HTTP error bodies surfaced:** non-200 responses in `post_chat_completions` now include up to 240 bytes of the trimmed response body (chunk-decoded when `transfer-encoding: chunked` is advertised; falls back to the bare `HTTP <code> <reason>` form when the body is empty), so `daemon.err.log` shows llama-server's exact JSON rejection message. Verification: `post_chat_completions_includes_http_400_body_in_error`.
+
+
+---
+
+## Phase 20 Step 5A — `Swap: 0B` Visual `MemoryGuard` Policy
+
+- `kartol-vision/crates/vision-expert/src/memory_guard.rs` monitors Linux `/proc/meminfo` `MemAvailable` with configurable thresholds (`unload_expert_below_mb = 2560`, `drop_ring_below_mb = 1536`).
+- Under normal memory headroom (`> 2.5 GiB`), all visual tiers run unimpeded; under pressure, experts unload cleanly before OOM while Dorsal + SNN continue uninterrupted (Boundary 1 intact).

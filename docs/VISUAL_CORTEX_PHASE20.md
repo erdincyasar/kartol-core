@@ -71,3 +71,11 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
 - **ViT Quantization Quality Gate (`vision-runtime/src/quant_gate.rs`):** Rejects static PT2E INT8 collapsed ViT outputs (`cosine < 0.98`); enforces Linear-only dynamic INT8 (`DINOv2 ViT-S/14` ~24.9 MB) or `RepViT-M1.0` fallback on PC (`ORT AVX2`, `<= 4` threads, 0 MB VRAM) and `MNN OpenCL` / `NCNN Vulkan (FP16-packed + FP32-math)` on SD845 Adreno 630.
 - **Non-Blocking Foveal Worker (`vision-foveal/src/foveal_worker.rs`):** Bounded capacity-4 `sync_channel` guarantees the dorsal stream never blocks; outputs L2-normalized `384D INT8` `FovealEmbeddingPayload` over `KOBS/1`.
 - **Async Class-Agnostic Segmentation (`edgetam_async.rs`):** `EdgeTAM` (Apache-2.0) runs strictly asynchronously on `Novel` objects or grasp-contour requests.
+
+---
+
+## 8. Event-Triggered Semantic Expert Gateway & `Swap: 0B` `MemoryGuard` — Step 20-5A
+
+- **Permissive Expert Tier (`vision-expert`):** `NanoDet-Plus-m-320/416` / `DEIM-D-FINE-N` (Apache-2.0) with region-based IOR + short `1.5 s` same-region cooldown (instant response to new regions), plus PC-only `Florence-2-base` (MIT) / existing `Qwen4-Vision` with configurable `15–45 s` cooldown (immediately bypassed when a human asks directly).
+- **Configurable `Swap: 0B` `MemoryGuard`:** Samples `/proc/meminfo` `MemAvailable`; `< 2.5 GiB` unloads experts, `< 1.5 GiB` switches to dorsal-only; never touches `serotonin` (Boundary 1) and never restricts Kartol under normal free RAM.
+- **Wireheading Lock (`kartol-daemon.rs`):** `ExpertLabel` packets attach `provenance_expert = true` metadata to `VisualMemoryHnsw` without granting self-reward or raising `SelfModel` confidence.

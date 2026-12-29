@@ -65,7 +65,9 @@ use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSour
 use kartol_core::sensory::{
     GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver, VisionTransducer,
 };
-use kartol_core::cognition::{ensure_visual_neuron_band, VisualEventEncoder};
+use kartol_core::cognition::{
+    ensure_visual_neuron_band, QuantizedVec384, VisualEventEncoder, VisualMemoryHnsw,
+};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -1381,6 +1383,7 @@ fn main() -> io::Result<()> {
         None => None,
     };
     let mut visual_encoder = VisualEventEncoder::new();
+    let mut visual_memory = VisualMemoryHnsw::default();
 
     // Pre-allocated DMN replay scratch buffers (zero heap in loop).
     let mut dmn_links = [AssocLink::default(); MAX_LINKS];
@@ -1770,6 +1773,20 @@ fn main() -> io::Result<()> {
                 if let Some(req) = visual_encoder.maybe_emit_attention_request(&dorsal) {
                     let _ = vt.send_attention_request(now_us * 1_000, &req);
                 }
+            }
+            if let Some((_hdr, fov)) = vbatch.foveal {
+                let qv = QuantizedVec384::from_raw_q8(fov.embedding_q8, fov.embedding_scale);
+                let _ = visual_memory.recall_or_register_q8(qv, fov.pos_3d, now_us * 1_000);
+            }
+            if let Some((_hdr, lbl)) = vbatch.expert_label {
+                // Wireheading lock: expert labels attach provenance_expert=true metadata ONLY,
+                // never mutating SelfModel confidence or granting self-reward.
+                let n = usize::from(lbl.label_len).min(32);
+                let _ = visual_memory.attach_expert_label(
+                    lbl.object_id,
+                    &lbl.label_utf8[..n],
+                    lbl.confidence_q8,
+                );
             }
         }
 
@@ -5059,5 +5076,29 @@ mod tests {
 
         let _ = std::fs::remove_file(&path384);
         let _ = std::fs::remove_file(&path512);
+    }
+
+    #[test]
+    fn expert_label_sets_provenance_without_wireheading_reward() {
+        use kartol_core::cognition::{RecallOutcome, SelfModel, VisualMemoryHnsw, VISUAL_EMB_DIM};
+
+        let mut mem = VisualMemoryHnsw::new(64);
+        let mut sm = SelfModel::default();
+        let conf_before = sm.capabilities[0].expected_success();
+
+        let mut emb = [0.0f32; VISUAL_EMB_DIM];
+        emb[0] = 1.0;
+        let oid = match mem.recall_or_register(&emb, [0.0, 0.0, 1.2], 1_000) {
+            RecallOutcome::Novel { object_id } => object_id,
+            _ => panic!("expected Novel"),
+        };
+        assert!(mem.attach_expert_label(oid, b"bottle", 225));
+        let rec = mem.get(oid).unwrap();
+        assert!(rec.provenance_expert);
+        assert_eq!(rec.expert_label_str(), Some("bottle"));
+
+        // Wireheading check: unverified expert claim cannot raise SelfModel confidence.
+        sm.observe_capability(0, true, 0.0, false);
+        assert!((sm.capabilities[0].expected_success() - conf_before).abs() < 1e-6);
     }
 }
