@@ -2872,6 +2872,10 @@ fn main() -> io::Result<()> {
                     0.0,
                 ],
             };
+            // Adım 7: WorldModel belirsizliğini IntrinsicMotivation'a besle
+            let wm_uncertainty = world_model.compute_uncertainty();
+            let utility_inputs = im.build_inputs_with_uncertainty(&utility_inputs, wm_uncertainty);
+
             let (im_values, im_probs) = im.evaluate(&utility_inputs);
             let im_core = IntrinsicMotivation::project_to_core_evidence(&im_probs, &im_values);
             // Phase 18 Step 6A — RewardCriticHead calibrated core prior. The
