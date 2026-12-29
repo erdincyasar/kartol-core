@@ -63,3 +63,11 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
 - **`VisualLatentPredictor` (`src/cognition/visual_latent.rs`):** Pre-allocated zero-heap `384 -> 128 -> 384` + 8D ego-motion/gaze predictor computing cosine latent prediction error `e_latent = 1 - cos(z_actual, z_hat)` with PCL iSTDP surprise suppression.
 - **`VisualMemoryHnsw` (`src/cognition/visual_memory.rs`):** Pure-Rust `384D INT8` multi-prototype episodic visual memory (up to 4 view/lighting prototypes per `ProtoObjectId`), enabling unlabeled object permanence and next-day recall (`DEFAULT_RECALL_THRESHOLD = 0.82`). Optional expert labels carry `provenance_expert = true` without granting self-reward.
 - **`KVIS0001` Sidecar (`src/persistence/visual_checkpoint.rs`):** Atomic `temp + rename` persistence with FNV-1a 64-bit checksum; completely decoupled from `KRTLCHK1..6`.
+
+---
+
+## 7. Selective Foveal Worker (`vision-runtime` & `vision-foveal`) — Step 20-4B
+
+- **ViT Quantization Quality Gate (`vision-runtime/src/quant_gate.rs`):** Rejects static PT2E INT8 collapsed ViT outputs (`cosine < 0.98`); enforces Linear-only dynamic INT8 (`DINOv2 ViT-S/14` ~24.9 MB) or `RepViT-M1.0` fallback on PC (`ORT AVX2`, `<= 4` threads, 0 MB VRAM) and `MNN OpenCL` / `NCNN Vulkan (FP16-packed + FP32-math)` on SD845 Adreno 630.
+- **Non-Blocking Foveal Worker (`vision-foveal/src/foveal_worker.rs`):** Bounded capacity-4 `sync_channel` guarantees the dorsal stream never blocks; outputs L2-normalized `384D INT8` `FovealEmbeddingPayload` over `KOBS/1`.
+- **Async Class-Agnostic Segmentation (`edgetam_async.rs`):** `EdgeTAM` (Apache-2.0) runs strictly asynchronously on `Novel` objects or grasp-contour requests.
