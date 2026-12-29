@@ -1,0 +1,361 @@
+//! Phase 20 — Step 4A (`u-20-4-a`): Pure-Rust 384D INT8 Multi-Prototype `VisualMemoryHnsw`.
+//!
+//! Enables unlabeled object permanence and next-day recall (`ProtoObjectId`) without
+//! any YOLO/VLM classifier. Each object stores up to `4` distinct view/lighting
+//! prototypes (`QuantizedVec384`, 384 B each) plus 3D position/size estimates.
+//! Expert labels are strictly optional metadata (`provenance_expert = true`) and
+//! never grant self-reward or alter object identity logic.
+
+use crate::cognition::visual_latent::VISUAL_EMB_DIM;
+
+pub const MAX_VIEW_PROTOTYPES: usize = 4;
+pub const DEFAULT_RECALL_THRESHOLD: f32 = 0.82;
+pub const DEFAULT_NEW_VIEW_THRESHOLD: f32 = 0.93;
+
+/// One 384-D embedding quantized to signed INT8 with per-vector scale (exact `i32` dot).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuantizedVec384 {
+    pub scale: f32,
+    pub q: [i8; VISUAL_EMB_DIM],
+    pub norm_sq_i64: i64,
+}
+
+impl Default for QuantizedVec384 {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            q: [0i8; VISUAL_EMB_DIM],
+            norm_sq_i64: 0,
+        }
+    }
+}
+
+impl QuantizedVec384 {
+    pub fn from_f32(v: &[f32; VISUAL_EMB_DIM]) -> Self {
+        let mut max_abs = 0.0f32;
+        for &x in v.iter() {
+            let a = x.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        let scale = if max_abs > 1e-8 { max_abs / 127.0 } else { 1.0 };
+        let inv = 1.0 / scale;
+        let mut q = [0i8; VISUAL_EMB_DIM];
+        let mut norm_sq_i64 = 0i64;
+        for (dst, &x) in q.iter_mut().zip(v.iter()) {
+            let qi = (x * inv).round().clamp(-127.0, 127.0) as i8;
+            *dst = qi;
+            let q64 = i64::from(qi);
+            norm_sq_i64 += q64 * q64;
+        }
+        Self {
+            scale,
+            q,
+            norm_sq_i64,
+        }
+    }
+
+    pub fn from_raw_q8(q: [i8; VISUAL_EMB_DIM], scale: f32) -> Self {
+        let mut norm_sq_i64 = 0i64;
+        for &qi in q.iter() {
+            let q64 = i64::from(qi);
+            norm_sq_i64 += q64 * q64;
+        }
+        Self {
+            scale,
+            q,
+            norm_sq_i64,
+        }
+    }
+
+    /// Approximate cosine similarity using exact integer dot product (error < 0.01).
+    pub fn cosine_approx(&self, other: &Self) -> f32 {
+        if self.norm_sq_i64 == 0 || other.norm_sq_i64 == 0 {
+            return 0.0;
+        }
+        let mut dot = 0i64;
+        for i in 0..VISUAL_EMB_DIM {
+            dot += i64::from(self.q[i]) * i64::from(other.q[i]);
+        }
+        let denom = ((self.norm_sq_i64 as f64).sqrt() * (other.norm_sq_i64 as f64).sqrt()) as f32;
+        if denom > 1e-6 {
+            (dot as f32 / denom).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Persistent unlabeled episodic visual object with up to 4 view/lighting prototypes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisualMemoryRecord {
+    pub object_id: u64,
+    pub first_seen_ns: u64,
+    pub last_seen_ns: u64,
+    pub proto_count: u8,
+    pub prototypes: [QuantizedVec384; MAX_VIEW_PROTOTYPES],
+    pub position_world: [f32; 3],
+    pub size_estimate: [f32; 3],
+    pub observation_count: u32,
+    pub provenance_expert: bool,
+    pub expert_confidence_q8: u8,
+    pub expert_label_len: u8,
+    pub expert_label_utf8: [u8; 32],
+}
+
+impl VisualMemoryRecord {
+    pub fn new(object_id: u64, first_proto: QuantizedVec384, pos_3d: [f32; 3], now_ns: u64) -> Self {
+        let mut prototypes = [QuantizedVec384::default(); MAX_VIEW_PROTOTYPES];
+        prototypes[0] = first_proto;
+        Self {
+            object_id,
+            first_seen_ns: now_ns,
+            last_seen_ns: now_ns,
+            proto_count: 1,
+            prototypes,
+            position_world: pos_3d,
+            size_estimate: [0.0; 3],
+            observation_count: 1,
+            provenance_expert: false,
+            expert_confidence_q8: 0,
+            expert_label_len: 0,
+            expert_label_utf8: [0u8; 32],
+        }
+    }
+
+    pub fn best_cosine(&self, query: &QuantizedVec384) -> f32 {
+        let n = usize::from(self.proto_count).min(MAX_VIEW_PROTOTYPES);
+        let mut best = -1.0f32;
+        for proto in &self.prototypes[..n] {
+            let c = proto.cosine_approx(query);
+            if c > best {
+                best = c;
+            }
+        }
+        best
+    }
+
+    pub fn expert_label_str(&self) -> Option<&str> {
+        if !self.provenance_expert || self.expert_label_len == 0 {
+            return None;
+        }
+        std::str::from_utf8(&self.expert_label_utf8[..usize::from(self.expert_label_len).min(32)])
+            .ok()
+    }
+}
+
+/// Outcome of querying [`VisualMemoryHnsw::recall_or_register`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RecallOutcome {
+    Matched { object_id: u64, cosine: f32 },
+    Novel { object_id: u64 },
+}
+
+/// Pure-Rust multi-prototype 384D INT8 visual episodic memory store.
+pub struct VisualMemoryHnsw {
+    pub records: Vec<VisualMemoryRecord>,
+    pub next_object_id: u64,
+    pub recall_threshold: f32,
+    pub new_view_threshold: f32,
+    pub max_objects: usize,
+}
+
+impl Default for VisualMemoryHnsw {
+    fn default() -> Self {
+        Self::new(10_000)
+    }
+}
+
+impl VisualMemoryHnsw {
+    pub fn new(max_objects: usize) -> Self {
+        Self {
+            records: Vec::with_capacity(max_objects.min(1024)),
+            next_object_id: 1,
+            recall_threshold: DEFAULT_RECALL_THRESHOLD,
+            new_view_threshold: DEFAULT_NEW_VIEW_THRESHOLD,
+            max_objects: max_objects.max(16),
+        }
+    }
+
+    /// Recall an existing `ProtoObjectId` or register a new unlabeled object.
+    /// When matched with a novel view angle (`recall_threshold <= cos < new_view_threshold`),
+    /// adds an additional view prototype (up to 4) for viewpoint/lighting invariance.
+    pub fn recall_or_register(
+        &mut self,
+        emb: &[f32; VISUAL_EMB_DIM],
+        pos_3d: [f32; 3],
+        now_ns: u64,
+    ) -> RecallOutcome {
+        let qv = QuantizedVec384::from_f32(emb);
+        self.recall_or_register_q8(qv, pos_3d, now_ns)
+    }
+
+    pub fn recall_or_register_q8(
+        &mut self,
+        qv: QuantizedVec384,
+        pos_3d: [f32; 3],
+        now_ns: u64,
+    ) -> RecallOutcome {
+        let mut best_idx: Option<usize> = None;
+        let mut best_cos = -1.0f32;
+        for (i, rec) in self.records.iter().enumerate() {
+            let c = rec.best_cosine(&qv);
+            if c > best_cos {
+                best_cos = c;
+                best_idx = Some(i);
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            if best_cos >= self.recall_threshold {
+                let rec = &mut self.records[idx];
+                rec.last_seen_ns = now_ns;
+                rec.observation_count = rec.observation_count.saturating_add(1);
+                // Smoothly update world position estimate.
+                for k in 0..3 {
+                    rec.position_world[k] = 0.8 * rec.position_world[k] + 0.2 * pos_3d[k];
+                }
+                // Store distinct view prototype if below new_view_threshold and slot available.
+                if best_cos < self.new_view_threshold
+                    && usize::from(rec.proto_count) < MAX_VIEW_PROTOTYPES
+                {
+                    let slot = usize::from(rec.proto_count);
+                    rec.prototypes[slot] = qv;
+                    rec.proto_count += 1;
+                }
+                return RecallOutcome::Matched {
+                    object_id: rec.object_id,
+                    cosine: best_cos,
+                };
+            }
+        }
+
+        // Novel object -> assign fresh unlabeled ProtoObjectId.
+        let oid = self.next_object_id;
+        self.next_object_id = self.next_object_id.saturating_add(1);
+        let rec = VisualMemoryRecord::new(oid, qv, pos_3d, now_ns);
+        if self.records.len() >= self.max_objects {
+            // Evict least-recently-seen record.
+            if let Some((evict_idx, _)) = self
+                .records
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r.last_seen_ns)
+            {
+                self.records[evict_idx] = rec;
+            }
+        } else {
+            self.records.push(rec);
+        }
+        RecallOutcome::Novel { object_id: oid }
+    }
+
+    /// Attach an optional semantic label from the Expert Gateway (`provenance_expert = true`).
+    /// Wireheading lock: metadata only — returns `bool` indicating record found, never grants reward.
+    pub fn attach_expert_label(
+        &mut self,
+        object_id: u64,
+        label_utf8: &[u8],
+        confidence_q8: u8,
+    ) -> bool {
+        if let Some(rec) = self.records.iter_mut().find(|r| r.object_id == object_id) {
+            let n = label_utf8.len().min(32);
+            rec.expert_label_utf8.fill(0);
+            rec.expert_label_utf8[..n].copy_from_slice(&label_utf8[..n]);
+            rec.expert_label_len = n as u8;
+            rec.expert_confidence_q8 = confidence_q8;
+            rec.provenance_expert = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get(&self, object_id: u64) -> Option<&VisualMemoryRecord> {
+        self.records.iter().find(|r| r.object_id == object_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_vec(seed: u64) -> [f32; VISUAL_EMB_DIM] {
+        let mut s = seed ^ 0xCAFE_BABE_1234_5678;
+        let mut v = [0.0f32; VISUAL_EMB_DIM];
+        let mut norm_sq = 0.0f32;
+        for slot in v.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let x = (((s >> 32) as u32) as f32) / (u32::MAX as f32) - 0.5;
+            *slot = x;
+            norm_sq += x * x;
+        }
+        let inv = 1.0 / (norm_sq.sqrt() + 1e-6);
+        for slot in v.iter_mut() {
+            *slot *= inv;
+        }
+        v
+    }
+
+    fn blend_unit(a: &[f32; VISUAL_EMB_DIM], b: &[f32; VISUAL_EMB_DIM], alpha: f32) -> [f32; VISUAL_EMB_DIM] {
+        let mut out = [0.0f32; VISUAL_EMB_DIM];
+        let mut norm_sq = 0.0f32;
+        for i in 0..VISUAL_EMB_DIM {
+            out[i] = (1.0 - alpha) * a[i] + alpha * b[i];
+            norm_sq += out[i] * out[i];
+        }
+        let inv = 1.0 / (norm_sq.sqrt() + 1e-6);
+        for v in out.iter_mut() {
+            *v *= inv;
+        }
+        out
+    }
+
+    #[test]
+    fn visual_memory_multi_view_prototype_recalls_same_object_under_angle_shift() {
+        let mut mem = VisualMemoryHnsw::new(1000);
+        let obj_a = unit_vec(11);
+        let noise1 = unit_vec(22);
+        let noise2 = unit_vec(33);
+        let obj_b = unit_vec(999);
+
+        let r0 = mem.recall_or_register(&obj_a, [1.0, 0.0, 2.0], 1_000);
+        let oid_a = match r0 {
+            RecallOutcome::Novel { object_id } => object_id,
+            _ => panic!("expected Novel for first view"),
+        };
+
+        // Shifted angle (~0.84 cosine) must match oid_a and append a 2nd view prototype.
+        let view2 = blend_unit(&obj_a, &noise1, 0.40);
+        match mem.recall_or_register(&view2, [1.05, 0.0, 2.0], 2_000) {
+            RecallOutcome::Matched { object_id, cosine } => {
+                assert_eq!(object_id, oid_a);
+                assert!(cosine >= mem.recall_threshold);
+            }
+            _ => panic!("expected Matched for angle-shifted view2"),
+        }
+        assert_eq!(mem.get(oid_a).unwrap().proto_count, 2);
+
+        // Another angle variant still recalls oid_a.
+        let view3 = blend_unit(&obj_a, &noise2, 0.35);
+        match mem.recall_or_register(&view3, [1.02, 0.0, 2.0], 3_000) {
+            RecallOutcome::Matched { object_id, .. } => assert_eq!(object_id, oid_a),
+            _ => panic!("expected Matched for view3"),
+        }
+
+        // Completely distinct object B must get a new ProtoObjectId.
+        match mem.recall_or_register(&obj_b, [-1.0, 0.0, 3.0], 4_000) {
+            RecallOutcome::Novel { object_id } => assert_ne!(object_id, oid_a),
+            _ => panic!("expected Novel for distinct object B"),
+        }
+    }
+}

@@ -55,3 +55,11 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
   2. Pure rotation guard (`||t|| < t_min`) via `H_R = K R K^-1`.
   3. Translation regime Sampson epipolar distance (`E = [t]_× R`, `F = K^-T E K^-1`).
   4. Metric-scale 3D reprojection (`MetricDepthAligner`: `Z_hat = a * d_inv + b` aligned via VIO/ToF/encoders) catching objects approaching directly along the epipolar line and populating `ttc_tof_sectors_q8` (neurons `448..480`).
+
+---
+
+## 6. Ventral Latent World Model, Multi-Prototype `VisualMemoryHnsw` & `KVIS0001` — Step 20-4A
+
+- **`VisualLatentPredictor` (`src/cognition/visual_latent.rs`):** Pre-allocated zero-heap `384 -> 128 -> 384` + 8D ego-motion/gaze predictor computing cosine latent prediction error `e_latent = 1 - cos(z_actual, z_hat)` with PCL iSTDP surprise suppression.
+- **`VisualMemoryHnsw` (`src/cognition/visual_memory.rs`):** Pure-Rust `384D INT8` multi-prototype episodic visual memory (up to 4 view/lighting prototypes per `ProtoObjectId`), enabling unlabeled object permanence and next-day recall (`DEFAULT_RECALL_THRESHOLD = 0.82`). Optional expert labels carry `provenance_expert = true` without granting self-reward.
+- **`KVIS0001` Sidecar (`src/persistence/visual_checkpoint.rs`):** Atomic `temp + rename` persistence with FNV-1a 64-bit checksum; completely decoupled from `KRTLCHK1..6`.

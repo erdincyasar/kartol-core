@@ -721,3 +721,5 @@ verifies the full stack on the 200-task series: learning gain `≥ +10` puan
 
 - `WorkspaceChannel::VisualPerception = 4` (`src/cognition/global_workspace.rs`) adds dorsal/foveal visual salience competition to the WTA workspace while preserving `0..3` legacy channel discriminants.
 - `VisualEventEncoder` (`src/cognition/visual_event_encoder.rs`) projects 128 visual/proprioceptive channels into `REGION_VISUAL` (`384..512`) and gates top-down `AttentionRequest` emission with a 3-frame spatial persistence filter.
+
+- **Phase 20 Step 4A:** `VisualLatentPredictor` (`src/cognition/visual_latent.rs`) and `VisualMemoryHnsw` (`src/cognition/visual_memory.rs`) add zero-heap latent-space predictive coding (JEPA/iSTDP) and unlabeled multi-prototype 384D INT8 object recall.

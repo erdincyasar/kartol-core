@@ -140,3 +140,11 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 - **Format (`KRTLCHK6`, version 6):** v5 payload'ının sonuna sabit boyutlu Faz 18 özne uzantısı eklenir: `u64 wm_len` + WorldModel binary + `u64 sm_len` + SelfModel binary. Yükleyici/kaydedici tarafında `Phase18SubjectMut<'_>` / `Phase18SubjectRef<'_>` sarmalayıcıları bağlanır. `CHECKPOINT_MAGIC_V6 = b"KRTLCHK6"`, `CHECKPOINT_VERSION_V6 = 6`.
 - **Tam geriye dönük uyumluluk & hata atomikliği:** `load_checkpoint_v6` tüm `KRTLCHK1..KRTLCHK6` dosyalarını okur; eski dosyalarda WorldModel/SelfModel taze varsayılanlarda kalır. `load_checkpoint_v2`/`v3`/`v4`/`v5` de `KRTLCHK6` dosyalarını tam FNV-1a checksum doğrulamasıyla kabul eder (Faz 18 kuyruğu yok sayılır). Yazma aynı `.tmp` + `sync_all` + `rename` atomik yolunu kullanır (`save_checkpoint_v6_atomic`); `kartol-daemon` artık `KRTLCHK6` yazar.
 - **Doğrulanmış test:** `krtlchk6_roundtrips_world_and_self_model_and_reads_v5` (`src/persistence/checkpoint.rs`), `tests/persistence_phase5.rs`, `tests/soak_phase5.rs` (sihirli bayt assert'leri `KRTLCHK6`'ya güncellendi).
+
+
+---
+
+## Phase 20 Step 4A — `KVIS0001` Visual Episodic Memory Sidecar
+
+- `src/persistence/visual_checkpoint.rs` persists `VisualMemoryHnsw` (`384D INT8` multi-prototype `ProtoObjectId` records) in a separate atomic `KVIS0001` sidecar file protected by an FNV-1a 64-bit checksum.
+- `KRTLCHK1..6` binary layout is unchanged; missing or corrupted `KVIS0001` sidecars never corrupt or block loading core SNN checkpoints.

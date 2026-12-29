@@ -61,3 +61,12 @@ pub use visual_event_encoder::{
     ensure_visual_neuron_band, VisualEventEncoder, ATTENTION_SUSTAIN_FRAMES, VISUAL_NEURON_COUNT,
     VISUAL_NEURON_END, VISUAL_NEURON_START,
 };
+pub mod visual_latent;
+pub use visual_latent::{
+    VisualLatentError, VisualLatentPredictor, VISUAL_ACTION_DIM, VISUAL_EMB_DIM, VISUAL_LATENT_DIM,
+};
+pub mod visual_memory;
+pub use visual_memory::{
+    QuantizedVec384, RecallOutcome, VisualMemoryHnsw, VisualMemoryRecord,
+    DEFAULT_NEW_VIEW_THRESHOLD, DEFAULT_RECALL_THRESHOLD, MAX_VIEW_PROTOTYPES,
+};

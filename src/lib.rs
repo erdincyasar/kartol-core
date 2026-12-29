@@ -54,8 +54,10 @@ pub use sensory::{
     VisionPollBatch, VisionTransducer, VisionTransducerStats, KOBS_MAX_PACKET_BYTES,
 };
 pub use persistence::{
-    load_checkpoint, load_checkpoint_v2, save_checkpoint_atomic, save_checkpoint_v2_atomic,
-    CheckpointError, CheckpointHeader, CheckpointState, CognitiveStateMut, CognitiveStateRef,
+    load_checkpoint, load_checkpoint_v2, load_visual_checkpoint, save_checkpoint_atomic,
+    save_checkpoint_v2_atomic, save_visual_checkpoint_atomic, CheckpointError, CheckpointHeader,
+    CheckpointState, CognitiveStateMut, CognitiveStateRef, VisualCheckpointError, KVIS_MAGIC,
+    KVIS_VERSION,
 };
 pub use regime::{RegimeError, RegimeManager, RegimeState};
 pub use cognition::{
@@ -79,6 +81,9 @@ pub use cognition::{
     load_critic_weights_bin, load_student_weights_bin,
     ensure_visual_neuron_band, VisualEventEncoder, ATTENTION_SUSTAIN_FRAMES, VISUAL_NEURON_COUNT,
     VISUAL_NEURON_END, VISUAL_NEURON_START,
+    VisualLatentError, VisualLatentPredictor, VISUAL_ACTION_DIM, VISUAL_EMB_DIM, VISUAL_LATENT_DIM,
+    QuantizedVec384, RecallOutcome, VisualMemoryHnsw, VisualMemoryRecord,
+    DEFAULT_NEW_VIEW_THRESHOLD, DEFAULT_RECALL_THRESHOLD, MAX_VIEW_PROTOTYPES,
 };
 pub use bridge::{
     ContactIntent, HostToolBroker, LlmConfig, LlmOrgan, LlmOutcome, LlmRequest, LlmResponse,
