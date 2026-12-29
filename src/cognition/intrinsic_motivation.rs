@@ -381,4 +381,53 @@ mod tests {
             "N_SUMMON_LLM must pick a summon-group sub-action, got {chosen_summon:?}"
         );
     }
+}impl IntrinsicMotivation {
+    /// Modulate info_gain based on cognitive uncertainty from WorldModel.
+    /// 
+    /// High uncertainty (high learning phase) → boost exploration actions.
+    /// Low uncertainty (stable model) → reduce exploration bonus.
+    /// 
+    /// This implements the adaptive curiosity loop: when the world model is
+    /// uncertain, we seek more information; when confident, we exploit.
+    pub fn modulate_info_gain_by_uncertainty(
+        &self,
+        base_info_gain: [f32; N_EXTENDED_ACTIONS],
+        wm_uncertainty: f32,
+    ) -> [f32; N_EXTENDED_ACTIONS] {
+        // Exploration actions that benefit from uncertainty-driven curiosity.
+        // Indices: Observe=0, Explore=1, Recall=2, SearchKnowledge=4
+        let exploration_boost = |idx: usize| -> bool {
+            matches!(idx, 0 | 1 | 2 | 4)
+        };
+
+        let mut modulated = base_info_gain;
+        for i in 0..N_EXTENDED_ACTIONS {
+            if exploration_boost(i) {
+                // Scale up info_gain proportionally to uncertainty.
+                // At wm_uncertainty=1.0, boost is ~2x; at 0.0, no change.
+                let boost_factor = 1.0 + wm_uncertainty;
+                modulated[i] = (base_info_gain[i] * boost_factor).min(1.0);
+            }
+        }
+        modulated
+    }
+
+    /// Build ActionUtilityInputs with uncertainty-modulated info_gain.
+    /// 
+    /// Takes base inputs and a WorldModel uncertainty value, applies the
+    /// modulation to exploration actions, and returns the adjusted inputs.
+    pub fn build_inputs_with_uncertainty(
+        &self,
+        base: &ActionUtilityInputs,
+        wm_uncertainty: f32,
+    ) -> ActionUtilityInputs {
+        let modulated_info_gain = self.modulate_info_gain_by_uncertainty(base.info_gain, wm_uncertainty);
+        
+        ActionUtilityInputs {
+            v_goal: base.v_goal,
+            info_gain: modulated_info_gain,
+            risk: base.risk,
+            cost: base.cost,
+        }
+    }
 }
