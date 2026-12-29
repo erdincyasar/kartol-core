@@ -1554,6 +1554,13 @@ fn main() -> io::Result<()> {
     let mut last_report_us = t_offset_us;
 
     let mut window_spikes = 0u64;
+    let mut region_spike_counts = [0u32; 8];
+    let mut edge_spike_counts = [[0u32; 8]; 8];
+    let mut topology_seq = 0u64;
+    // Real 10ms-binned population spike histogram (128 bins = 1.28s window, 100 Hz sampling,
+    // Nyquist = 50 Hz) for exact zero-heap EEG band power DFT (Delta/Alpha/Sigma/Beta/Gamma).
+    let mut lfp_bins = [0u16; 128];
+    let mut lfp_last_bin: u64 = 0;
     let mut raw_inotify_acc = 0usize;
     let mut last_report_inotify = 0usize;
     let mut quiet_windows = 0u32;
@@ -2178,6 +2185,17 @@ fn main() -> io::Result<()> {
                 // the (slow, 30 s) astrocyte state of the firing neuron.
                 astro.on_spike(ev.neuron);
                 window_spikes += 1;
+                region_spike_counts[neuron_region_index(ev.neuron)] += 1;
+                let cur_bin = ev.t_us / 10_000;
+                if cur_bin > lfp_last_bin {
+                    let gap = (cur_bin - lfp_last_bin).min(128);
+                    for g in 1..=gap {
+                        lfp_bins[((lfp_last_bin + g) & 127) as usize] = 0;
+                    }
+                    lfp_last_bin = cur_bin;
+                }
+                let b_idx = (cur_bin & 127) as usize;
+                lfp_bins[b_idx] = lfp_bins[b_idx].saturating_add(1);
                 // Phase 13 Step 1A: live motor-population vote. Every spike of
                 // the ACTION band (352..384) charges its 8-neuron ensemble's
                 // bounded EMA channel; the vote enters Basal Ganglia evidence
@@ -2364,10 +2382,13 @@ fn main() -> io::Result<()> {
                     // Phase 11 Step 1A: walk the intrusive outgoing adjacency
                     // chain in O(degree), capped at MAX_FAN_OUT to prevent runaway.
                     let mut fan = 0usize;
+                    let src_reg = neuron_region_index(ev.neuron);
                     let mut s_cur = slabs.first_out[ev.neuron as usize];
                     while s_cur != SYNAPSE_NONE && fan < MAX_FAN_OUT {
                         let s = s_cur as usize;
                         s_cur = slabs.next_out[s];
+                        let dst_reg = neuron_region_index(slabs.targets[s]);
+                        edge_spike_counts[src_reg][dst_reg] += 1;
                         // Phase 10 Step 2B: causal STC credit — remember that
                         // this synapse actually transmitted a spike.
                         active_syns.record(s as u32);
@@ -3301,17 +3322,53 @@ fn main() -> io::Result<()> {
                 dropped_cr,
                 dropped_tel
             );
+            let (pt, cw, ct, comp) = match llm_worker.as_ref() {
+                Some(w) => (
+                    w.last_prompt_tokens(),
+                    w.context_window(),
+                    w.compaction_threshold_tokens(),
+                    w.compaction_count(),
+                ),
+                None => (0, 0, 0, 0),
+            };
             match gpu_metrics {
                 Some(g) => {
-                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3},\"alive_synapses\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error, slabs.alive_count);
+                    let _ = writeln!(out, "{},\"gpu_temp_c\":{},\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3},\"alive_synapses\":{},\"prompt_tokens\":{},\"context_window\":{},\"compaction_threshold\":{},\"compactions\":{}}}", g.free_bytes / (1024 * 1024), g.temp_c, desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error, slabs.alive_count, pt, cw, ct, comp);
                 }
                 None => {
-                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3},\"alive_synapses\":{}}}", desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error, slabs.alive_count);
+                    let _ = writeln!(out, "null,\"gpu_temp_c\":null,\"desktop_events\":{},\"btsp_updates\":{},\"workspace_focus\":\"{}\",\"workspace_salience\":{:.2},\"internal_state\":\"da:{:.2}/ne:{:.2}/ach:{:.2}/ht:{:.2}/z:{:.2}\",\"calibration_ece\":{:.3},\"action_outcome_error\":{:.3},\"alive_synapses\":{},\"prompt_tokens\":{},\"context_window\":{},\"compaction_threshold\":{},\"compactions\":{}}}", desktop_events_acc, btsp_updates_acc, last_ws_focus.winner.as_str(), last_ws_focus.salience, internal_snap.dopamine, internal_snap.noradrenaline, internal_snap.acetylcholine, internal_snap.serotonin, internal_snap.surprise_z, cal_snap.ece, cal_snap.action_outcome_error, slabs.alive_count, pt, cw, ct, comp);
                 }
             }
             let _ = out.flush();
 
+            if let Some(ref log_p) = cfg.log_path {
+                if let Some(parent) = log_p.parent() {
+                    let now_bin = now_us / 10_000;
+                    if now_bin > lfp_last_bin {
+                        let gap = (now_bin - lfp_last_bin).min(128);
+                        for g in 1..=gap {
+                            lfp_bins[((lfp_last_bin + g) & 127) as usize] = 0;
+                        }
+                        lfp_last_bin = now_bin;
+                    }
+                    topology_seq = topology_seq.wrapping_add(1);
+                    write_snn_topology_snapshot(
+                        &parent.join("snn_topology.json"),
+                        now_us / 1_000,
+                        topology_seq,
+                        &arena,
+                        &slabs,
+                        &region_spike_counts,
+                        &edge_spike_counts,
+                        &lfp_bins,
+                        lfp_last_bin,
+                    );
+                }
+            }
+
             window_spikes = 0;
+            region_spike_counts = [0u32; 8];
+            edge_spike_counts = [[0u32; 8]; 8];
             last_report_us = now_us;
             next_report_us = now_us + report_us;
         }
@@ -3464,6 +3521,165 @@ fn combine_bg_evidence(
 #[inline]
 pub(crate) fn verdict_has_independent_evidence(v: &LlmVerdict) -> bool {
     v.tool_calls_made > 0 && !v.evidence_summary.trim().is_empty()
+}
+
+/// Map a neuron ID to one of the 8 functional anatomical regions of KARTOL-CC.
+#[inline]
+fn neuron_region_index(id: u32) -> usize {
+    match id {
+        0..=47 => 0,    // Duyusal
+        48..=63 => 1,   // Masaustu & Sosyal (63 = social)
+        64..=127 => 2,  // Endojen Ritim (Pacemaker)
+        128..=255 => 3, // Korteks & DMN Replay
+        256..=319 => 4, // Bilissel / WorldModel & SelfModel
+        320..=351 => 5, // Bazal Gangliyon D2 (Fren / No-Go)
+        352..=383 => 6, // Bazal Gangliyon D1 (Eylem / Go)
+        _ => 7,         // Norogenez (Yeni dogan noronlar)
+    }
+}
+
+/// Cold-path (1 Hz) zero-heap 8x8 real connectome snapshot for external
+/// visualizers (`kartol-studio`). Walks intrusive `first_out/next_out` chains
+/// over active neurons only (never scans the 1M-slot slab) and atomically
+/// renames `<dir>/snn_topology.json`.
+fn write_snn_topology_snapshot(
+    path: &std::path::Path,
+    t_ms: u64,
+    seq: u64,
+    arena: &NeuronArena,
+    slabs: &SynapseSlabAllocator,
+    region_spikes: &[u32; 8],
+    edge_spikes: &[[u32; 8]; 8],
+    lfp_bins: &[u16; 128],
+    lfp_head_bin: u64,
+) {
+    let mut counts = [[0u32; 8]; 8];
+    let mut weight_sums = [[0.0f32; 8]; 8];
+    let mut region_neurons = [0u32; 8];
+    let mut region_v_sum = [0.0f32; 8];
+
+    let limit = arena
+        .active_count()
+        .min(slabs.first_out.len())
+        .min(arena.v.len());
+    for n in 0..limit {
+        let src_r = neuron_region_index(n as u32);
+        region_neurons[src_r] += 1;
+        region_v_sum[src_r] += arena.v[n].abs();
+
+        let mut slot = slabs.first_out[n];
+        while slot != SYNAPSE_NONE {
+            let s = slot as usize;
+            if s >= slabs.capacity {
+                break;
+            }
+            if slabs.alive[s] {
+                let dst_r = neuron_region_index(slabs.targets[s]);
+                counts[src_r][dst_r] += 1;
+                weight_sums[src_r][dst_r] += slabs.weights[s];
+            }
+            slot = slabs.next_out[s];
+        }
+    }
+
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(mut f) = std::fs::File::create(&tmp) {
+        let _ = write!(
+            f,
+            "{{\"t_ms\":{},\"seq\":{},\"alive_synapses\":{},\"region_names\":[\"Duyusal\",\"Sosyal/Ekran\",\"Pacemaker\",\"Korteks/DMN\",\"Bilissel/WM\",\"BG-D2 Fren\",\"BG-D1 Eylem\",\"Norogenez\"],\"region_neurons\":[",
+            t_ms, seq, slabs.alive_count
+        );
+        for (i, c) in region_neurons.iter().enumerate() {
+            let _ = write!(f, "{}{}", if i > 0 { "," } else { "" }, c);
+        }
+        let _ = write!(f, "],\"region_activity\":[");
+        for i in 0..8 {
+            let act = if region_neurons[i] > 0 {
+                (region_v_sum[i] / region_neurons[i] as f32).clamp(0.0, 2.0)
+            } else {
+                0.0
+            };
+            let _ = write!(f, "{}{:.3}", if i > 0 { "," } else { "" }, act);
+        }
+        let _ = write!(f, "],\"counts\":[");
+        for r in 0..8 {
+            let _ = write!(f, "{}[", if r > 0 { "," } else { "" });
+            for c in 0..8 {
+                let _ = write!(f, "{}{}", if c > 0 { "," } else { "" }, counts[r][c]);
+            }
+            let _ = write!(f, "]");
+        }
+        let _ = write!(f, "],\"weights\":[");
+        for r in 0..8 {
+            let _ = write!(f, "{}[", if r > 0 { "," } else { "" });
+            for c in 0..8 {
+                let _ = write!(f, "{}{:.2}", if c > 0 { "," } else { "" }, weight_sums[r][c]);
+            }
+            let _ = write!(f, "]");
+        }
+        let _ = write!(f, "],\"region_spikes\":[");
+        for (i, s) in region_spikes.iter().enumerate() {
+            let _ = write!(f, "{}{}", if i > 0 { "," } else { "" }, s);
+        }
+        let _ = write!(f, "],\"edge_spikes\":[");
+        for r in 0..8 {
+            let _ = write!(f, "{}[", if r > 0 { "," } else { "" });
+            for c in 0..8 {
+                let _ = write!(f, "{}{}", if c > 0 { "," } else { "" }, edge_spikes[r][c]);
+            }
+            let _ = write!(f, "]");
+        }
+        // Real 128-point DFT over 10ms-binned population spike trace (fs = 100 Hz, df = 0.78125 Hz)
+        let mut x = [0.0f32; 128];
+        let mut mean_x = 0.0f32;
+        for i in 0..128 {
+            let b = lfp_head_bin.wrapping_sub(127 - i as u64);
+            let v = lfp_bins[(b & 127) as usize] as f32;
+            x[i] = v;
+            mean_x += v;
+        }
+        mean_x /= 128.0;
+        for v in &mut x {
+            *v -= mean_x;
+        }
+        let mut delta_p = 0.0f32; // 0.8..4 Hz  (k = 1..=5)
+        let mut alpha_p = 0.0f32; // 8..12 Hz   (k = 10..=15)
+        let mut sigma_p = 0.0f32; // 12..15 Hz  (k = 16..=19)
+        let mut beta_p = 0.0f32;  // 15..30 Hz  (k = 20..=38)
+        let mut gamma_p = 0.0f32; // 30..50 Hz  (k = 39..=64)
+        for k in 1..=64usize {
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            let step = std::f32::consts::TAU * (k as f32) / 128.0;
+            for (n, &val) in x.iter().enumerate() {
+                let ang = step * (n as f32);
+                re += val * ang.cos();
+                im -= val * ang.sin();
+            }
+            let mag = (re * re + im * im).sqrt() / 64.0;
+            match k {
+                1..=5 => delta_p += mag,
+                10..=15 => alpha_p += mag,
+                16..=19 => sigma_p += mag,
+                20..=38 => beta_p += mag,
+                39..=64 => gamma_p += mag,
+                _ => {}
+            }
+        }
+        let _ = write!(
+            f,
+            "],\"eeg_bands\":{{\"delta\":{:.3},\"alpha\":{:.3},\"sigma\":{:.3},\"beta\":{:.3},\"gamma\":{:.3}}},\"lfp_trace\":[",
+            delta_p, alpha_p, sigma_p, beta_p, gamma_p
+        );
+        for i in 64..128 {
+            let b = lfp_head_bin.wrapping_sub(127 - i as u64);
+            let v = lfp_bins[(b & 127) as usize];
+            let _ = write!(f, "{}{}", if i > 64 { "," } else { "" }, v);
+        }
+        let _ = writeln!(f, "]}}");
+        let _ = f.flush();
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 #[cfg(test)]

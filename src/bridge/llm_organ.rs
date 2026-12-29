@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
@@ -1101,6 +1101,12 @@ pub struct LlmWorkerHandle {
     /// u-18-chat-02: shared preemption flag. Set when a human message arrives
     /// so an in-flight endogenous session bails out at its next stage boundary.
     cancel_endogenous: Arc<AtomicBool>,
+    /// Live exact prompt token count reported by the LLM backend (or byte fallback).
+    live_prompt_tokens: Arc<AtomicUsize>,
+    /// Live count of semantic compaction records held by the organ.
+    live_compactions: Arc<AtomicUsize>,
+    context_window: usize,
+    compaction_threshold_tokens: usize,
 }
 
 impl LlmWorkerHandle {
@@ -1111,6 +1117,12 @@ impl LlmWorkerHandle {
         // and the handle so the daemon can cancel an in-flight endogenous session.
         let cancel_endogenous = Arc::new(AtomicBool::new(false));
         let cancel_for_worker = Arc::clone(&cancel_endogenous);
+        let context_window = config.context_window;
+        let compaction_threshold_tokens = config.compaction_token_threshold();
+        let live_prompt_tokens = Arc::new(AtomicUsize::new(0));
+        let live_compactions = Arc::new(AtomicUsize::new(0));
+        let tokens_for_worker = Arc::clone(&live_prompt_tokens);
+        let compactions_for_worker = Arc::clone(&live_compactions);
 
         thread::spawn(move || {
             let policy = config.tool_policy;
@@ -1145,6 +1157,7 @@ impl LlmWorkerHandle {
                                 e
                             );
                         }
+                        compactions_for_worker.store(organ.compacted_turns.len(), Ordering::Relaxed);
                         continue;
                     }
                     // Phase 16 Step 2B: cold-path sidecar save (periodic or shutdown).
@@ -1171,9 +1184,10 @@ impl LlmWorkerHandle {
                 let uptime_s = parse_t_us(&req.epistemic_packet_json)
                     .map(|t| t / 1_000_000)
                     .unwrap_or(0);
+                let local_time = format_local_wall_clock();
                 let room_context = format!(
-                    "peer_present={},room_event={},uptime_s={}",
-                    peer_present, room_event, uptime_s
+                    "peer_present={},room_event={},uptime_s={},local_time={}",
+                    peer_present, room_event, uptime_s, local_time
                 );
 
                 let cancel_ref: Option<&AtomicBool> = if req.is_human_initiated {
@@ -1196,6 +1210,8 @@ impl LlmWorkerHandle {
                     ),
                     Err(e) => LlmOutcome::ProtocolError(format!("tool broker init failed: {}", e)),
                 };
+                tokens_for_worker.store(organ.last_prompt_tokens(), Ordering::Relaxed);
+                compactions_for_worker.store(organ.compacted_turns.len(), Ordering::Relaxed);
                 if tx_resp
                     .send(LlmResponse {
                         tag_id: req.tag_id,
@@ -1210,7 +1226,35 @@ impl LlmWorkerHandle {
             }
         });
 
-        LlmWorkerHandle { tx_req, rx_resp, cancel_endogenous }
+        LlmWorkerHandle {
+            tx_req,
+            rx_resp,
+            cancel_endogenous,
+            live_prompt_tokens,
+            live_compactions,
+            context_window,
+            compaction_threshold_tokens,
+        }
+    }
+
+    #[inline]
+    pub fn last_prompt_tokens(&self) -> usize {
+        self.live_prompt_tokens.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn compaction_count(&self) -> usize {
+        self.live_compactions.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn context_window(&self) -> usize {
+        self.context_window
+    }
+
+    #[inline]
+    pub fn compaction_threshold_tokens(&self) -> usize {
+        self.compaction_threshold_tokens
     }
 
     #[inline]
@@ -2501,6 +2545,33 @@ pub fn clamp_tool_output_head_tail(raw: &str, max_bytes: usize) -> String {
 
 /// Extract prompt token count from OpenAI (`usage.prompt_tokens`) or
 /// llama.cpp (`timings.prompt_n`) response JSON.
+/// Format the host's real local wall-clock date/time (`YYYY-MM-DD HH:MM:SS TZ (Dow)`)
+/// using pure `libc::localtime_r` (zero extra crates, cold path only) so the LLM
+/// never hallucinates dates or times across reboots.
+fn format_local_wall_clock() -> String {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return "unknown".to_string();
+        }
+        const DOWS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let dow = DOWS.get(tm.tm_wday as usize).copied().unwrap_or("?");
+        let offset_h = tm.tm_gmtoff / 3600;
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC{:+03} ({})",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            offset_h,
+            dow
+        )
+    }
+}
+
 pub fn extract_prompt_tokens(resp_json: &str) -> Option<usize> {
     for key in ["prompt_tokens", "prompt_n"] {
         if let Some(v) = extract_json_f32(resp_json, key) {
