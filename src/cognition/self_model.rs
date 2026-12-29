@@ -518,4 +518,24 @@ mod tests {
         let mut short = 0usize;
         assert!(SelfModel::decode_binary(&buf[..buf.len() - 1], &mut short).is_err());
     }
+
+    #[test]
+    fn adaptive_forgetting_accelerates_on_regime_change_without_governor() {
+        let mut sm = SelfModel::default();
+        // Build strong confidence (30 verified successes -> alpha = 31, beta = 1).
+        for _ in 0..30 {
+            sm.observe_capability(0, true, 1.0, true);
+        }
+        let sum_before = sm.capabilities[0].alpha + sm.capabilities[0].beta;
+        assert!(sum_before > 30.0);
+        // Sudden regime-change failure triggers adaptive discounting (surprise > 0.9).
+        sm.observe_capability(0, false, 1.0, true);
+        let sum_after = sm.capabilities[0].alpha + sm.capabilities[0].beta;
+        assert!(
+            sum_after < sum_before,
+            "regime change must discount old Beta mass ({sum_before} -> {sum_after})"
+        );
+        assert!(sm.capabilities[0].alpha >= BETA_FLOOR);
+        assert!(sm.capabilities[0].beta >= BETA_FLOOR);
+    }
 }

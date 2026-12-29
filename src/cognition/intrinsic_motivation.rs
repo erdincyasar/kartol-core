@@ -381,48 +381,69 @@ mod tests {
             "N_SUMMON_LLM must pick a summon-group sub-action, got {chosen_summon:?}"
         );
     }
-}impl IntrinsicMotivation {
-    /// Modulate info_gain based on cognitive uncertainty from WorldModel.
-    /// 
-    /// High uncertainty (high learning phase) → boost exploration actions.
-    /// Low uncertainty (stable model) → reduce exploration bonus.
-    /// 
-    /// This implements the adaptive curiosity loop: when the world model is
-    /// uncertain, we seek more information; when confident, we exploit.
+
+    #[test]
+    fn uncertainty_modulation_boosts_exploration_and_clamps_bounds() {
+        let im = IntrinsicMotivation::default();
+        let base = ActionUtilityInputs {
+            v_goal: [0.3; N_EXTENDED_ACTIONS],
+            info_gain: [0.5, 0.6, 0.3, 0.4, 0.5, 0.2, 0.3, 0.1],
+            risk: [0.0; N_EXTENDED_ACTIONS],
+            cost: [0.0; N_EXTENDED_ACTIONS],
+        };
+        let high = im.build_inputs_with_uncertainty(&base, 0.8);
+        // Exploration channels (0, 1, 2, 4) strictly increase and stay <= 1.0.
+        for idx in [0, 1, 2, 4] {
+            assert!(high.info_gain[idx] > base.info_gain[idx]);
+            assert!(high.info_gain[idx] <= 1.0);
+        }
+        // Non-exploration channels remain unchanged.
+        for idx in [3, 5, 6, 7] {
+            assert_eq!(high.info_gain[idx], base.info_gain[idx]);
+        }
+        // Negative / NaN uncertainty must clamp safely to [0.0, 1.0].
+        let neg = im.modulate_info_gain_by_uncertainty(base.info_gain, -5.0);
+        let nan = im.modulate_info_gain_by_uncertainty(base.info_gain, f32::NAN);
+        assert_eq!(neg, base.info_gain);
+        assert_eq!(nan, base.info_gain);
+    }
+}
+
+impl IntrinsicMotivation {
+    /// Modulate `info_gain` based on cognitive uncertainty from `WorldModel`.
+    ///
+    /// High uncertainty (active learning phase) boosts exploration actions
+    /// (`Observe=0`, `Explore=1`, `Recall=2`, `SearchKnowledge=4`).
+    /// Negative or non-finite uncertainty is clamped to `0.0`.
     pub fn modulate_info_gain_by_uncertainty(
         &self,
         base_info_gain: [f32; N_EXTENDED_ACTIONS],
         wm_uncertainty: f32,
     ) -> [f32; N_EXTENDED_ACTIONS] {
-        // Exploration actions that benefit from uncertainty-driven curiosity.
-        // Indices: Observe=0, Explore=1, Recall=2, SearchKnowledge=4
-        let exploration_boost = |idx: usize| -> bool {
-            matches!(idx, 0 | 1 | 2 | 4)
+        let unc = if wm_uncertainty.is_finite() {
+            wm_uncertainty.clamp(0.0, 1.0)
+        } else {
+            0.0
         };
-
         let mut modulated = base_info_gain;
         for i in 0..N_EXTENDED_ACTIONS {
-            if exploration_boost(i) {
-                // Scale up info_gain proportionally to uncertainty.
-                // At wm_uncertainty=1.0, boost is ~2x; at 0.0, no change.
-                let boost_factor = 1.0 + wm_uncertainty;
-                modulated[i] = (base_info_gain[i] * boost_factor).min(1.0);
+            if matches!(i, 0 | 1 | 2 | 4) {
+                let boost_factor = 1.0 + unc;
+                modulated[i] = (base_info_gain[i] * boost_factor).clamp(0.0, 1.0);
             }
         }
         modulated
     }
 
-    /// Build ActionUtilityInputs with uncertainty-modulated info_gain.
-    /// 
-    /// Takes base inputs and a WorldModel uncertainty value, applies the
-    /// modulation to exploration actions, and returns the adjusted inputs.
+    /// Build `ActionUtilityInputs` with uncertainty-modulated `info_gain`.
     pub fn build_inputs_with_uncertainty(
         &self,
         base: &ActionUtilityInputs,
         wm_uncertainty: f32,
     ) -> ActionUtilityInputs {
-        let modulated_info_gain = self.modulate_info_gain_by_uncertainty(base.info_gain, wm_uncertainty);
-        
+        let modulated_info_gain =
+            self.modulate_info_gain_by_uncertainty(base.info_gain, wm_uncertainty);
+
         ActionUtilityInputs {
             v_goal: base.v_goal,
             info_gain: modulated_info_gain,

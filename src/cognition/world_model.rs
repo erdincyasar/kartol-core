@@ -369,6 +369,22 @@ impl WorldModel {
                         .clamp(-WM_TRANSITION_WEIGHT_CLAMP, WM_TRANSITION_WEIGHT_CLAMP);
                 }
             }
+            // Phase 19 Step 3: online W_o and W_a updates via eligibility traces (clipped).
+            for i in 0..WM_LATENT_DIM {
+                let gain = lr_trans * delta_z[i];
+                let wo_row = &mut self.w_o[i * WM_EVENT_DIM..(i + 1) * WM_EVENT_DIM];
+                let eo_row = &self.eligibility_w_o[i * WM_EVENT_DIM..(i + 1) * WM_EVENT_DIM];
+                for j in 0..WM_EVENT_DIM {
+                    wo_row[j] = (wo_row[j] + gain * eo_row[j])
+                        .clamp(-WM_TRANSITION_WEIGHT_CLAMP, WM_TRANSITION_WEIGHT_CLAMP);
+                }
+                let wa_row = &mut self.w_a[i * WM_ACTION_DIM..(i + 1) * WM_ACTION_DIM];
+                let ea_row = &self.eligibility_w_a[i * WM_ACTION_DIM..(i + 1) * WM_ACTION_DIM];
+                for j in 0..WM_ACTION_DIM {
+                    wa_row[j] = (wa_row[j] + gain * ea_row[j])
+                        .clamp(-WM_TRANSITION_WEIGHT_CLAMP, WM_TRANSITION_WEIGHT_CLAMP);
+                }
+            }
         }
         WorldModelError {
             mse: sq_sum / WM_EVENT_DIM as f32,
@@ -403,6 +419,8 @@ impl WorldModel {
         self.prev_z.fill(0.0);
         self.eligibility_u_z.fill(0.0);
         self.eligibility_v_z.fill(0.0);
+        self.eligibility_w_o.fill(0.0);
+        self.eligibility_w_a.fill(0.0);
         true
     }
 
@@ -441,6 +459,8 @@ impl WorldModel {
         self.prev_z.fill(0.0);
         self.eligibility_u_z.fill(0.0);
         self.eligibility_v_z.fill(0.0);
+        self.eligibility_w_o.fill(0.0);
+        self.eligibility_w_a.fill(0.0);
         true
     }
 
@@ -717,14 +737,18 @@ mod tests {
         let mut wm = WorldModel::new(0x5A3E);
         let u_before: Vec<f32> = wm.u_z.iter().copied().collect();
         let v_before: Vec<f32> = wm.v_z.iter().copied().collect();
+        let wo_before: Vec<f32> = wm.w_o.iter().copied().collect();
+        let wa_before: Vec<f32> = wm.w_a.iter().copied().collect();
 
         // lr = 0.0 must leave transition weights bit-exact unchanged.
         wm.step_and_predict(&states[0], &periodic_action(0));
         wm.observe_next_and_update(&states[1], 0.0);
         assert_eq!(wm.u_z.as_slice(), u_before.as_slice());
         assert_eq!(wm.v_z.as_slice(), v_before.as_slice());
+        assert_eq!(wm.w_o.as_slice(), wo_before.as_slice());
+        assert_eq!(wm.w_a.as_slice(), wa_before.as_slice());
 
-        // Online updates with lr > 0 must adapt both U_z and V_z within [-2, 2].
+        // Online updates with lr > 0 must adapt U_z, V_z, W_o, W_a within [-2, 2].
         for step in 0..40 {
             let k = step % 4;
             wm.step_and_predict(&states[k], &periodic_action(k));
@@ -742,14 +766,36 @@ mod tests {
             .zip(v_before.iter())
             .map(|(a, b)| (a - b).abs())
             .sum();
+        let wo_diff: f32 = wm
+            .w_o
+            .iter()
+            .zip(wo_before.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        let wa_diff: f32 = wm
+            .w_a
+            .iter()
+            .zip(wa_before.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
         assert!(u_diff > 1e-4, "U_z must adapt via eligibility traces (u_diff={u_diff})");
         assert!(v_diff > 1e-4, "V_z must adapt via eligibility traces (v_diff={v_diff})");
+        assert!(wo_diff > 1e-4, "W_o must adapt via eligibility traces (wo_diff={wo_diff})");
+        assert!(wa_diff > 1e-4, "W_a must adapt via eligibility traces (wa_diff={wa_diff})");
         assert!(wm
             .u_z
             .iter()
             .all(|&v| v.is_finite() && v.abs() <= WM_TRANSITION_WEIGHT_CLAMP));
         assert!(wm
             .v_z
+            .iter()
+            .all(|&v| v.is_finite() && v.abs() <= WM_TRANSITION_WEIGHT_CLAMP));
+        assert!(wm
+            .w_o
+            .iter()
+            .all(|&v| v.is_finite() && v.abs() <= WM_TRANSITION_WEIGHT_CLAMP));
+        assert!(wm
+            .w_a
             .iter()
             .all(|&v| v.is_finite() && v.abs() <= WM_TRANSITION_WEIGHT_CLAMP));
     }

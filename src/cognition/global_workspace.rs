@@ -420,6 +420,8 @@ pub struct GlobalWorkspaceV2 {
     pub last_broadcast_prob: f32,
     pub broadcast_count: u64,
     pub cycle_count: u64,
+    /// Consecutive cycles each slot has remained active with `salience > 0.01`.
+    pub reverberation_cycles: [u64; GW_CAPACITY],
 }
 
 impl Default for GlobalWorkspaceV2 {
@@ -435,6 +437,7 @@ impl Default for GlobalWorkspaceV2 {
             last_broadcast_prob: 0.0,
             broadcast_count: 0,
             cycle_count: 0,
+            reverberation_cycles: [0; GW_CAPACITY],
         }
     }
 }
@@ -458,6 +461,7 @@ impl GlobalWorkspaceV2 {
         for (i, slot) in self.items.iter().enumerate() {
             if !slot.active {
                 self.items[i] = item;
+                self.reverberation_cycles[i] = 0;
                 return i;
             }
         }
@@ -471,6 +475,7 @@ impl GlobalWorkspaceV2 {
             }
         }
         self.items[weakest] = item;
+        self.reverberation_cycles[weakest] = 0;
         weakest
     }
 
@@ -543,6 +548,15 @@ impl GlobalWorkspaceV2 {
         self.broadcast_count += 1;
         self.last_winner_idx = Some(best_idx);
         self.last_broadcast_prob = weights[best_idx];
+
+        // Update per-slot reverberation counters (zero-heap, real cycle counts).
+        for (i, item) in self.items.iter().enumerate() {
+            if item.active && item.salience > 0.01 {
+                self.reverberation_cycles[i] = self.reverberation_cycles[i].saturating_add(1);
+            } else {
+                self.reverberation_cycles[i] = 0;
+            }
+        }
 
         // Lateral inhibition on losers, uniform decay on all active slots.
         for (i, item) in self.items.iter_mut().enumerate() {
@@ -839,25 +853,80 @@ impl CausalImpactTracker {
         *self = Self::default();
     }
 }
+// Phase 18 Step 9 — Consciousness Metrics for GlobalWorkspaceV2.
+// Adds integration score, per-slot reverberation duration, and conscious access
+// flag to measure sustained broadcast access in the global workspace.
+
+/// Extension trait for Phase 18 Step 9 consciousness metrics.
+pub trait ConsciousnessMetrics {
+    /// Fraction of active workspace slots contributing after broadcast.
+    fn mean_integration_score(&self) -> f64;
+
+    /// Consecutive active cycles for a specific slot (`salience > 0.01`).
+    fn reverberation_duration(&self, slot_idx: usize) -> u64;
+
+    /// Conscious access flag: high salience + sustained reverberation (`> 10`).
+    fn is_conscious_access(&self, slot_idx: usize) -> bool;
+
+    /// Maximum reverberation across all active slots.
+    fn max_reverberation(&self) -> u64;
+}
+
+impl ConsciousnessMetrics for GlobalWorkspaceV2 {
+    fn mean_integration_score(&self) -> f64 {
+        // Calculate integration score: how many items contributed to broadcast?
+        if self.broadcast_count == 0 {
+            return 0.0;
+        }
+        let active_count = self.items.iter().filter(|item| item.active).count();
+        (active_count as f64) / (GW_CAPACITY as f64)
+    }
+
+    fn reverberation_duration(&self, slot_idx: usize) -> u64 {
+        if let Some(item) = self.items.get(slot_idx) {
+            if item.active && item.salience > 0.01 {
+                return self.reverberation_cycles[slot_idx];
+            }
+        }
+        0
+    }
+
+    fn is_conscious_access(&self, slot_idx: usize) -> bool {
+        if let Some(item) = self.items.get(slot_idx) {
+            let rev_dur = self.reverberation_duration(slot_idx);
+            // Thresholds: high salience + sustained reverberation
+            return item.salience > 0.3 && rev_dur > 10;
+        }
+        false
+    }
+
+    fn max_reverberation(&self) -> u64 {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.active && item.salience > 0.01)
+            .map(|(i, _)| self.reverberation_cycles[i])
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
+mod phase18_metrics_tests {
+    use super::*;
+
     #[test]
     fn causal_impact_tracker_measures_broadcast_helpfulness() {
         let mut tracker = CausalImpactTracker::new();
-
-        // Simulate: broadcast helps reduce prediction error.
-        // Pre-broadcast EMA converges to ~0.775, post-broadcast drops to 0.6.
         tracker.record_pre_broadcast(0.8);
         tracker.record_pre_broadcast(0.75);
         let impact1 = tracker.record_post_broadcast(0.6);
         assert!(impact1 > 0.0, "broadcast should have positive impact");
 
-        // Simulate: harmful broadcast in a new context (reset first).
         tracker.reset();
         tracker.record_pre_broadcast(0.5);
         let impact2 = tracker.record_post_broadcast(0.7);
         assert!(impact2 < 0.0, "harmful broadcast should have negative impact");
-
-        // Verify mean impact is reasonable.
         assert!(tracker.mean_impact() < 0.0);
     }
 
@@ -873,60 +942,41 @@ impl CausalImpactTracker {
         assert_eq!(tracker.cumulative_impact, 0.0);
     }
 
-// Phase 18 Step 9 — Consciousness Metrics for GlobalWorkspaceV2.
-// Adds integration score (Φ), reverberation duration, and conscious access flag
-// to measure "conscious access" in the global workspace: high integration +
-// long reverberation = conscious cognitive report.
+    #[test]
+    fn consciousness_metrics_track_real_per_slot_reverberation() {
+        let mut gw = GlobalWorkspaceV2::new();
+        let slot_a = gw.submit_item(WorkspaceItem {
+            active: true,
+            source: WorkspaceSource::Sensory,
+            salience: 1.5,
+            novelty: 0.4,
+            prediction_error: 0.3,
+            confidence: 0.8,
+            timestamp_us: 1,
+            features: [0.25; GW_FEATURES],
+        });
+        // Run 12 ignition cycles refreshing slot_a salience so it stays > 0.3.
+        for _ in 0..12 {
+            gw.items[slot_a].salience = 1.0;
+            assert!(gw.compete_and_broadcast(0.5).is_some());
+        }
+        assert_eq!(gw.reverberation_duration(slot_a), 12);
+        assert!(gw.is_conscious_access(slot_a));
+        assert_eq!(gw.max_reverberation(), 12);
 
-/// Extension trait for Phase 18 Step 9 consciousness metrics.
-pub trait ConsciousnessMetrics {
-    /// Mean integration score over last 100 cycles.
-    fn mean_integration_score(&self) -> f64;
-    
-    /// Reverberation duration for a specific slot (cycles since last ignition).
-    fn reverberation_duration(&self, slot_idx: usize) -> u64;
-    
-    /// Conscious access flag: high confidence + long reverberation.
-    fn is_conscious_access(&self, slot_idx: usize) -> bool;
-    
-    /// Maximum reverberation across all active slots.
-    fn max_reverberation(&self) -> u64;
-}
-
-impl ConsciousnessMetrics for GlobalWorkspaceV2 {
-    fn mean_integration_score(&self) -> f64 {
-        // Calculate integration score: how many items contributed to broadcast?
-        if self.broadcast_count == 0 {
-            return 0.0;
-        }
-        let active_count = self.items.iter().filter(|item| item.active).count();
-        (active_count as f64) / (GW_CAPACITY as f64)
-    }
-    
-    fn reverberation_duration(&self, slot_idx: usize) -> u64 {
-        if let Some(item) = self.items.get(slot_idx) {
-            if item.active && item.salience > 0.01 {
-                // Approximate: cycles since last significant activation
-                return self.cycle_count.saturating_sub(self.cycle_count / 2);
-            }
-        }
-        0
-    }
-    
-    fn is_conscious_access(&self, slot_idx: usize) -> bool {
-        if let Some(item) = self.items.get(slot_idx) {
-            let rev_dur = self.reverberation_duration(slot_idx);
-            // Thresholds: high salience + long reverberation
-            return item.salience > 0.3 && rev_dur > 10;
-        }
-        false
-    }
-    
-    fn max_reverberation(&self) -> u64 {
-        self.items.iter()
-            .filter(|item| item.active && item.salience > 0.01)
-            .map(|_| self.cycle_count.saturating_sub(self.cycle_count / 2))
-            .max()
-            .unwrap_or(0)
+        // Freshly submitted slot_b must start at 0 reverberation (not cycle_count / 2!).
+        let slot_b = gw.submit_item(WorkspaceItem {
+            active: true,
+            source: WorkspaceSource::WorldModel,
+            salience: 0.8,
+            novelty: 0.2,
+            prediction_error: 0.2,
+            confidence: 0.7,
+            timestamp_us: 2,
+            features: [0.1; GW_FEATURES],
+        });
+        assert_eq!(gw.reverberation_duration(slot_b), 0);
+        assert!(!gw.is_conscious_access(slot_b));
+        assert!(gw.mean_integration_score() > 0.0);
     }
 }
