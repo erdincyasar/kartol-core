@@ -28,7 +28,7 @@ pub use epistemic_prediction::{
 pub use global_workspace::{
     AgentCapabilityModel, GlobalWorkspaceV2, InternalStateSummary, SpikingGlobalWorkspace,
     WorkspaceBroadcast, WorkspaceChannel, WorkspaceFocus, WorkspaceItem, WorkspaceSource,
-    GW_CAPACITY, GW_FEATURES,
+    GW_CAPACITY, GW_FEATURES, CausalImpactTracker,
 };
 pub use metacognitive::{CalibrationState, MetacognitiveMonitor, CALIBRATION_BINS};
 pub use model_loader::{
