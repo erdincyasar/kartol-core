@@ -214,3 +214,13 @@ Measured on AMD Ryzen 7 7735HS (Zen 3+, AVX2, `opt-level = 3`, `lto = "thin"`, `
 - [docs/PRETRAINING_AND_KNOWLEDGE_PHASE9.md](docs/PRETRAINING_AND_KNOWLEDGE_PHASE9.md) — Phase 9 & Phase 17 pretraining & knowledge pipeline: FTS5 knowledge builder (`--hf-pilot` & 65M–100M `--profile pro-curriculum`), 0-VRAM hybrid & writable `dynamic_knowledge.db` unified search, URCHIN sequence prediction (`URCN1` 128-neuron & `URCN2` 256-neuron, `--event-stream`), Kaggle/Colab cloud runner, and `tools/eval/` (`KCC-GATE-1`)
 - [docs/PHASE18_COGNITIVE_CORE.md](docs/PHASE18_COGNITIVE_CORE.md) — Phase 18 & 18.1 maximum-capacity autonomous cognitive core (`1,048,576` bitset-accelerated synapses, `64×512D GlobalWorkspaceV2`, `512D WorldModel`, `64×64 SelfModel`, `1024D INT8 HNSW M=32` + CPU INT8 Reranker, A100 binary cross-parity, `KCC-GATE-2`, and live `endurance_72h.py`)
 - [LICENSE](LICENSE) — MIT License
+
+
+---
+
+## Phase 20: `Kartol Visual Cortex v1` & Robotic Embodiment
+
+Kartol now includes a hardware-independent biological visual perception and embodiment architecture (`docs/VISUAL_CORTEX_PHASE20.md`) while keeping `kartol-core` strictly pure Rust (`3` runtime crates, zero-heap hot loop, `0 MB` additional VRAM):
+- **Core:** `KOBS/1` binary protocol (`--vision-sock`, privacy-locked OFF by default), `REGION_VISUAL` (`384..512`), `VisualLatentPredictor` (JEPA/iSTDP), `384D INT8` multi-prototype `VisualMemoryHnsw`, and `KVIS0001` atomic sidecar checkpoint (`KRTLCHK1..6` preserved).
+- **External `kartol-vision/` Workspace:** Pure-Rust Linux V4L2 (`YUYV`/`NV12`), Dorsal Time-Surface & V2 Proto-Objects, 4-stage 3D VIO parallax separation, selective Foveal encoder (`DINOv2 ViT-S/14` Linear-INT8 / `RepViT-M1.0`), Apache-2.0/MIT Expert Gateway + `Swap: 0B` `MemoryGuard`, Android SD845 adapter, and ESP32-S3 450 ms watchdog spinal cord.
+- **Acceptance Gate:** `python3 tools/eval/kcc_gate_3_vision.py --mock` (`12/12 PASS`).

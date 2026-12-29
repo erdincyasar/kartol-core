@@ -58,3 +58,12 @@ For performance-sensitive changes in `arena`, `neuron`, or `runtime`, also run:
 ```bash
 cargo bench --bench core_bench
 ```
+
+
+---
+
+## Phase 20 — `Kartol Visual Cortex v1` (`u-20-1-a` → `u-20-5-c`)
+
+- **Core (`kartol-core`, 3 crates preserved):** `KOBS/1` binary protocol (`src/sensory/vision_protocol.rs`), zero-heap `VisionTransducer`, `REGION_VISUAL = 4` (`384..512`), `WorkspaceChannel::VisualPerception = 4`, `VisualEventEncoder`, `VisualLatentPredictor` (JEPA/iSTDP), `384D INT8` multi-prototype `VisualMemoryHnsw`, and `KVIS0001` atomic sidecar checkpoint (`KRTLCHK1..6` intact).
+- **External Workspace (`../kartol-vision/`):** `vision-contract`, `vision-linux` (V4L2 `NV12`/`YUYV`, 4-slot YUV Ring Buffer, Laplacian sharpness), `vision-dorsal` (log-luma time-surface + V2 border-ownership proto-objects), `vision-vio` (4-stage parallax/dynamic separation + `MetricDepthAligner`), `vision-runtime` (ViT Linear-INT8 gate, PC AVX2 0-VRAM, SD845 MNN/NCNN FFI), `vision-foveal`, `vision-expert` (IOR cooldown + `Swap: 0B` `MemoryGuard`), `vision-android` (`ThermalGuard` + Tethered↔Standalone failover), and `vision-body-esp32` (20-B CRC16 + 450 ms watchdog + ToF with `GRASP_APPROACH`).
+- **Verification:** `tests/phase20_dorsal.rs`, `tests/phase20_visual_cortex.rs`, and `tools/eval/kcc_gate_3_vision.py` (`12/12` checks PASS, `0 MB VRAM`). See `docs/VISUAL_CORTEX_PHASE20.md`.

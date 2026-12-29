@@ -19,6 +19,7 @@ import endurance_72h  # noqa: E402
 import forecast_ledger  # noqa: E402
 import kcc_gate_1  # noqa: E402
 import kcc_gate_2  # noqa: E402
+import kcc_gate_3_vision  # noqa: E402
 
 
 class TestForecastLedger(unittest.TestCase):
@@ -261,6 +262,44 @@ class TestEndurance72h(unittest.TestCase):
             self.assertTrue(p3["checkpoint_continuity_ok"])
             self.assertEqual(p3["checkpoint_magic"], "KRTLCHK6")
             self.assertEqual(p3["delayed_credited_before_window"], 0)
+
+
+class TestKccGate3Vision(unittest.TestCase):
+    def test_kcc_gate_3_mock_passes_all_12_thresholds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary_path = os.path.join(tmp, "gate3_summary.json")
+            rc = kcc_gate_3_vision.main(["--mock", "--out-summary", summary_path])
+            self.assertEqual(rc, 0)
+            with open(summary_path, "r", encoding="utf-8") as handle:
+                report = json.load(handle)
+            self.assertTrue(report["gate_passed"])
+            self.assertEqual(report["total_checks"], 12)
+            self.assertEqual(report["passed_checks"], 12)
+
+    def test_kcc_gate_3_fails_on_vram_license_or_parallax_violation(self):
+        base = {
+            "exp1_to_10_detector_off_pass_count": 10,
+            "illumination_false_alarm_pct": 0.0,
+            "parallax_static_false_positive_pct": 0.0,
+            "unlabeled_object_recall_at_1": 1.0,
+            "dorsal_frame_p99_ms": 2.4,
+            "kobs_decode_p99_us": 1.8,
+            "snn_tick_p99_ms": 4.1,
+            "vision_daemon_rss_mb": 42.0,
+            "kartol_vram_mb": 0.0,
+            "krtlchk6_and_kvis0001_roundtrip_ok": True,
+            "esp32_watchdog_stop_ms": 450.0,
+            "gpl_agpl_license_violations": 0,
+        }
+        for key, bad_val in [
+            ("kartol_vram_mb", 64.0),
+            ("gpl_agpl_license_violations", 1),
+            ("parallax_static_false_positive_pct", 8.5),
+        ]:
+            mut = dict(base)
+            mut[key] = bad_val
+            rep = kcc_gate_3_vision.evaluate_gate_3(mut)
+            self.assertFalse(rep["gate_passed"], f"expected FAIL for {key}={bad_val}")
 
 
 if __name__ == "__main__":

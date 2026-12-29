@@ -86,3 +86,10 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
 
 - **`vision-android` & `native/android-ndk/camera_bridge.cpp`:** CameraX `YUV_420_888` `planes[0]` Y-plane extraction respecting `rowStride`/`pixelStride`, `ThermalGuard` (`> 43°C` step-down, `> 47°C` critical pause, `<= 25%` GPU duty), and 3-second Tethered↔Standalone failover (`ModeSwitcher`) using the exact same `kartol-core` binary.
 - **`vision-body-esp32`:** Fixed 20-byte CRC16 motor/servo frame, deterministic `450 ms` watchdog emergency stop, cliff ToF halt, and front `VL53L0X` ToF safety (`< 150 mm` normal, `< 60 mm` at `<= 0.15` speed in `GRASP_APPROACH`).
+
+---
+
+## 10. `KCC-GATE-3` Visual Cortex Acceptance Suite — Step 20-5C
+
+- **Integration Suite (`tests/phase20_visual_cortex.rs`):** Verifies detector-off Experiments 1–10, `KOBS/1` roundtrip, `REGION_VISUAL` disjoint neuron band, next-day unlabeled object recall (`Recall@1 = 1.0 >= 0.90`) across `KVIS0001` cold restart, latent predictor adaptation & surprise spike, and `provenance_expert` wireheading resistance.
+- **Automated Gate (`tools/eval/kcc_gate_3_vision.py`):** 12 mandatory zero-tolerance checks (`12/12 PASS`, exit `0`, `0 MB VRAM`, `0` GPL/AGPL license violations).
