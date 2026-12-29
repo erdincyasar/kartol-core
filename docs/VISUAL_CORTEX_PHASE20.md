@@ -37,3 +37,11 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
 
 - **Zero-FFmpeg / Zero-OpenCV Linux V4L2 (`vision-linux/src/capture_v4l2.rs`):** Negotiates `NV12` first, falling back cleanly to native `YUYV` (`640×480` on `ACER HD User Facing`), using `V4L2_MEMORY_MMAP` (`4` buffers) and exponential backoff on `EBUSY`.
 - **Zero-RGB Hot Path (`vision-linux/src/yuv_ring.rs`):** Pre-allocated 4-slot YUV Ring Buffer (`~2.5 MiB`) extracts `160×120` 8-bit luma directly via stride reads and computes integer Laplacian variance (`sharpness.rs`). YUV→RGB conversion happens only on demand for the sharpest ROI crop within `max_age_ns`.
+
+---
+
+## 4. Biological Dorsal Fast Path (`vision-dorsal`) — Step 20-2B
+
+- **Log-Luminance Exponential Time-Surface (`time_surface.rs`):** Pre-allocated `[f32; 256]` log LUT, CPC+SNN adaptive low-light threshold (`global_luma_mean < 45`), global mean-log-delta cancellation (suppresses illumination steps in Experiment 6), and `τ = 60 ms` ON/OFF time-surface pooled into 8×8 cells.
+- **V2 Border-Ownership Proto-Object Grouper (`proto_object.rs`):** Weber-contrast normalized 4-orientation edge energy with slow stationary background EMA (`α = 0.001`), keeping stationary objects visible without any detector (Experiment 8).
+- **Detector-Off Verification (`tests/phase20_dorsal.rs` & `vision-dorsal`):** Experiments 1, 2, 6, 8, and 10 verified end-to-end with zero detector/VLM.
