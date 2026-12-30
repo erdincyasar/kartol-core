@@ -1607,8 +1607,8 @@ fn main() -> io::Result<()> {
     let mut last_report_us = t_offset_us;
 
     let mut window_spikes = 0u64;
-    let mut region_spike_counts = [0u32; 8];
-    let mut edge_spike_counts = [[0u32; 8]; 8];
+    let mut region_spike_counts = [0u32; 9];
+    let mut edge_spike_counts = [[0u32; 9]; 9];
     let mut topology_seq = 0u64;
     // Real 10ms-binned population spike histogram (128 bins = 1.28s window, 100 Hz sampling,
     // Nyquist = 50 Hz) for exact zero-heap EEG band power DFT (Delta/Alpha/Sigma/Beta/Gamma).
@@ -3498,8 +3498,8 @@ fn main() -> io::Result<()> {
             }
 
             window_spikes = 0;
-            region_spike_counts = [0u32; 8];
-            edge_spike_counts = [[0u32; 8]; 8];
+            region_spike_counts = [0u32; 9];
+            edge_spike_counts = [[0u32; 9]; 9];
             last_report_us = now_us;
             next_report_us = now_us + report_us;
         }
@@ -3654,7 +3654,8 @@ pub(crate) fn verdict_has_independent_evidence(v: &LlmVerdict) -> bool {
     v.tool_calls_made > 0 && !v.evidence_summary.trim().is_empty()
 }
 
-/// Map a neuron ID to one of the 8 functional anatomical regions of KARTOL-CC.
+/// Map a neuron ID to one of the 9 functional anatomical regions of KARTOL-CC
+/// (including Phase 20 `REGION_VISUAL` V1/V2 at `384..=511`).
 #[inline]
 fn neuron_region_index(id: u32) -> usize {
     match id {
@@ -3665,11 +3666,12 @@ fn neuron_region_index(id: u32) -> usize {
         256..=319 => 4, // Bilissel / WorldModel & SelfModel
         320..=351 => 5, // Bazal Gangliyon D2 (Fren / No-Go)
         352..=383 => 6, // Bazal Gangliyon D1 (Eylem / Go)
-        _ => 7,         // Norogenez (Yeni dogan noronlar)
+        384..=511 => 7, // Görsel Korteks (V1/V2 — REGION_VISUAL)
+        _ => 8,         // Norogenez (512+ Yeni dogan noronlar)
     }
 }
 
-/// Cold-path (1 Hz) zero-heap 8x8 real connectome snapshot for external
+/// Cold-path (1 Hz) zero-heap 9x9 real connectome snapshot for external
 /// visualizers (`kartol-studio`). Walks intrusive `first_out/next_out` chains
 /// over active neurons only (never scans the 1M-slot slab) and atomically
 /// renames `<dir>/snn_topology.json`.
@@ -3679,15 +3681,15 @@ fn write_snn_topology_snapshot(
     seq: u64,
     arena: &NeuronArena,
     slabs: &SynapseSlabAllocator,
-    region_spikes: &[u32; 8],
-    edge_spikes: &[[u32; 8]; 8],
+    region_spikes: &[u32; 9],
+    edge_spikes: &[[u32; 9]; 9],
     lfp_bins: &[u16; 128],
     lfp_head_bin: u64,
 ) {
-    let mut counts = [[0u32; 8]; 8];
-    let mut weight_sums = [[0.0f32; 8]; 8];
-    let mut region_neurons = [0u32; 8];
-    let mut region_v_sum = [0.0f32; 8];
+    let mut counts = [[0u32; 9]; 9];
+    let mut weight_sums = [[0.0f32; 9]; 9];
+    let mut region_neurons = [0u32; 9];
+    let mut region_v_sum = [0.0f32; 9];
 
     let limit = arena
         .active_count()
@@ -3717,14 +3719,14 @@ fn write_snn_topology_snapshot(
     if let Ok(mut f) = std::fs::File::create(&tmp) {
         let _ = write!(
             f,
-            "{{\"t_ms\":{},\"seq\":{},\"alive_synapses\":{},\"region_names\":[\"Duyusal\",\"Sosyal/Ekran\",\"Pacemaker\",\"Korteks/DMN\",\"Bilissel/WM\",\"BG-D2 Fren\",\"BG-D1 Eylem\",\"Norogenez\"],\"region_neurons\":[",
+            "{{\"t_ms\":{},\"seq\":{},\"alive_synapses\":{},\"region_names\":[\"Duyusal\",\"Sosyal/Ekran\",\"Pacemaker\",\"Korteks/DMN\",\"Bilissel/WM\",\"BG-D2 Fren\",\"BG-D1 Eylem\",\"Gorsel/V1-V2\",\"Norogenez\"],\"region_neurons\":[",
             t_ms, seq, slabs.alive_count
         );
         for (i, c) in region_neurons.iter().enumerate() {
             let _ = write!(f, "{}{}", if i > 0 { "," } else { "" }, c);
         }
         let _ = write!(f, "],\"region_activity\":[");
-        for i in 0..8 {
+        for i in 0..9 {
             let act = if region_neurons[i] > 0 {
                 (region_v_sum[i] / region_neurons[i] as f32).clamp(0.0, 2.0)
             } else {
@@ -3733,17 +3735,17 @@ fn write_snn_topology_snapshot(
             let _ = write!(f, "{}{:.3}", if i > 0 { "," } else { "" }, act);
         }
         let _ = write!(f, "],\"counts\":[");
-        for r in 0..8 {
+        for r in 0..9 {
             let _ = write!(f, "{}[", if r > 0 { "," } else { "" });
-            for c in 0..8 {
+            for c in 0..9 {
                 let _ = write!(f, "{}{}", if c > 0 { "," } else { "" }, counts[r][c]);
             }
             let _ = write!(f, "]");
         }
         let _ = write!(f, "],\"weights\":[");
-        for r in 0..8 {
+        for r in 0..9 {
             let _ = write!(f, "{}[", if r > 0 { "," } else { "" });
-            for c in 0..8 {
+            for c in 0..9 {
                 let _ = write!(f, "{}{:.2}", if c > 0 { "," } else { "" }, weight_sums[r][c]);
             }
             let _ = write!(f, "]");
@@ -3753,9 +3755,9 @@ fn write_snn_topology_snapshot(
             let _ = write!(f, "{}{}", if i > 0 { "," } else { "" }, s);
         }
         let _ = write!(f, "],\"edge_spikes\":[");
-        for r in 0..8 {
+        for r in 0..9 {
             let _ = write!(f, "{}[", if r > 0 { "," } else { "" });
-            for c in 0..8 {
+            for c in 0..9 {
                 let _ = write!(f, "{}{}", if c > 0 { "," } else { "" }, edge_spikes[r][c]);
             }
             let _ = write!(f, "]");
