@@ -2082,12 +2082,14 @@ fn main() -> io::Result<()> {
                                 .split(',')
                                 .filter(|tok| tok.trim() == "insan")
                                 .count() as u8;
-                            visual_identity_binder.observe_cooccurrence(
-                                vis_last_object_id,
-                                &visual_peer_name,
-                                human_count.max(1),
-                                now_us,
-                            );
+                            vis_last_object_id = visual_identity_binder
+                                .observe_cooccurrence_with_memory(
+                                    vis_last_object_id,
+                                    &visual_peer_name,
+                                    human_count.max(1),
+                                    now_us,
+                                    &mut visual_memory,
+                                );
                         }
                         bus.dopamine = (bus.dopamine + 0.25).min(1.0);
                         if let Some((tid, _)) = pending_vocal_tag.take() {

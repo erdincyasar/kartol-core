@@ -9,8 +9,8 @@
 use crate::cognition::visual_latent::VISUAL_EMB_DIM;
 
 pub const MAX_VIEW_PROTOTYPES: usize = 4;
-pub const DEFAULT_RECALL_THRESHOLD: f32 = 0.82;
-pub const DEFAULT_NEW_VIEW_THRESHOLD: f32 = 0.93;
+pub const DEFAULT_RECALL_THRESHOLD: f32 = 0.75;
+pub const DEFAULT_NEW_VIEW_THRESHOLD: f32 = 0.90;
 
 /// One 384-D embedding quantized to signed INT8 with per-vector scale (exact `i32` dot).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -276,6 +276,53 @@ impl VisualMemoryHnsw {
         self.records.iter().find(|r| r.object_id == object_id)
     }
 
+    /// Best cross-prototype cosine similarity between two stored `ProtoObjectId` records.
+    pub fn record_similarity(&self, a_id: u64, b_id: u64) -> Option<f32> {
+        let a = self.get(a_id)?;
+        let b = self.get(b_id)?;
+        let na = usize::from(a.proto_count).min(MAX_VIEW_PROTOTYPES);
+        let nb = usize::from(b.proto_count).min(MAX_VIEW_PROTOTYPES);
+        let mut best = -1.0f32;
+        for pa in &a.prototypes[..na] {
+            for pb in &b.prototypes[..nb] {
+                let c = pa.cosine_approx(pb);
+                if c > best {
+                    best = c;
+                }
+            }
+        }
+        Some(best)
+    }
+
+    /// Merge `source_id`'s primary view prototype into `target_id` (deduplicating split views
+    /// of the same person/object) and remove `source_id`. Returns `true` if merged.
+    pub fn merge_records(&mut self, target_id: u64, source_id: u64) -> bool {
+        if target_id == source_id {
+            return false;
+        }
+        let Some(src_pos) = self.records.iter().position(|r| r.object_id == source_id) else {
+            return false;
+        };
+        let src = self.records[src_pos];
+        let Some(dst) = self.records.iter_mut().find(|r| r.object_id == target_id) else {
+            return false;
+        };
+        if src.proto_count > 0 {
+            let slot = if usize::from(dst.proto_count) < MAX_VIEW_PROTOTYPES {
+                let s = usize::from(dst.proto_count);
+                dst.proto_count += 1;
+                s
+            } else {
+                MAX_VIEW_PROTOTYPES - 1
+            };
+            dst.prototypes[slot] = src.prototypes[0];
+        }
+        dst.observation_count = dst.observation_count.saturating_add(src.observation_count);
+        dst.last_seen_ns = dst.last_seen_ns.max(src.last_seen_ns);
+        self.records.remove(src_pos);
+        true
+    }
+
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -310,6 +357,53 @@ pub struct CrossModalIdentityBinder {
 impl CrossModalIdentityBinder {
     pub const ESTABLISHED_WEIGHT: f32 = 0.65;
     pub const ESTABLISHED_MIN_COUNT: u32 = 3;
+
+    /// Observe natural co-occurrence between a currently visible visual `object_id`
+    /// and an active social peer (`peer_name`), deduplicating split views of the same peer
+    /// when visual similarity confirms it is a viewpoint/lighting shift (`sim >= 0.55`).
+    pub fn observe_cooccurrence_with_memory(
+        &mut self,
+        object_id: u64,
+        peer_name: &str,
+        person_count: u8,
+        now_us: u64,
+        memory: &mut VisualMemoryHnsw,
+    ) -> u64 {
+        if object_id == 0 || person_count != 1 || peer_name.trim().is_empty() {
+            return object_id;
+        }
+        // Check if this peer already has a canonical visual object_id that is visually compatible.
+        let canonical = self
+            .links
+            .iter()
+            .filter(|l| l.peer_name == peer_name)
+            .max_by(|a, b| {
+                a.co_count
+                    .cmp(&b.co_count)
+                    .then_with(|| a.weight.total_cmp(&b.weight))
+            })
+            .map(|l| l.object_id);
+
+        let target_oid = if let Some(canon_id) = canonical {
+            if canon_id != object_id {
+                let sim = memory.record_similarity(canon_id, object_id).unwrap_or(0.0);
+                if sim >= 0.55 && memory.merge_records(canon_id, object_id) {
+                    self.links
+                        .retain(|l| !(l.object_id == object_id && l.peer_name == peer_name));
+                    canon_id
+                } else {
+                    object_id
+                }
+            } else {
+                object_id
+            }
+        } else {
+            object_id
+        };
+
+        self.observe_cooccurrence(target_oid, peer_name, person_count, now_us);
+        target_oid
+    }
 
     /// Observe natural co-occurrence between a currently visible visual `object_id`
     /// and an active social peer (`peer_name`). Only strengthens when `person_count == 1`
@@ -499,5 +593,37 @@ mod tests {
 
         // Unseen person #2 remains unidentified (never confused with Erdinç).
         assert!(binder.resolve(2).is_none());
+    }
+
+    #[test]
+    fn cross_modal_hebbian_deduplicates_split_views_of_same_peer() {
+        let mut mem = VisualMemoryHnsw::new(100);
+        let mut binder = CrossModalIdentityBinder::default();
+        let v1 = unit_vec(70);
+        // Moderately shifted view (~0.68 cosine: below 0.75 recall_threshold, above 0.55 merge gate)
+        let v2 = blend_unit(&v1, &unit_vec(72), 0.52);
+
+        let oid1 = match mem.recall_or_register(&v1, [0.0, 0.0, 1.0], 1_000) {
+            RecallOutcome::Novel { object_id } => object_id,
+            _ => panic!("expected Novel"),
+        };
+        let oid2 = match mem.recall_or_register(&v2, [0.0, 0.0, 1.0], 2_000) {
+            RecallOutcome::Novel { object_id } => object_id,
+            _ => panic!("expected Novel split view"),
+        };
+        assert_ne!(oid1, oid2);
+
+        assert_eq!(
+            binder.observe_cooccurrence_with_memory(oid1, "Erdinç", 1, 10_000, &mut mem),
+            oid1
+        );
+        // Second turn sees split view oid2 -> merges into canonical oid1 instead of creating duplicate!
+        assert_eq!(
+            binder.observe_cooccurrence_with_memory(oid2, "Erdinç", 1, 20_000, &mut mem),
+            oid1
+        );
+        assert_eq!(binder.links.len(), 1);
+        assert_eq!(mem.get(oid1).unwrap().proto_count, 2);
+        assert!(mem.get(oid2).is_none());
     }
 }
