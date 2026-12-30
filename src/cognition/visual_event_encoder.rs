@@ -205,6 +205,13 @@ impl VisualEventEncoder {
                 peak_idx = i;
             }
         }
+        // Require genuine dorsal change/motion in the 8x8 time-surface (`peak_val >= 90`)
+        // so static objects with high V2 proto_confidence (Exp 8) stay visible in WorldModel
+        // WITHOUT continuously triggering heavy experts on an unchanging scene.
+        if peak_val < 90 {
+            self.sustained_high_frames = 0;
+            return None;
+        }
         // If this spatial cell is still habituated (IOR active), do not re-spam the same static spot.
         if self.ior_cooldown[peak_idx] > 0 {
             self.sustained_high_frames = 0;
@@ -251,7 +258,7 @@ impl VisualEventEncoder {
         }
     }
 
-    /// Commit 8x8 Inhibition-of-Return (~4 s at 15 FPS) on the attended ROI and its
+    /// Commit 8x8 Inhibition-of-Return (~10 s at 15 FPS) on the attended ROI and its
     /// immediate neighbors ONLY after an `AttentionRequest` was actually admitted and sent.
     pub fn commit_attention_ior(&mut self, roi_norm: [u16; 4]) {
         let cx = ((u32::from(roi_norm[0]) + u32::from(roi_norm[2]) / 2) * 8 / 65536).min(7) as i32;
@@ -262,7 +269,7 @@ impl VisualEventEncoder {
                 let ny = cy + dy;
                 if (0..8).contains(&nx) && (0..8).contains(&ny) {
                     let idx = (ny as usize) * 8 + (nx as usize);
-                    self.ior_cooldown[idx] = self.ior_cooldown[idx].max(60);
+                    self.ior_cooldown[idx] = self.ior_cooldown[idx].max(150);
                 }
             }
         }

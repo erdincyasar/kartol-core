@@ -1971,9 +1971,9 @@ fn main() -> io::Result<()> {
                 vis_last_latent_err = verr.e_latent;
                 let _ = visual_latent.predict(&z_f32, &[0.0f32; VISUAL_ACTION_DIM]);
 
-                // Two-stage cognitive feedback: elevated latent prediction error or a novel
-                // unlabeled object escalates to semantic/face expert (gated by HardwareGovernor).
-                if is_novel || verr.e_latent >= 0.35 {
+                // Two-stage cognitive feedback: escalate to semantic/face expert ONLY on genuinely
+                // novel unlabeled objects or strong latent surprise (`e_latent >= 0.45`).
+                if is_novel || verr.e_latent >= 0.45 {
                     workspace.submit(
                         WorkspaceChannel::VisualPerception,
                         (0.45 + verr.e_latent).min(2.0),
