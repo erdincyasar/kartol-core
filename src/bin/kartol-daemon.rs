@@ -74,6 +74,7 @@ use kartol_core::sensory::vision_protocol::{
 use kartol_core::sensory::{
     GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver, VisionTransducer,
 };
+use kartol_core::cognition::visual_event_encoder::clear_inflight_if_matched;
 use kartol_core::cognition::visual_memory::CrossModalIdentityBinder;
 use kartol_core::cognition::{
     ensure_visual_neuron_band, QuantizedVec384, RecallOutcome, VisualEventEncoder,
@@ -1942,13 +1943,9 @@ fn main() -> io::Result<()> {
             if let Some((_hdr, fov)) = vbatch.foveal {
                 vis_foveal_frames = vis_foveal_frames.saturating_add(1);
                 vis_last_foveal_us = now_us;
-                // Strict request_id correlation: stale response from an earlier timed-out request
+                // Strict request_id correlation: stale or uncorrelated (0) responses
                 // MUST NOT clear a newer active inflight request.
-                if let Some((active_rid, _)) = vis_inflight_req {
-                    if fov.request_id == active_rid || fov.request_id == 0 {
-                        vis_inflight_req = None;
-                    }
-                }
+                clear_inflight_if_matched(&mut vis_inflight_req, fov.request_id);
                 let qv = QuantizedVec384::from_raw_q8(fov.embedding_q8, fov.embedding_scale);
                 let is_novel = match visual_memory.recall_or_register_q8(
                     qv,
@@ -2016,11 +2013,7 @@ fn main() -> io::Result<()> {
                 }
             }
             if let Some((_hdr, lbl)) = vbatch.expert_label {
-                if let Some((active_rid, _)) = vis_inflight_req {
-                    if lbl.request_id == active_rid || lbl.request_id == 0 {
-                        vis_inflight_req = None;
-                    }
-                }
+                clear_inflight_if_matched(&mut vis_inflight_req, lbl.request_id);
                 // Wireheading lock: expert labels attach provenance_expert=true metadata ONLY,
                 // never mutating SelfModel confidence or granting self-reward.
                 let n = usize::from(lbl.label_len).min(32);

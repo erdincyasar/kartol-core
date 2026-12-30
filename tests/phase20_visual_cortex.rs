@@ -239,10 +239,15 @@ fn phase20_bidirectional_unix_ipc_two_phase_ior_and_request_id_correlation() {
         _ => panic!("expected AttentionRequest"),
     }
 
-    // 4) Bug B fix — stale response correlation:
+    // 4) Strict request_id correlation using the real shared daemon handler (`clear_inflight_if_matched`):
     //    Suppose req 12 timed out and req 13 is now active inflight.
-    //    A delayed FovealEmbedding for request_id=12 MUST NOT clear active inflight=13!
-    let mut active_inflight: Option<u32> = Some(13);
+    //    Stale (#12) and uncorrelated legacy (#0) Foveal & ExpertLabel responses MUST NOT clear #13!
+    use kartol_core::cognition::visual_event_encoder::clear_inflight_if_matched;
+    use kartol_core::sensory::vision_protocol::{encode_expert_label, ExpertLabelPayload};
+
+    let mut active_inflight: Option<(u32, u64)> = Some((13, 2_500_000));
+
+    // Stale Foveal #12
     let stale_fov = FovealEmbeddingPayload {
         frame_id: 3,
         request_id: 12,
@@ -251,29 +256,67 @@ fn phase20_bidirectional_unix_ipc_two_phase_ior_and_request_id_correlation() {
     let n_stale = encode_foveal(&mut wire, 0, 50, 2_000_000, &stale_fov).unwrap();
     vis_sock.send_to(&wire[..n_stale], &core_sock_path).unwrap();
     let (_, got_stale) = vt.poll_latest().foveal.expect("stale foveal arrived");
-    assert_eq!(got_stale.request_id, 12);
-    if let Some(active) = active_inflight {
-        if got_stale.request_id == active {
-            active_inflight = None;
-        }
-    }
-    assert_eq!(active_inflight, Some(13), "stale response #12 must NOT clear inflight #13");
+    assert!(!clear_inflight_if_matched(&mut active_inflight, got_stale.request_id));
+    assert_eq!(active_inflight, Some((13, 2_500_000)));
 
-    // Matching response #13 clears inflight cleanly.
-    let fresh_fov = FovealEmbeddingPayload {
-        frame_id: 11,
-        request_id: 13,
+    // Uncorrelated legacy Foveal #0 must NOT clear #13
+    let legacy_fov = FovealEmbeddingPayload {
+        frame_id: 4,
+        request_id: 0,
         ..FovealEmbeddingPayload::default()
     };
-    let n_fresh = encode_foveal(&mut wire, 0, 51, 3_000_000, &fresh_fov).unwrap();
+    let n_leg = encode_foveal(&mut wire, 0, 51, 2_100_000, &legacy_fov).unwrap();
+    vis_sock.send_to(&wire[..n_leg], &core_sock_path).unwrap();
+    let (_, got_leg) = vt.poll_latest().foveal.expect("legacy foveal arrived");
+    assert!(!clear_inflight_if_matched(&mut active_inflight, got_leg.request_id));
+    assert_eq!(active_inflight, Some((13, 2_500_000)));
+
+    // Stale ExpertLabel #12 and legacy ExpertLabel #0 must NOT clear #13
+    for (seq, rid) in [(52u64, 12u32), (53u64, 0u32)] {
+        let lbl = ExpertLabelPayload {
+            object_id: 1,
+            frame_id: 5,
+            confidence_q8: 200,
+            provenance_expert: true,
+            label_len: 3,
+            label_utf8: *b"cup\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            request_id: rid,
+        };
+        let nl = encode_expert_label(&mut wire, 0, seq, 2_200_000, &lbl).unwrap();
+        vis_sock.send_to(&wire[..nl], &core_sock_path).unwrap();
+        let (_, got_lbl) = vt.poll_latest().expert_label.expect("expert label arrived");
+        assert!(!clear_inflight_if_matched(&mut active_inflight, got_lbl.request_id));
+        assert_eq!(active_inflight, Some((13, 2_500_000)));
+    }
+
+    // Matching ExpertLabel #13 clears inflight cleanly.
+    let fresh_lbl = ExpertLabelPayload {
+        object_id: 1,
+        frame_id: 11,
+        confidence_q8: 230,
+        provenance_expert: true,
+        label_len: 3,
+        label_utf8: *b"cup\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        request_id: 13,
+    };
+    let n_fresh_lbl = encode_expert_label(&mut wire, 0, 54, 3_000_000, &fresh_lbl).unwrap();
+    vis_sock.send_to(&wire[..n_fresh_lbl], &core_sock_path).unwrap();
+    let (_, got_fresh_lbl) = vt.poll_latest().expert_label.expect("fresh expert label arrived");
+    assert!(clear_inflight_if_matched(&mut active_inflight, got_fresh_lbl.request_id));
+    assert_eq!(active_inflight, None);
+
+    // Matching Foveal #14 also clears inflight cleanly.
+    active_inflight = Some((14, 3_100_000));
+    let fresh_fov = FovealEmbeddingPayload {
+        frame_id: 12,
+        request_id: 14,
+        ..FovealEmbeddingPayload::default()
+    };
+    let n_fresh = encode_foveal(&mut wire, 0, 55, 3_200_000, &fresh_fov).unwrap();
     vis_sock.send_to(&wire[..n_fresh], &core_sock_path).unwrap();
     let (_, got_fresh) = vt.poll_latest().foveal.expect("fresh foveal arrived");
-    if let Some(active) = active_inflight {
-        if got_fresh.request_id == active {
-            active_inflight = None;
-        }
-    }
-    assert_eq!(active_inflight, None, "matching response #13 must clear inflight");
+    assert!(clear_inflight_if_matched(&mut active_inflight, got_fresh.request_id));
+    assert_eq!(active_inflight, None);
 
     drop(vt);
     let _ = std::fs::remove_file(&core_sock_path);

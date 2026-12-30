@@ -269,6 +269,23 @@ impl VisualEventEncoder {
     }
 }
 
+/// Strictly clear an active inflight `AttentionRequest` ONLY when `resp_request_id`
+/// is non-zero and matches the active `request_id` exactly. Uncorrelated legacy (`0`)
+/// or stale delayed responses never clear a newer inflight request.
+#[inline]
+pub fn clear_inflight_if_matched(
+    inflight: &mut Option<(u32, u64)>,
+    resp_request_id: u32,
+) -> bool {
+    if let Some((active_rid, _)) = *inflight {
+        if resp_request_id != 0 && resp_request_id == active_rid {
+            *inflight = None;
+            return true;
+        }
+    }
+    false
+}
+
 /// Ensure the `384..512` `REGION_VISUAL` neuron band exists in `arena` and has
 /// deterministic sparse projections into `REGION_ASSOCIATIVE` (`80..320`).
 /// Safe to call both on fresh startup and after loading a legacy 384-neuron `KRTLCHK6`.
