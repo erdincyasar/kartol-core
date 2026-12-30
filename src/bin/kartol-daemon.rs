@@ -1449,7 +1449,8 @@ fn main() -> io::Result<()> {
     let mut vis_last_latent_err: f32 = 0.0;
     let mut vis_last_expert_label = String::new();
     let mut vis_next_req_id: u32 = 1;
-    let mut vis_inflight_req_us: Option<u64> = None;
+    // Active inflight attention request `(request_id, sent_us)` — cleared ONLY by a matching response or timeout.
+    let mut vis_inflight_req: Option<(u32, u64)> = None;
     let mut vis_bootstrap_sent: bool = false;
     let mut vis_deferred_req: Option<(AttentionPriorityClass, AttentionRequestPayload, u64)> = None;
     let vis_critical_urgency_thr: u8 = std::env::var("KARTOL_VIS_CRITICAL_URGENCY")
@@ -1836,16 +1837,16 @@ fn main() -> io::Result<()> {
         // Phase 20 Step 1B + Event-Triggered Arbitration: zero-heap latest-frame-wins KOBS/1 poll.
         if let Some(ref mut vt) = vision_transducer {
             // Expire timed-out inflight attention request (1.5 s) so a dropped datagram never stalls attention.
-            if let Some(ts) = vis_inflight_req_us {
+            if let Some((_rid, ts)) = vis_inflight_req {
                 if now_us.saturating_sub(ts) > 1_500_000 {
-                    vis_inflight_req_us = None;
+                    vis_inflight_req = None;
                 }
             }
             // Dispatch any deferred attention request once LLM finishes (if still fresh <= 2.5 s).
             if !llm_busy {
                 if let Some((prio, mut req, created_us)) = vis_deferred_req.take() {
                     if now_us.saturating_sub(created_us) <= 2_500_000 {
-                        let inflight = u8::from(vis_inflight_req_us.is_some());
+                        let inflight = u8::from(vis_inflight_req.is_some());
                         if governor.evaluate_expert_budget(
                             llm_busy,
                             prio,
@@ -1857,7 +1858,8 @@ fn main() -> io::Result<()> {
                             req.request_id = vis_next_req_id;
                             vis_next_req_id = vis_next_req_id.wrapping_add(1).max(1);
                             if vt.send_attention_request(now_us * 1_000, &req) {
-                                vis_inflight_req_us = Some(now_us);
+                                visual_encoder.commit_attention_ior(req.roi_norm);
+                                vis_inflight_req = Some((req.request_id, now_us));
                             }
                         }
                     }
@@ -1912,7 +1914,7 @@ fn main() -> io::Result<()> {
                     };
 
                 if let Some((prio, mut req)) = maybe_req {
-                    let inflight = u8::from(vis_inflight_req_us.is_some());
+                    let inflight = u8::from(vis_inflight_req.is_some());
                     match governor.evaluate_expert_budget(
                         llm_busy,
                         prio,
@@ -1924,7 +1926,9 @@ fn main() -> io::Result<()> {
                             req.request_id = vis_next_req_id;
                             vis_next_req_id = vis_next_req_id.wrapping_add(1).max(1);
                             if vt.send_attention_request(now_us * 1_000, &req) {
-                                vis_inflight_req_us = Some(now_us);
+                                // Two-phase IOR: commit 8x8 suppression ONLY after send succeeded.
+                                visual_encoder.commit_attention_ior(req.roi_norm);
+                                vis_inflight_req = Some((req.request_id, now_us));
                             }
                         }
                         ExpertBudgetDecision::DeferWhileLlmBusy => {
@@ -1938,7 +1942,13 @@ fn main() -> io::Result<()> {
             if let Some((_hdr, fov)) = vbatch.foveal {
                 vis_foveal_frames = vis_foveal_frames.saturating_add(1);
                 vis_last_foveal_us = now_us;
-                vis_inflight_req_us = None;
+                // Strict request_id correlation: stale response from an earlier timed-out request
+                // MUST NOT clear a newer active inflight request.
+                if let Some((active_rid, _)) = vis_inflight_req {
+                    if fov.request_id == active_rid || fov.request_id == 0 {
+                        vis_inflight_req = None;
+                    }
+                }
                 let qv = QuantizedVec384::from_raw_q8(fov.embedding_q8, fov.embedding_scale);
                 let is_novel = match visual_memory.recall_or_register_q8(
                     qv,
@@ -1980,18 +1990,20 @@ fn main() -> io::Result<()> {
                         modality_id: MODALITY_VISION,
                         request_id: 0,
                     };
+                    let inflight_now = u8::from(vis_inflight_req.is_some());
                     match governor.evaluate_expert_budget(
                         llm_busy,
                         AttentionPriorityClass::NoveltyOrLatentSurprise,
                         esc.urgency_q8,
-                        0,
+                        inflight_now,
                         vis_critical_urgency_thr,
                     ) {
                         ExpertBudgetDecision::Allow => {
                             esc.request_id = vis_next_req_id;
                             vis_next_req_id = vis_next_req_id.wrapping_add(1).max(1);
                             if vt.send_attention_request(now_us * 1_000, &esc) {
-                                vis_inflight_req_us = Some(now_us);
+                                visual_encoder.commit_attention_ior(esc.roi_norm);
+                                vis_inflight_req = Some((esc.request_id, now_us));
                             }
                         }
                         ExpertBudgetDecision::DeferWhileLlmBusy => {
@@ -2004,7 +2016,11 @@ fn main() -> io::Result<()> {
                 }
             }
             if let Some((_hdr, lbl)) = vbatch.expert_label {
-                vis_inflight_req_us = None;
+                if let Some((active_rid, _)) = vis_inflight_req {
+                    if lbl.request_id == active_rid || lbl.request_id == 0 {
+                        vis_inflight_req = None;
+                    }
+                }
                 // Wireheading lock: expert labels attach provenance_expert=true metadata ONLY,
                 // never mutating SelfModel confidence or granting self-reward.
                 let n = usize::from(lbl.label_len).min(32);

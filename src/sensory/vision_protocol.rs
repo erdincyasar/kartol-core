@@ -16,7 +16,9 @@ pub const KOBS_MAX_PACKET_BYTES: usize = 512;
 /// Fixed payload byte sizes for each message type.
 pub const DORSAL_PAYLOAD_BYTES: usize = 132;
 pub const FOVEAL_PAYLOAD_BYTES: usize = 416;
+pub const FOVEAL_PAYLOAD_BYTES_EXT: usize = 420;
 pub const EXPERT_LABEL_PAYLOAD_BYTES: usize = 52;
+pub const EXPERT_LABEL_PAYLOAD_BYTES_EXT: usize = 56;
 pub const ATTENTION_REQ_PAYLOAD_BYTES: usize = 20;
 pub const ATTENTION_REQ_PAYLOAD_BYTES_EXT: usize = 24;
 pub const HEALTH_TELEM_PAYLOAD_BYTES: usize = 12;
@@ -146,7 +148,7 @@ impl Default for DorsalObservationPayload {
     }
 }
 
-/// Ventral/foveal 384D INT8 embedding packet (416 bytes).
+/// Ventral/foveal 384D INT8 embedding packet (416 B legacy / 420 B extended with `request_id`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FovealEmbeddingPayload {
     pub frame_id: u64,
@@ -154,6 +156,8 @@ pub struct FovealEmbeddingPayload {
     pub pos_3d: [f32; 3],
     pub embedding_scale: f32,
     pub embedding_q8: [i8; 384],
+    /// Monotonic correlation ID matching the triggering `AttentionRequestPayload::request_id`.
+    pub request_id: u32,
 }
 
 impl Default for FovealEmbeddingPayload {
@@ -164,11 +168,12 @@ impl Default for FovealEmbeddingPayload {
             pos_3d: [0.0; 3],
             embedding_scale: 1.0,
             embedding_q8: [0i8; 384],
+            request_id: 0,
         }
     }
 }
 
-/// Semantic expert label metadata (52 bytes; provenance always tagged as expert).
+/// Semantic expert label metadata (52 B legacy / 56 B extended with `request_id`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertLabelPayload {
     pub object_id: u64,
@@ -177,6 +182,8 @@ pub struct ExpertLabelPayload {
     pub provenance_expert: bool,
     pub label_len: u8,
     pub label_utf8: [u8; 32],
+    /// Monotonic correlation ID matching the triggering `AttentionRequestPayload::request_id`.
+    pub request_id: u32,
 }
 
 impl Default for ExpertLabelPayload {
@@ -188,6 +195,7 @@ impl Default for ExpertLabelPayload {
             provenance_expert: true,
             label_len: 0,
             label_utf8: [0u8; 32],
+            request_id: 0,
         }
     }
 }
@@ -360,7 +368,7 @@ pub fn encode_dorsal(
     ))
 }
 
-/// Encode a `FovealEmbeddingPayload` into `out` (requires >= 448 bytes).
+/// Encode a `FovealEmbeddingPayload` into `out` (452 B extended with `request_id`).
 pub fn encode_foveal(
     out: &mut [u8],
     flags: u16,
@@ -368,7 +376,7 @@ pub fn encode_foveal(
     timestamp_ns: u64,
     p: &FovealEmbeddingPayload,
 ) -> Result<usize, KobsError> {
-    let total = KOBS_HEADER_BYTES + FOVEAL_PAYLOAD_BYTES;
+    let total = KOBS_HEADER_BYTES + FOVEAL_PAYLOAD_BYTES_EXT;
     if out.len() < total {
         return Err(KobsError::BufferTooSmall);
     }
@@ -384,17 +392,18 @@ pub fn encode_foveal(
     for (i, &v) in p.embedding_q8.iter().enumerate() {
         body[32 + i] = v as u8;
     }
+    write_u32(body, 416, p.request_id);
     Ok(finalize_packet(
         out,
         KobsMsgType::FovealEmbedding,
         flags,
         sequence,
         timestamp_ns,
-        FOVEAL_PAYLOAD_BYTES,
+        FOVEAL_PAYLOAD_BYTES_EXT,
     ))
 }
 
-/// Encode an `ExpertLabelPayload` into `out` (requires >= 84 bytes).
+/// Encode an `ExpertLabelPayload` into `out` (88 B extended with `request_id`).
 pub fn encode_expert_label(
     out: &mut [u8],
     flags: u16,
@@ -402,7 +411,7 @@ pub fn encode_expert_label(
     timestamp_ns: u64,
     p: &ExpertLabelPayload,
 ) -> Result<usize, KobsError> {
-    let total = KOBS_HEADER_BYTES + EXPERT_LABEL_PAYLOAD_BYTES;
+    let total = KOBS_HEADER_BYTES + EXPERT_LABEL_PAYLOAD_BYTES_EXT;
     if out.len() < total {
         return Err(KobsError::BufferTooSmall);
     }
@@ -414,13 +423,14 @@ pub fn encode_expert_label(
     body[18] = p.label_len.min(32);
     body[19] = 0;
     body[20..52].copy_from_slice(&p.label_utf8);
+    write_u32(body, 52, p.request_id);
     Ok(finalize_packet(
         out,
         KobsMsgType::ExpertLabel,
         flags,
         sequence,
         timestamp_ns,
-        EXPERT_LABEL_PAYLOAD_BYTES,
+        EXPERT_LABEL_PAYLOAD_BYTES_EXT,
     ))
 }
 
@@ -553,7 +563,7 @@ pub fn decode_packet(buf: &[u8]) -> Result<KobsPacket, KobsError> {
             Ok(KobsPacket::Dorsal(hdr, p))
         }
         KobsMsgType::FovealEmbedding => {
-            if payload_len != FOVEAL_PAYLOAD_BYTES {
+            if payload_len != FOVEAL_PAYLOAD_BYTES && payload_len != FOVEAL_PAYLOAD_BYTES_EXT {
                 return Err(KobsError::PayloadLengthMismatch);
             }
             let mut p = FovealEmbeddingPayload {
@@ -570,14 +580,26 @@ pub fn decode_packet(buf: &[u8]) -> Result<KobsPacket, KobsError> {
             for i in 0..384 {
                 p.embedding_q8[i] = body[32 + i] as i8;
             }
+            p.request_id = if payload_len == FOVEAL_PAYLOAD_BYTES_EXT {
+                read_u32(body, 416)
+            } else {
+                0
+            };
             Ok(KobsPacket::Foveal(hdr, p))
         }
         KobsMsgType::ExpertLabel => {
-            if payload_len != EXPERT_LABEL_PAYLOAD_BYTES {
+            if payload_len != EXPERT_LABEL_PAYLOAD_BYTES
+                && payload_len != EXPERT_LABEL_PAYLOAD_BYTES_EXT
+            {
                 return Err(KobsError::PayloadLengthMismatch);
             }
             let mut label_utf8 = [0u8; 32];
             label_utf8.copy_from_slice(&body[20..52]);
+            let request_id = if payload_len == EXPERT_LABEL_PAYLOAD_BYTES_EXT {
+                read_u32(body, 52)
+            } else {
+                0
+            };
             let p = ExpertLabelPayload {
                 object_id: read_u64(body, 0),
                 frame_id: read_u64(body, 8),
@@ -585,6 +607,7 @@ pub fn decode_packet(buf: &[u8]) -> Result<KobsPacket, KobsError> {
                 provenance_expert: body[17] != 0,
                 label_len: body[18].min(32),
                 label_utf8,
+                request_id,
             };
             Ok(KobsPacket::ExpertLabel(hdr, p))
         }
@@ -719,6 +742,7 @@ mod tests {
             pos_3d: [0.5, -0.25, 1.75],
             embedding_scale: 0.0125,
             embedding_q8: [0i8; 384],
+            request_id: 77,
         };
         for (i, slot) in fov.embedding_q8.iter_mut().enumerate() {
             *slot = ((i % 200) as i16 - 100) as i8;
@@ -738,6 +762,7 @@ mod tests {
             provenance_expert: true,
             label_len: 3,
             label_utf8: [0u8; 32],
+            request_id: 88,
         };
         lbl.label_utf8[..3].copy_from_slice(b"cup");
         let n2 = encode_expert_label(&mut buf, 0, 101, 1000, &lbl).expect("encode_expert");

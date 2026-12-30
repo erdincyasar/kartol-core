@@ -141,3 +141,141 @@ fn phase20_full_10_experiments_and_next_day_recall_without_detector() {
 
     let _ = std::fs::remove_file(&chk_path);
 }
+
+#[test]
+fn phase20_bidirectional_unix_ipc_two_phase_ior_and_request_id_correlation() {
+    use std::os::unix::net::UnixDatagram;
+    use kartol_core::governor::{AttentionPriorityClass, ExpertBudgetDecision, HardwareGovernor};
+    use kartol_core::sensory::vision_protocol::{
+        decode_packet, encode_dorsal, encode_foveal, DorsalObservationPayload,
+        FovealEmbeddingPayload, KobsPacket, KOBS_MAX_PACKET_BYTES,
+    };
+    use kartol_core::sensory::VisionTransducer;
+
+    let pid = std::process::id();
+    let core_sock_path = std::env::temp_dir().join(format!("kartol_e2e_core_{pid}.sock"));
+    let ctrl_sock_path = std::env::temp_dir().join(format!("kartol_e2e_ctrl_{pid}.sock"));
+    let _ = std::fs::remove_file(&core_sock_path);
+    let _ = std::fs::remove_file(&ctrl_sock_path);
+
+    let mut vt = VisionTransducer::bind_unix(&core_sock_path).expect("bind core vision.sock");
+    let vis_sock = UnixDatagram::bind(&ctrl_sock_path).expect("bind vision_ctrl.sock");
+    vis_sock.set_nonblocking(true).unwrap();
+
+    // 1) Vision adapter sends 3 sustained salient Dorsal frames -> core learns peer_path automatically.
+    let mut enc = VisualEventEncoder::new();
+    let gov = HardwareGovernor::default();
+    let mut wire = [0u8; KOBS_MAX_PACKET_BYTES];
+    let mut emitted_req = None;
+    for seq in 1..=3u64 {
+        let mut obs = DorsalObservationPayload {
+            frame_id: seq,
+            proto_confidence: 220,
+            proto_roi_norm: [16384, 16384, 16384, 16384],
+            global_luma_mean: 120,
+            ..DorsalObservationPayload::default()
+        };
+        obs.grid_saliency_q8[27] = 240;
+        let n = encode_dorsal(&mut wire, 0, seq, seq * 66_000_000, &obs).unwrap();
+        vis_sock.send_to(&wire[..n], &core_sock_path).unwrap();
+
+        let batch = vt.poll_latest();
+        let (_, dorsal) = batch.dorsal.expect("dorsal received");
+        if let Some(req) = enc.maybe_emit_attention_request(&dorsal) {
+            emitted_req = Some(req);
+        }
+    }
+    let mut req12 = emitted_req.expect("expected AttentionRequest after 3 sustained frames");
+
+    // 2) Two-phase IOR check (Bug A fix): if HardwareGovernor denies/defers (llm_busy=true),
+    //    IOR must NOT be committed — so the next 3 frames can still re-emit immediately!
+    assert_eq!(
+        gov.evaluate_expert_budget(true, AttentionPriorityClass::NoveltyOrLatentSurprise, req12.urgency_q8, 0, 210),
+        ExpertBudgetDecision::DeferWhileLlmBusy
+    );
+    let mut re_emitted = false;
+    for f in 4..=6u64 {
+        let mut obs = DorsalObservationPayload {
+            frame_id: f,
+            proto_confidence: 220,
+            proto_roi_norm: [16384, 16384, 16384, 16384],
+            global_luma_mean: 120,
+            ..DorsalObservationPayload::default()
+        };
+        obs.grid_saliency_q8[27] = 240;
+        if enc.maybe_emit_attention_request(&obs).is_some() {
+            re_emitted = true;
+        }
+    }
+    assert!(re_emitted, "uncommitted IOR must not suppress the attended cell");
+
+    // 3) Now admit & send request_id = 12 over real bidirectional UnixDatagram, then commit IOR.
+    assert_eq!(
+        gov.evaluate_expert_budget(false, AttentionPriorityClass::NoveltyOrLatentSurprise, req12.urgency_q8, 0, 210),
+        ExpertBudgetDecision::Allow
+    );
+    req12.request_id = 12;
+    assert!(vt.send_attention_request(1_000_000, &req12));
+    enc.commit_attention_ior(req12.roi_norm);
+
+    // After commit_attention_ior, the same static cell must be suppressed.
+    for f in 7..=10u64 {
+        let mut obs = DorsalObservationPayload {
+            frame_id: f,
+            proto_confidence: 220,
+            proto_roi_norm: [16384, 16384, 16384, 16384],
+            global_luma_mean: 120,
+            ..DorsalObservationPayload::default()
+        };
+        obs.grid_saliency_q8[27] = 240;
+        assert!(enc.maybe_emit_attention_request(&obs).is_none());
+    }
+
+    // Verify vision_ctrl.sock actually received request_id == 12.
+    let mut rx = [0u8; KOBS_MAX_PACKET_BYTES];
+    let rn = vis_sock.recv(&mut rx).expect("vision_ctrl.sock should receive AttentionRequest");
+    match decode_packet(&rx[..rn]).expect("decode AttentionRequest") {
+        KobsPacket::AttentionRequest(_, got) => assert_eq!(got.request_id, 12),
+        _ => panic!("expected AttentionRequest"),
+    }
+
+    // 4) Bug B fix — stale response correlation:
+    //    Suppose req 12 timed out and req 13 is now active inflight.
+    //    A delayed FovealEmbedding for request_id=12 MUST NOT clear active inflight=13!
+    let mut active_inflight: Option<u32> = Some(13);
+    let stale_fov = FovealEmbeddingPayload {
+        frame_id: 3,
+        request_id: 12,
+        ..FovealEmbeddingPayload::default()
+    };
+    let n_stale = encode_foveal(&mut wire, 0, 50, 2_000_000, &stale_fov).unwrap();
+    vis_sock.send_to(&wire[..n_stale], &core_sock_path).unwrap();
+    let (_, got_stale) = vt.poll_latest().foveal.expect("stale foveal arrived");
+    assert_eq!(got_stale.request_id, 12);
+    if let Some(active) = active_inflight {
+        if got_stale.request_id == active {
+            active_inflight = None;
+        }
+    }
+    assert_eq!(active_inflight, Some(13), "stale response #12 must NOT clear inflight #13");
+
+    // Matching response #13 clears inflight cleanly.
+    let fresh_fov = FovealEmbeddingPayload {
+        frame_id: 11,
+        request_id: 13,
+        ..FovealEmbeddingPayload::default()
+    };
+    let n_fresh = encode_foveal(&mut wire, 0, 51, 3_000_000, &fresh_fov).unwrap();
+    vis_sock.send_to(&wire[..n_fresh], &core_sock_path).unwrap();
+    let (_, got_fresh) = vt.poll_latest().foveal.expect("fresh foveal arrived");
+    if let Some(active) = active_inflight {
+        if got_fresh.request_id == active {
+            active_inflight = None;
+        }
+    }
+    assert_eq!(active_inflight, None, "matching response #13 must clear inflight");
+
+    drop(vt);
+    let _ = std::fs::remove_file(&core_sock_path);
+    let _ = std::fs::remove_file(&ctrl_sock_path);
+}

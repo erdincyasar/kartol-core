@@ -225,18 +225,10 @@ impl VisualEventEncoder {
         self.last_peak_cell = peak_idx as u8;
 
         if self.sustained_high_frames >= ATTENTION_SUSTAIN_FRAMES {
-            // Reset counter and apply 8x8 IOR (~4 s at 15 FPS) on the attended cell + immediate neighbors.
+            // Reset frame counter ONLY — do NOT commit 8x8 IOR yet!
+            // Caller must invoke `commit_attention_ior(req.roi_norm)` only after
+            // `HardwareGovernor` admits the request AND `send_attention_request()` succeeds.
             self.sustained_high_frames = 0;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let nx = px + dx;
-                    let ny = py + dy;
-                    if (0..8).contains(&nx) && (0..8).contains(&ny) {
-                        let idx = (ny as usize) * 8 + (nx as usize);
-                        self.ior_cooldown[idx] = self.ior_cooldown[idx].max(60);
-                    }
-                }
-            }
             let roi = if obs.proto_roi_norm[2] > 0 && obs.proto_roi_norm[3] > 0 {
                 obs.proto_roi_norm
             } else {
@@ -256,6 +248,23 @@ impl VisualEventEncoder {
             })
         } else {
             None
+        }
+    }
+
+    /// Commit 8x8 Inhibition-of-Return (~4 s at 15 FPS) on the attended ROI and its
+    /// immediate neighbors ONLY after an `AttentionRequest` was actually admitted and sent.
+    pub fn commit_attention_ior(&mut self, roi_norm: [u16; 4]) {
+        let cx = ((u32::from(roi_norm[0]) + u32::from(roi_norm[2]) / 2) * 8 / 65536).min(7) as i32;
+        let cy = ((u32::from(roi_norm[1]) + u32::from(roi_norm[3]) / 2) * 8 / 65536).min(7) as i32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if (0..8).contains(&nx) && (0..8).contains(&ny) {
+                    let idx = (ny as usize) * 8 + (nx as usize);
+                    self.ior_cooldown[idx] = self.ior_cooldown[idx].max(60);
+                }
+            }
         }
     }
 }
