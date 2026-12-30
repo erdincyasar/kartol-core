@@ -1394,6 +1394,7 @@ fn main() -> io::Result<()> {
     let mut vis_last_object_id: u64 = 0;
     let mut vis_last_object_matched: bool = false;
     let mut vis_last_latent_err: f32 = 0.0;
+    let mut vis_last_expert_label = String::new();
 
     // Pre-allocated DMN replay scratch buffers (zero heap in loop).
     let mut dmn_links = [AssocLink::default(); MAX_LINKS];
@@ -1819,8 +1820,15 @@ fn main() -> io::Result<()> {
                 // Wireheading lock: expert labels attach provenance_expert=true metadata ONLY,
                 // never mutating SelfModel confidence or granting self-reward.
                 let n = usize::from(lbl.label_len).min(32);
+                if let Ok(s) = std::str::from_utf8(&lbl.label_utf8[..n]) {
+                    if !s.is_empty() {
+                        vis_last_expert_label.clear();
+                        vis_last_expert_label.push_str(s);
+                    }
+                }
+                let target_oid = if vis_last_object_id > 0 { vis_last_object_id } else { lbl.object_id };
                 let _ = visual_memory.attach_expert_label(
-                    lbl.object_id,
+                    target_oid,
                     &lbl.label_utf8[..n],
                     lbl.confidence_q8,
                 );
@@ -3276,7 +3284,7 @@ fn main() -> io::Result<()> {
                             // for answered-seq bookkeeping.
                             let tel = if vis_dorsal_frames > 0 {
                                 format!(
-                                    "{tel} | LIVE_VISUAL_CORTEX(stream=KOBS/1_DIRECT_CAMERA, dorsal_frames={vis_dorsal_frames}, foveal_frames={vis_foveal_frames}, luma={vis_last_luma}/255, proto_conf={vis_last_proto_conf}/255, peak_cell=({},{}):{}/255, hnsw_objects={}, active_proto_id=#{}, recalled={}, latent_pe={:.3})",
+                                    "{tel} | LIVE_VISUAL_CORTEX(stream=KOBS/1_DIRECT_CAMERA, dorsal_frames={vis_dorsal_frames}, foveal_frames={vis_foveal_frames}, luma={vis_last_luma}/255, proto_conf={vis_last_proto_conf}/255, peak_cell=({},{}):{}/255, hnsw_objects={}, active_proto_id=#{}, recalled={}, latent_pe={:.3}, expert_label=\"{}\")",
                                     vis_last_peak_cell.0,
                                     vis_last_peak_cell.1,
                                     vis_last_peak_cell.2,
@@ -3284,6 +3292,7 @@ fn main() -> io::Result<()> {
                                     vis_last_object_id,
                                     vis_last_object_matched,
                                     vis_last_latent_err,
+                                    vis_last_expert_label,
                                 )
                             } else {
                                 tel
