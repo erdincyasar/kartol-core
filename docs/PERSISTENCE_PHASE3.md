@@ -146,5 +146,5 @@ No external serialization crates are used. Every multi-byte integer and IEEE-754
 
 ## Phase 20 Step 4A — `KVIS0001` Visual Episodic Memory Sidecar
 
-- `src/persistence/visual_checkpoint.rs` persists `VisualMemoryHnsw` (`384D INT8` multi-prototype `ProtoObjectId` records) in a separate atomic `KVIS0001` sidecar file protected by an FNV-1a 64-bit checksum.
+- `src/persistence/visual_checkpoint.rs` persists `VisualMemoryHnsw` (`384D INT8` multi-prototype `ProtoObjectId` records) in a separate atomic `KVIS0001` sidecar file (`visual_memory.kvis`, protected by an FNV-1a 64-bit checksum), alongside `visual_identities.tsv` for naturally learned `CrossModalIdentityBinder` Hebbian peer links. Both auto-load on startup and save atomically on periodic checkpoints and graceful shutdown.
 - `KRTLCHK1..6` binary layout is unchanged; missing or corrupted `KVIS0001` sidecars never corrupt or block loading core SNN checkpoints.
