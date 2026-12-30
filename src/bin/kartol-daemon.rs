@@ -2090,6 +2090,40 @@ fn main() -> io::Result<()> {
                                     now_us,
                                     &mut visual_memory,
                                 );
+                        } else if let Some(ref mut vt) = vision_transducer {
+                            // Cross-modal social gaze: when a peer speaks while the scene hasn't
+                            // been refreshed recently (or no human was detected yet), emit a single
+                            // gated AttentionRequest to look at the speaker (still 0% idle CPU).
+                            let stale_scene = now_us.saturating_sub(vis_last_foveal_us) > 8_000_000
+                                || !vis_last_expert_label.contains("insan");
+                            if stale_scene {
+                                let inflight = u8::from(vis_inflight_req.is_some());
+                                if governor.evaluate_expert_budget(
+                                    llm_busy,
+                                    AttentionPriorityClass::SafetyOrNewHuman,
+                                    215,
+                                    inflight,
+                                    vis_critical_urgency_thr,
+                                ) == ExpertBudgetDecision::Allow
+                                {
+                                    let req = AttentionRequestPayload {
+                                        frame_id: vis_dorsal_frames,
+                                        roi_norm: [0, 0, 65535, 65535],
+                                        urgency_q8: 215,
+                                        request_kind: AttentionRequestKind::SemanticExpert,
+                                        expert_mask: EXPERT_MASK_YOLOX
+                                            | EXPERT_MASK_DINOV2
+                                            | EXPERT_MASK_FACE_ID,
+                                        modality_id: MODALITY_VISION,
+                                        request_id: vis_next_req_id,
+                                    };
+                                    vis_next_req_id = vis_next_req_id.wrapping_add(1).max(1);
+                                    if vt.send_attention_request(now_us * 1_000, &req) {
+                                        visual_encoder.commit_attention_ior(req.roi_norm);
+                                        vis_inflight_req = Some((req.request_id, now_us));
+                                    }
+                                }
+                            }
                         }
                         bus.dopamine = (bus.dopamine + 0.25).min(1.0);
                         if let Some((tid, _)) = pending_vocal_tag.take() {
