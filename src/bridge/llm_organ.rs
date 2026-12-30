@@ -1185,9 +1185,14 @@ impl LlmWorkerHandle {
                     .map(|t| t / 1_000_000)
                     .unwrap_or(0);
                 let local_time = format_local_wall_clock();
+                let visual_ctx = req
+                    .telemetry_summary
+                    .find("LIVE_VISUAL_CORTEX(")
+                    .map(|idx| &req.telemetry_summary[idx..])
+                    .unwrap_or("LIVE_VISUAL_CORTEX(offline)");
                 let room_context = format!(
-                    "peer_present={},room_event={},uptime_s={},local_time={}",
-                    peer_present, room_event, uptime_s, local_time
+                    "peer_present={},room_event={},uptime_s={},local_time={},{}",
+                    peer_present, room_event, uptime_s, local_time, visual_ctx
                 );
 
                 let cancel_ref: Option<&AtomicBool> = if req.is_human_initiated {
