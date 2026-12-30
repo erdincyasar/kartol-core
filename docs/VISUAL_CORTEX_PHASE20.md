@@ -15,9 +15,9 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
   - `1 = DorsalObservation` (`132 B` payload): `8×8` retino-topic saliency/time-surface/motion grid (`[u8; 64]`), `32` TTC/ToF proximity sectors, 6-DoF ego-motion Q15, gaze Q15, dominant proto-object ROI, luma mean, confidence, `frame_id`.
   - `2 = FovealEmbedding` (`416 B` payload): `384D INT8` quantized embedding (`DINOv2 ViT-S/14` / `RepViT`), per-vector scale, 3D position estimate, ROI, `frame_id`.
   - `3 = ExpertLabel` (`52 B` payload): `object_id`, `frame_id`, confidence, `provenance_expert` flag, UTF-8 label (`<= 32 B`).
-  - `4 = AttentionRequest` (`20 B` payload): top-down saccade / `FovealEncode` / `EdgeMask` / `SemanticExpert` / `GazeShift` command from `kartol-core`.
+  - `4 = AttentionRequest` (`20 B` legacy / `24 B` extended payload, both backward-compatible): top-down saccade / `FovealEncode` / `EdgeMask` / `SemanticExpert` / `GazeShift` command from `kartol-core`, extended with `expert_mask` (`YOLOX / DINOv2 / FACE_ID / VLM`), `modality_id` (`Vision / Audition / Touch`), and monotonic `request_id`.
   - `5 = HealthTelemetry` (`12 B` payload): adapter FPS, dropped frames, RSS MB, temperature, GPU duty cycle.
-- **Transport (`VisionTransducer`):** Non-blocking `UnixDatagram` (Linux PC / Android Standalone) or `UdpSocket` (Tethered Wi-Fi/USB). Drains into a single `[u8; 512]` stack buffer with **latest-frame-wins** semantics (`sequence > last_seq`) and zero heap allocation.
+- **Transport (`VisionTransducer`):** Non-blocking bidirectional `UnixDatagram` (`vision.sock` ↔ `vision_ctrl.sock` auto-learned via `recv_from`, Linux PC / Android Standalone) or `UdpSocket` (Tethered Wi-Fi/USB). Drains into a single `[u8; 512]` stack buffer with **latest-frame-wins** semantics (`sequence > last_seq`) and zero heap allocation.
 
 ---
 
@@ -28,8 +28,9 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
   - `448..480`: 32 TTC / ToF proximity sectors.
   - `480..512`: 6-DoF signed ego-motion, 2D signed gaze, proto-object ROI & luma summary.
 - **Global Workspace Channel (`src/cognition/global_workspace.rs`):** `WorkspaceChannel::VisualPerception = 4` added without altering legacy `0..3` discriminants.
-- **Attention Persistence (`src/cognition/visual_event_encoder.rs`):** `VisualEventEncoder::maybe_emit_attention_request` suppresses single-frame flashes and requires `ATTENTION_SUSTAIN_FRAMES = 3` spatially consistent high-salience frames before emitting a top-down `FovealEncode` request.
-- **Privacy Lock & Checkpoint Compatibility (`src/bin/kartol-daemon.rs`):** `--vision-sock <PATH>` defaults to `None` (OFF). When enabled on a legacy 384-neuron `KRTLCHK6` checkpoint, `ensure_visual_neuron_band` deterministically spawns `384..512` with sparse projections into `80..320` without altering any legacy weights.
+- **Attention Persistence & 8×8 IOR (`src/cognition/visual_event_encoder.rs`):** `VisualEventEncoder::maybe_emit_attention_request` suppresses single-frame flashes (`ATTENTION_SUSTAIN_FRAMES = 3`) and applies a zero-heap `[u8; 64]` 8×8 Inhibition-of-Return / habituation cooldown (~4 s at 15 FPS) so static scenes never cause request storms while novel regions respond immediately.
+- **Single-Authority Resource Arbitration (`src/governor/mod.rs`):** `HardwareGovernor::evaluate_expert_budget` gates heavy sensory experts using `SafetyMachine`, `llm_busy`, `inflight_experts`, and `AttentionPriorityClass` (`SafetyOrNewHuman`, `NoveltyOrLatentSurprise`, `RoutineRefresh`) without touching serotonin (Boundary 1). Routine and latent-surprise requests defer while Qwen4 is busy (`llm_busy == true`) and dispatch as soon as the turn completes.
+- **Privacy Lock, Checkpoint Compatibility & Calibrated Telemetry (`src/bin/kartol-daemon.rs`):** `--vision-sock <PATH>` defaults to `None` (OFF). When enabled on a legacy 384-neuron `KRTLCHK6` checkpoint, `ensure_visual_neuron_band` deterministically spawns `384..512` with sparse projections into `80..320` without altering any legacy weights. `LIVE_VISUAL_CORTEX(...)` reports calibrated light bands (`very_dark/dim/optimal/bright/overexposed`), percentage confidence, and naturally learned Hebbian identities.
 
 ---
 
@@ -61,22 +62,22 @@ Defined in `src/sensory/vision_protocol.rs` and consumed via `src/sensory/vision
 ## 6. Ventral Latent World Model, Multi-Prototype `VisualMemoryHnsw` & `KVIS0001` — Step 20-4A
 
 - **`VisualLatentPredictor` (`src/cognition/visual_latent.rs`):** Pre-allocated zero-heap `384 -> 128 -> 384` + 8D ego-motion/gaze predictor computing cosine latent prediction error `e_latent = 1 - cos(z_actual, z_hat)` with PCL iSTDP surprise suppression.
-- **`VisualMemoryHnsw` (`src/cognition/visual_memory.rs`):** Pure-Rust `384D INT8` multi-prototype episodic visual memory (up to 4 view/lighting prototypes per `ProtoObjectId`), enabling unlabeled object permanence and next-day recall (`DEFAULT_RECALL_THRESHOLD = 0.82`). Optional expert labels carry `provenance_expert = true` without granting self-reward.
-- **`KVIS0001` Sidecar (`src/persistence/visual_checkpoint.rs`):** Atomic `temp + rename` persistence with FNV-1a 64-bit checksum; completely decoupled from `KRTLCHK1..6`.
+- **`VisualMemoryHnsw` & Natural Hebbian Identity Binding (`src/cognition/visual_memory.rs`):** Pure-Rust `384D INT8` multi-prototype episodic visual memory (up to 4 view/lighting prototypes per `ProtoObjectId`), enabling unlabeled object permanence and next-day recall (`DEFAULT_RECALL_THRESHOLD = 0.82`). `CrossModalIdentityBinder` naturally binds recurring single-person visual clusters to conversational peers via Cross-Situational Hebbian co-occurrence (no explicit registration commands; ignores ambiguous multi-person scenes). Optional expert labels carry `provenance_expert = true` without granting self-reward.
+- **`KVIS0001` Sidecar & Identity Persistence (`src/persistence/visual_checkpoint.rs`):** Atomic `temp + rename` persistence (`visual_memory.kvis` with FNV-1a 64-bit checksum + `visual_identities.tsv`), automatically loaded on startup and saved periodically and on graceful shutdown; completely decoupled from `KRTLCHK1..6`.
 
 ---
 
-## 7. Selective Foveal Worker (`vision-runtime` & `vision-foveal`) — Step 20-4B
+## 7. Event-Triggered Foveal & Face Identity Worker (`vision-runtime` & `vision-foveal`) — Step 20-4B
 
-- **ViT Quantization Quality Gate (`vision-runtime/src/quant_gate.rs`):** Rejects static PT2E INT8 collapsed ViT outputs (`cosine < 0.98`); enforces Linear-only dynamic INT8 (`DINOv2 ViT-S/14` ~24.9 MB) or `RepViT-M1.0` fallback on PC (`ORT AVX2`, `<= 4` threads, 0 MB VRAM) and `MNN OpenCL` / `NCNN Vulkan (FP16-packed + FP32-math)` on SD845 Adreno 630.
-- **Non-Blocking Foveal Worker (`vision-foveal/src/foveal_worker.rs`):** Bounded capacity-4 `sync_channel` guarantees the dorsal stream never blocks; outputs L2-normalized `384D INT8` `FovealEmbeddingPayload` over `KOBS/1`.
+- **High-Quality CPU ONNX Stack (`vision-runtime/src/dinov2_sface.rs`):** Shared process-wide `ort` singleton (`0 MB VRAM`, `2` threads, `nice +10`) combining **DINOv2 ViT-S/14** (Apache-2.0, 83 MB, 384D) with **YuNet** (MIT/Apache-2.0, 228 KB) + **SFace** (Apache-2.0, 37 MB, 128D face identity) — selectively invoked via `AttentionRequest::expert_mask`. Includes ViT quantization cosine gate (`>= 0.98`) and SD845 `MNN OpenCL` / `NCNN Vulkan` FFI bindings.
+- **Latest-Request-Wins Foveal Worker (`vision-foveal/src/foveal_worker.rs`):** Single-slot `Mutex<Option<FovealJob>> + Condvar` worker sleeps at `0% CPU` on static scenes and overwrites any unstarted stale job so old frames are never processed; outputs L2-normalized `384D INT8` `FovealEmbeddingPayload` over `KOBS/1`.
 - **Async Class-Agnostic Segmentation (`edgetam_async.rs`):** `EdgeTAM` (Apache-2.0) runs strictly asynchronously on `Novel` objects or grasp-contour requests.
 
 ---
 
 ## 8. Event-Triggered Semantic Expert Gateway & `Swap: 0B` `MemoryGuard` — Step 20-5A
 
-- **Permissive Expert Tier (`vision-expert`):** `NanoDet-Plus-m-320/416` / `DEIM-D-FINE-N` (Apache-2.0) with region-based IOR + short `1.5 s` same-region cooldown (instant response to new regions), plus PC-only `Florence-2-base` (MIT) / existing `Qwen4-Vision` with configurable `15–45 s` cooldown (immediately bypassed when a human asks directly).
+- **Permissive Expert Tier (`vision-expert`):** Strictly event-triggered **YOLOX-S** (Apache-2.0, 35 MB, 40.5 mAP, 2 threads, 0 MB VRAM, 0 disk snapshots, 0 automatic Qwen calls) / `NanoDet-Plus` / `DEIM-D-FINE-N` with region-based IOR + short `1.5 s` same-region cooldown, plus optional PC-only VLM fallback. Live steady-state measurement: `~1.0% CPU` at `15.1 FPS` Dorsal with all 4 ONNX models resident (`~392 MB RSS`, `0%` idle expert CPU).
 - **Configurable `Swap: 0B` `MemoryGuard`:** Samples `/proc/meminfo` `MemAvailable`; `< 2.5 GiB` unloads experts, `< 1.5 GiB` switches to dorsal-only; never touches `serotonin` (Boundary 1) and never restricts Kartol under normal free RAM.
 - **Wireheading Lock (`kartol-daemon.rs`):** `ExpertLabel` packets attach `provenance_expert = true` metadata to `VisualMemoryHnsw` without granting self-reward or raising `SelfModel` confidence.
 
