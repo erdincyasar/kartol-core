@@ -99,8 +99,8 @@ impl WorkspaceBroadcast {
 /// laterally suppresses the losers, and decays every slot per cycle.
 #[derive(Clone, Copy, Debug)]
 pub struct SpikingGlobalWorkspace {
-    /// Salience per channel, indexed by `WorkspaceChannel as usize`.
-    slots: [f32; 4],
+    /// Salience per channel, indexed by `WorkspaceChannel as usize` (0..=4).
+    slots: [f32; 5],
     /// Lateral suppression applied to losing slots after broadcast.
     inhibition: f32,
     /// Per-cycle multiplicative decay applied to all slots.
@@ -119,7 +119,7 @@ impl Default for SpikingGlobalWorkspace {
 impl SpikingGlobalWorkspace {
     pub fn new() -> Self {
         Self {
-            slots: [0.0; 4],
+            slots: [0.0; 5],
             inhibition: 0.35,
             decay: 0.90,
             ignition_threshold: 0.15,
@@ -198,11 +198,15 @@ impl SpikingGlobalWorkspace {
     }
 
     pub fn slots(&self) -> [f32; 4] {
-        self.slots
+        [self.slots[0], self.slots[1], self.slots[2], self.slots[3]]
+    }
+
+    pub fn visual_slot(&self) -> f32 {
+        self.slots[WorkspaceChannel::VisualPerception as usize]
     }
 
     pub fn clear(&mut self) {
-        self.slots = [0.0; 4];
+        self.slots = [0.0; 5];
         self.last_focus = WorkspaceFocus::default();
     }
 }
@@ -213,7 +217,8 @@ fn channel_from_index(idx: usize) -> WorkspaceChannel {
         0 => WorkspaceChannel::Social,
         1 => WorkspaceChannel::EpistemicTransition,
         2 => WorkspaceChannel::OmissionSweep,
-        _ => WorkspaceChannel::DmnReplay,
+        3 => WorkspaceChannel::DmnReplay,
+        _ => WorkspaceChannel::VisualPerception,
     }
 }
 
