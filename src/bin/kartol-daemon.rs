@@ -66,7 +66,8 @@ use kartol_core::sensory::{
     GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver, VisionTransducer,
 };
 use kartol_core::cognition::{
-    ensure_visual_neuron_band, QuantizedVec384, VisualEventEncoder, VisualMemoryHnsw,
+    ensure_visual_neuron_band, QuantizedVec384, RecallOutcome, VisualEventEncoder,
+    VisualLatentPredictor, VisualMemoryHnsw, VISUAL_ACTION_DIM, VISUAL_EMB_DIM,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1384,6 +1385,15 @@ fn main() -> io::Result<()> {
     };
     let mut visual_encoder = VisualEventEncoder::new();
     let mut visual_memory = VisualMemoryHnsw::default();
+    let mut visual_latent = VisualLatentPredictor::new(2026);
+    let mut vis_dorsal_frames: u64 = 0;
+    let mut vis_foveal_frames: u64 = 0;
+    let mut vis_last_luma: u8 = 0;
+    let mut vis_last_proto_conf: u8 = 0;
+    let mut vis_last_peak_cell: (usize, usize, u8) = (0, 0, 0);
+    let mut vis_last_object_id: u64 = 0;
+    let mut vis_last_object_matched: bool = false;
+    let mut vis_last_latent_err: f32 = 0.0;
 
     // Pre-allocated DMN replay scratch buffers (zero heap in loop).
     let mut dmn_links = [AssocLink::default(); MAX_LINKS];
@@ -1765,6 +1775,16 @@ fn main() -> io::Result<()> {
         if let Some(ref mut vt) = vision_transducer {
             let vbatch = vt.poll_latest();
             if let Some((_hdr, dorsal)) = vbatch.dorsal {
+                vis_dorsal_frames = vis_dorsal_frames.saturating_add(1);
+                vis_last_luma = dorsal.global_luma_mean;
+                vis_last_proto_conf = dorsal.proto_confidence;
+                vis_last_peak_cell = dorsal
+                    .grid_saliency_q8
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, &v)| v)
+                    .map(|(i, &v)| (i % 8, i / 8, v))
+                    .unwrap_or((0, 0, 0));
                 let _ = visual_encoder.enqueue_dorsal_spikes(&dorsal, now_us, &mut queue);
                 let vis_sal = visual_encoder.compute_dorsal_salience(&dorsal);
                 if vis_sal > 0.15 {
@@ -1775,8 +1795,25 @@ fn main() -> io::Result<()> {
                 }
             }
             if let Some((_hdr, fov)) = vbatch.foveal {
+                vis_foveal_frames = vis_foveal_frames.saturating_add(1);
                 let qv = QuantizedVec384::from_raw_q8(fov.embedding_q8, fov.embedding_scale);
-                let _ = visual_memory.recall_or_register_q8(qv, fov.pos_3d, now_us * 1_000);
+                match visual_memory.recall_or_register_q8(qv, fov.pos_3d, now_us * 1_000) {
+                    RecallOutcome::Matched { object_id, .. } => {
+                        vis_last_object_id = object_id;
+                        vis_last_object_matched = true;
+                    }
+                    RecallOutcome::Novel { object_id } => {
+                        vis_last_object_id = object_id;
+                        vis_last_object_matched = false;
+                    }
+                }
+                let mut z_f32 = [0.0f32; VISUAL_EMB_DIM];
+                for i in 0..VISUAL_EMB_DIM {
+                    z_f32[i] = f32::from(fov.embedding_q8[i]) * fov.embedding_scale;
+                }
+                let verr = visual_latent.observe_and_update(&z_f32, 0.05);
+                vis_last_latent_err = verr.e_latent;
+                let _ = visual_latent.predict(&z_f32, &[0.0f32; VISUAL_ACTION_DIM]);
             }
             if let Some((_hdr, lbl)) = vbatch.expert_label {
                 // Wireheading lock: expert labels attach provenance_expert=true metadata ONLY,
@@ -3237,6 +3274,20 @@ fn main() -> io::Result<()> {
                             // u-18-chat-01: the tuple form is consumed here; the
                             // sequence number lives on in the inflight record
                             // for answered-seq bookkeeping.
+                            let tel = if vis_dorsal_frames > 0 {
+                                format!(
+                                    "{tel} | LIVE_VISUAL_CORTEX(stream=KOBS/1_DIRECT_CAMERA, dorsal_frames={vis_dorsal_frames}, foveal_frames={vis_foveal_frames}, luma={vis_last_luma}/255, proto_conf={vis_last_proto_conf}/255, peak_cell=({},{}):{}/255, hnsw_objects={}, active_proto_id=#{}, recalled={}, latent_pe={:.3})",
+                                    vis_last_peak_cell.0,
+                                    vis_last_peak_cell.1,
+                                    vis_last_peak_cell.2,
+                                    visual_memory.len(),
+                                    vis_last_object_id,
+                                    vis_last_object_matched,
+                                    vis_last_latent_err,
+                                )
+                            } else {
+                                tel
+                            };
                             let human_utterance = pending_human_msg.take().map(|(_, t)| t);
                             if worker.try_submit(LlmRequest {
                                 tag_id,
