@@ -57,6 +57,9 @@ use kartol_core::persistence::{
 use kartol_core::persistence::checkpoint::{
     load_checkpoint_v6, save_checkpoint_v6_atomic, Phase18SubjectMut, Phase18SubjectRef,
 };
+use kartol_core::persistence::visual_checkpoint::{
+    load_visual_checkpoint, save_visual_checkpoint_atomic,
+};
 use kartol_core::plasticity::btsp::BtspRule;
 use kartol_core::plasticity::stdp_three_factor::{
     apply_multiplicative_scaling, AstrocyteGate, mean_alive_metaplasticity, ThreeFactorStdp,
@@ -65,6 +68,7 @@ use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSour
 use kartol_core::sensory::{
     GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver, VisionTransducer,
 };
+use kartol_core::cognition::visual_memory::CrossModalIdentityBinder;
 use kartol_core::cognition::{
     ensure_visual_neuron_band, QuantizedVec384, RecallOutcome, VisualEventEncoder,
     VisualLatentPredictor, VisualMemoryHnsw, VISUAL_ACTION_DIM, VISUAL_EMB_DIM,
@@ -1385,6 +1389,48 @@ fn main() -> io::Result<()> {
     };
     let mut visual_encoder = VisualEventEncoder::new();
     let mut visual_memory = VisualMemoryHnsw::default();
+    let mut visual_identity_binder = CrossModalIdentityBinder::default();
+    let visual_kvis_path: Option<PathBuf> = cfg
+        .checkpoint_path
+        .as_ref()
+        .map(|p| p.with_file_name("visual_memory.kvis"))
+        .or_else(|| {
+            cfg.vision_sock
+                .as_ref()
+                .map(|p| p.with_file_name("visual_memory.kvis"))
+        });
+    let visual_id_path: Option<PathBuf> = visual_kvis_path
+        .as_ref()
+        .map(|p| p.with_file_name("visual_identities.tsv"));
+    if let Some(ref kp) = visual_kvis_path {
+        if kp.exists() {
+            match load_visual_checkpoint(kp, &mut visual_memory) {
+                Ok(n) => eprintln!(
+                    "[kartol-daemon] KVIS0001 loaded {} visual objects from {}",
+                    n,
+                    kp.display()
+                ),
+                Err(e) => eprintln!(
+                    "[kartol-daemon] warn: failed to load KVIS0001 {}: {:?}",
+                    kp.display(),
+                    e
+                ),
+            }
+        }
+    }
+    if let Some(ref ip) = visual_id_path {
+        if ip.exists() {
+            if let Ok(n) = visual_identity_binder.load_tsv(ip) {
+                eprintln!(
+                    "[kartol-daemon] loaded {} natural Hebbian visual identity links from {}",
+                    n,
+                    ip.display()
+                );
+            }
+        }
+    }
+    let visual_peer_name: String =
+        std::env::var("KARTOL_PEER_NAME").unwrap_or_else(|_| "Erdinç".to_string());
     let mut visual_latent = VisualLatentPredictor::new(2026);
     let mut vis_dorsal_frames: u64 = 0;
     let mut vis_foveal_frames: u64 = 0;
@@ -1393,6 +1439,7 @@ fn main() -> io::Result<()> {
     let mut vis_last_peak_cell: (usize, usize, u8) = (0, 0, 0);
     let mut vis_last_object_id: u64 = 0;
     let mut vis_last_object_matched: bool = false;
+    let mut vis_last_foveal_us: u64 = 0;
     let mut vis_last_latent_err: f32 = 0.0;
     let mut vis_last_expert_label = String::new();
 
@@ -1797,6 +1844,7 @@ fn main() -> io::Result<()> {
             }
             if let Some((_hdr, fov)) = vbatch.foveal {
                 vis_foveal_frames = vis_foveal_frames.saturating_add(1);
+                vis_last_foveal_us = now_us;
                 let qv = QuantizedVec384::from_raw_q8(fov.embedding_q8, fov.embedding_scale);
                 match visual_memory.recall_or_register_q8(qv, fov.pos_3d, now_us * 1_000) {
                     RecallOutcome::Matched { object_id, .. } => {
@@ -1874,6 +1922,24 @@ fn main() -> io::Result<()> {
                     RoomInbound::HumanUtterance(text) => {
                         let sig = fnv1a_64(text.as_bytes());
                         contingency.observe_sensory(SOCIAL_CHANNEL, now_us, sig);
+                        // Natural cross-modal Hebbian identity binding (no explicit "this is X" command):
+                        // if a single human visual prototype was actively observed within the last 15s
+                        // while the conversational peer spoke, strengthen the statistical co-occurrence link.
+                        if vis_last_object_id > 0
+                            && now_us.saturating_sub(vis_last_foveal_us) <= 15_000_000
+                            && vis_last_expert_label.contains("insan")
+                        {
+                            let human_count = vis_last_expert_label
+                                .split(',')
+                                .filter(|tok| tok.trim() == "insan")
+                                .count() as u8;
+                            visual_identity_binder.observe_cooccurrence(
+                                vis_last_object_id,
+                                &visual_peer_name,
+                                human_count.max(1),
+                                now_us,
+                            );
+                        }
                         bus.dopamine = (bus.dopamine + 0.25).min(1.0);
                         if let Some((tid, _)) = pending_vocal_tag.take() {
                             let _ = stc.apply_delayed_credit(
@@ -3283,11 +3349,31 @@ fn main() -> io::Result<()> {
                             // sequence number lives on in the inflight record
                             // for answered-seq bookkeeping.
                             let tel = if vis_dorsal_frames > 0 {
+                                let light_desc = match vis_last_luma {
+                                    0..=34 => "very_dark",
+                                    35..=69 => "dim",
+                                    70..=185 => "optimal",
+                                    186..=230 => "bright",
+                                    _ => "overexposed",
+                                };
+                                let proto_pct = (u32::from(vis_last_proto_conf) * 100) / 255;
+                                let peak_pct = (u32::from(vis_last_peak_cell.2) * 100) / 255;
+                                let id_str = match visual_identity_binder.resolve(vis_last_object_id) {
+                                    Some((name, w, true)) => {
+                                        format!("{name}({:.0}%,hebbian_learned)", w * 100.0)
+                                    }
+                                    Some((name, w, false)) => {
+                                        format!("hypothesis:{name}?({:.0}%,hebbian_learning)", w * 100.0)
+                                    }
+                                    None if vis_last_object_id > 0 => {
+                                        format!("unidentified(#{})", vis_last_object_id)
+                                    }
+                                    None => "none".to_string(),
+                                };
                                 format!(
-                                    "{tel} | LIVE_VISUAL_CORTEX(stream=KOBS/1_DIRECT_CAMERA, dorsal_frames={vis_dorsal_frames}, foveal_frames={vis_foveal_frames}, luma={vis_last_luma}/255, proto_conf={vis_last_proto_conf}/255, peak_cell=({},{}):{}/255, hnsw_objects={}, active_proto_id=#{}, recalled={}, latent_pe={:.3}, expert_label=\"{}\")",
+                                    "{tel} | LIVE_VISUAL_CORTEX(stream=KOBS/1_DIRECT_CAMERA, dorsal_frames={vis_dorsal_frames}, foveal_frames={vis_foveal_frames}, light={light_desc}(luma={vis_last_luma}), proto_conf={proto_pct}%, peak_cell=({},{}):{peak_pct}%, hnsw_objects={}, active_proto_id=#{}, recalled={}, identity={id_str}, latent_pe={:.3}, detected=\"{}\")",
                                     vis_last_peak_cell.0,
                                     vis_last_peak_cell.1,
-                                    vis_last_peak_cell.2,
                                     visual_memory.len(),
                                     vis_last_object_id,
                                     vis_last_object_matched,
@@ -3558,6 +3644,18 @@ fn main() -> io::Result<()> {
                         eprintln!("warn: LLM worker queue busy; memory sidecar save deferred");
                     }
                 }
+                if let Some(ref kp) = visual_kvis_path {
+                    if !visual_memory.is_empty() {
+                        if let Err(e) = save_visual_checkpoint_atomic(kp, &visual_memory) {
+                            eprintln!("warn: periodic KVIS0001 save failed: {:?}", e);
+                        }
+                    }
+                }
+                if let Some(ref ip) = visual_id_path {
+                    if !visual_identity_binder.links.is_empty() {
+                        let _ = visual_identity_binder.save_tsv_atomic(ip);
+                    }
+                }
                 next_checkpoint_us = now_us + checkpoint_period_us;
             }
         }
@@ -3613,6 +3711,18 @@ fn main() -> io::Result<()> {
         if let (Some(worker), Some(path)) = (llm_worker.as_ref(), memory_sidecar_path.as_ref()) {
             if !worker.save_memory_sync(path, Duration::from_secs(2)) {
                 eprintln!("warn: final memory sidecar save did not ack within 2 s");
+            }
+        }
+        if let Some(ref kp) = visual_kvis_path {
+            if !visual_memory.is_empty() {
+                if let Err(e) = save_visual_checkpoint_atomic(kp, &visual_memory) {
+                    eprintln!("warn: final KVIS0001 save failed: {:?}", e);
+                }
+            }
+        }
+        if let Some(ref ip) = visual_id_path {
+            if !visual_identity_binder.links.is_empty() {
+                let _ = visual_identity_binder.save_tsv_atomic(ip);
             }
         }
     }

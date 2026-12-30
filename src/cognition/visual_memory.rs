@@ -285,6 +285,129 @@ impl VisualMemoryHnsw {
     }
 }
 
+/// Natural cross-modal Hebbian identity link (`ProtoObjectId <-> conversational peer`).
+///
+/// Follows developmental robotics / Cross-Situational Learning (CSL): no explicit
+/// "this is X" registration command is needed. When a single visual person cluster
+/// repeatedly co-occurs with an active conversational partner across multiple turns,
+/// the Hebbian association strengthens until naturally established (`weight >= 0.65`,
+/// `co_count >= 3`). Ambiguous multi-person scenes are ignored (cocktail-party guard),
+/// and competing links decay via anti-Hebbian normalization.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HebbianIdentityLink {
+    pub object_id: u64,
+    pub peer_name: String,
+    pub weight: f32,
+    pub co_count: u32,
+    pub last_seen_us: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CrossModalIdentityBinder {
+    pub links: Vec<HebbianIdentityLink>,
+}
+
+impl CrossModalIdentityBinder {
+    pub const ESTABLISHED_WEIGHT: f32 = 0.65;
+    pub const ESTABLISHED_MIN_COUNT: u32 = 3;
+
+    /// Observe natural co-occurrence between a currently visible visual `object_id`
+    /// and an active social peer (`peer_name`). Only strengthens when `person_count == 1`
+    /// (unambiguous presence); skips multi-person or empty scenes.
+    pub fn observe_cooccurrence(
+        &mut self,
+        object_id: u64,
+        peer_name: &str,
+        person_count: u8,
+        now_us: u64,
+    ) {
+        if object_id == 0 || person_count != 1 || peer_name.trim().is_empty() {
+            return;
+        }
+        // Anti-Hebbian competitive decay for other visual clusters previously linked to this peer.
+        for link in &mut self.links {
+            if link.peer_name == peer_name && link.object_id != object_id {
+                link.weight = (link.weight * 0.90).max(0.0);
+            }
+        }
+        if let Some(existing) = self
+            .links
+            .iter_mut()
+            .find(|l| l.object_id == object_id && l.peer_name == peer_name)
+        {
+            existing.weight = (existing.weight + 0.25).min(1.0);
+            existing.co_count = existing.co_count.saturating_add(1);
+            existing.last_seen_us = now_us;
+        } else {
+            self.links.push(HebbianIdentityLink {
+                object_id,
+                peer_name: peer_name.to_string(),
+                weight: 0.25,
+                co_count: 1,
+                last_seen_us: now_us,
+            });
+        }
+        self.links.retain(|l| l.weight >= 0.05);
+    }
+
+    /// Resolve the strongest cross-modal identity for `object_id`.
+    /// Returns `Some((peer_name, confidence, is_established))`.
+    pub fn resolve(&self, object_id: u64) -> Option<(&str, f32, bool)> {
+        let best = self
+            .links
+            .iter()
+            .filter(|l| l.object_id == object_id)
+            .max_by(|a, b| a.weight.total_cmp(&b.weight))?;
+        let established =
+            best.weight >= Self::ESTABLISHED_WEIGHT && best.co_count >= Self::ESTABLISHED_MIN_COUNT;
+        Some((best.peer_name.as_str(), best.weight, established))
+    }
+
+    pub fn save_tsv_atomic(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = String::from("# object_id\tpeer_name\tweight\tco_count\tlast_seen_us\n");
+        for l in &self.links {
+            let clean = l.peer_name.replace(['\t', '\n', '\r'], " ");
+            out.push_str(&format!(
+                "{}\t{}\t{:.4}\t{}\t{}\n",
+                l.object_id, clean, l.weight, l.co_count, l.last_seen_us
+            ));
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn load_tsv(&mut self, path: &std::path::Path) -> std::io::Result<usize> {
+        let txt = std::fs::read_to_string(path)?;
+        self.links.clear();
+        for line in txt.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            if let (Ok(oid), Ok(w), Ok(c), Ok(ts)) = (
+                parts[0].parse::<u64>(),
+                parts[2].parse::<f32>(),
+                parts[3].parse::<u32>(),
+                parts[4].parse::<u64>(),
+            ) {
+                self.links.push(HebbianIdentityLink {
+                    object_id: oid,
+                    peer_name: parts[1].to_string(),
+                    weight: w.clamp(0.0, 1.0),
+                    co_count: c,
+                    last_seen_us: ts,
+                });
+            }
+        }
+        Ok(self.links.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +480,24 @@ mod tests {
             RecallOutcome::Novel { object_id } => assert_ne!(object_id, oid_a),
             _ => panic!("expected Novel for distinct object B"),
         }
+    }
+
+    #[test]
+    fn cross_modal_hebbian_identity_learns_naturally_and_ignores_ambiguous_crowds() {
+        let mut binder = CrossModalIdentityBinder::default();
+        // Ambiguous 2-person scene must NOT bind identity.
+        binder.observe_cooccurrence(1, "Erdinç", 2, 1_000);
+        assert!(binder.resolve(1).is_none());
+
+        // Single-person natural co-occurrence across 3 turns establishes identity without manual commands.
+        binder.observe_cooccurrence(1, "Erdinç", 1, 2_000);
+        assert_eq!(binder.resolve(1).map(|(n, _, e)| (n, e)), Some(("Erdinç", false)));
+        binder.observe_cooccurrence(1, "Erdinç", 1, 3_000);
+        assert_eq!(binder.resolve(1).map(|(n, _, e)| (n, e)), Some(("Erdinç", false)));
+        binder.observe_cooccurrence(1, "Erdinç", 1, 4_000);
+        assert_eq!(binder.resolve(1).map(|(n, _, e)| (n, e)), Some(("Erdinç", true)));
+
+        // Unseen person #2 remains unidentified (never confused with Erdinç).
+        assert!(binder.resolve(2).is_none());
     }
 }
