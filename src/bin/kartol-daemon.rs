@@ -40,7 +40,9 @@ use kartol_core::dmn::episodic_replay::{
     MAX_LINKS, REPLAY_MIN_QUIET_WINDOWS, REPLAY_PAIR_BUFFER,
 };
 use kartol_core::gate::dentate_gate::DentateGate;
-use kartol_core::governor::{HardwareGovernor, SafetyMachine};
+use kartol_core::governor::{
+    AttentionPriorityClass, ExpertBudgetDecision, HardwareGovernor, SafetyMachine,
+};
 use kartol_core::regime::LlmBackoff;
 use kartol_core::ipc::{
     default_socket_path, tool_prefixed_summary, RoomInbound, RoomServer, SOCIAL_CHANNEL,
@@ -65,6 +67,10 @@ use kartol_core::plasticity::stdp_three_factor::{
     apply_multiplicative_scaling, AstrocyteGate, mean_alive_metaplasticity, ThreeFactorStdp,
 };
 use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
+use kartol_core::sensory::vision_protocol::{
+    AttentionRequestKind, AttentionRequestPayload, EXPERT_MASK_DINOV2, EXPERT_MASK_FACE_ID,
+    EXPERT_MASK_YOLOX, MODALITY_VISION,
+};
 use kartol_core::sensory::{
     GpuMetrics, InotifyTransducer, NvmlObserver, ProcObserver, VisionTransducer,
 };
@@ -1442,6 +1448,14 @@ fn main() -> io::Result<()> {
     let mut vis_last_foveal_us: u64 = 0;
     let mut vis_last_latent_err: f32 = 0.0;
     let mut vis_last_expert_label = String::new();
+    let mut vis_next_req_id: u32 = 1;
+    let mut vis_inflight_req_us: Option<u64> = None;
+    let mut vis_bootstrap_sent: bool = false;
+    let mut vis_deferred_req: Option<(AttentionPriorityClass, AttentionRequestPayload, u64)> = None;
+    let vis_critical_urgency_thr: u8 = std::env::var("KARTOL_VIS_CRITICAL_URGENCY")
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(210);
 
     // Pre-allocated DMN replay scratch buffers (zero heap in loop).
     let mut dmn_links = [AssocLink::default(); MAX_LINKS];
@@ -1819,8 +1833,37 @@ fn main() -> io::Result<()> {
         }
 
         // 2b) Poll shared room Unix socket (non-blocking) & delayed LLM worker responses.
-        // Phase 20 Step 1B: non-blocking latest-frame-wins KOBS/1 visual poll (zero heap).
+        // Phase 20 Step 1B + Event-Triggered Arbitration: zero-heap latest-frame-wins KOBS/1 poll.
         if let Some(ref mut vt) = vision_transducer {
+            // Expire timed-out inflight attention request (1.5 s) so a dropped datagram never stalls attention.
+            if let Some(ts) = vis_inflight_req_us {
+                if now_us.saturating_sub(ts) > 1_500_000 {
+                    vis_inflight_req_us = None;
+                }
+            }
+            // Dispatch any deferred attention request once LLM finishes (if still fresh <= 2.5 s).
+            if !llm_busy {
+                if let Some((prio, mut req, created_us)) = vis_deferred_req.take() {
+                    if now_us.saturating_sub(created_us) <= 2_500_000 {
+                        let inflight = u8::from(vis_inflight_req_us.is_some());
+                        if governor.evaluate_expert_budget(
+                            llm_busy,
+                            prio,
+                            req.urgency_q8,
+                            inflight,
+                            vis_critical_urgency_thr,
+                        ) == ExpertBudgetDecision::Allow
+                        {
+                            req.request_id = vis_next_req_id;
+                            vis_next_req_id = vis_next_req_id.wrapping_add(1).max(1);
+                            if vt.send_attention_request(now_us * 1_000, &req) {
+                                vis_inflight_req_us = Some(now_us);
+                            }
+                        }
+                    }
+                }
+            }
+
             let vbatch = vt.poll_latest();
             if let Some((_hdr, dorsal)) = vbatch.dorsal {
                 vis_dorsal_frames = vis_dorsal_frames.saturating_add(1);
@@ -1838,24 +1881,81 @@ fn main() -> io::Result<()> {
                 if vis_sal > 0.15 {
                     workspace.submit(WorkspaceChannel::VisualPerception, (vis_sal * 1.4).min(2.0));
                 }
-                if let Some(req) = visual_encoder.maybe_emit_attention_request(&dorsal) {
-                    let _ = vt.send_attention_request(now_us * 1_000, &req);
+
+                // One-time startup scene bootstrap request after first dorsal frame arrives.
+                let maybe_req: Option<(AttentionPriorityClass, AttentionRequestPayload)> =
+                    if !vis_bootstrap_sent && vis_dorsal_frames >= 3 {
+                        vis_bootstrap_sent = true;
+                        Some((
+                            AttentionPriorityClass::SafetyOrNewHuman,
+                            AttentionRequestPayload {
+                                frame_id: dorsal.frame_id,
+                                roi_norm: [0, 0, 65535, 65535],
+                                urgency_q8: 220,
+                                request_kind: AttentionRequestKind::SemanticExpert,
+                                expert_mask: EXPERT_MASK_YOLOX
+                                    | EXPERT_MASK_DINOV2
+                                    | EXPERT_MASK_FACE_ID,
+                                modality_id: MODALITY_VISION,
+                                request_id: 0,
+                            },
+                        ))
+                    } else {
+                        visual_encoder.maybe_emit_attention_request(&dorsal).map(|req| {
+                            let prio = if req.urgency_q8 >= vis_critical_urgency_thr {
+                                AttentionPriorityClass::SafetyOrNewHuman
+                            } else {
+                                AttentionPriorityClass::NoveltyOrLatentSurprise
+                            };
+                            (prio, req)
+                        })
+                    };
+
+                if let Some((prio, mut req)) = maybe_req {
+                    let inflight = u8::from(vis_inflight_req_us.is_some());
+                    match governor.evaluate_expert_budget(
+                        llm_busy,
+                        prio,
+                        req.urgency_q8,
+                        inflight,
+                        vis_critical_urgency_thr,
+                    ) {
+                        ExpertBudgetDecision::Allow => {
+                            req.request_id = vis_next_req_id;
+                            vis_next_req_id = vis_next_req_id.wrapping_add(1).max(1);
+                            if vt.send_attention_request(now_us * 1_000, &req) {
+                                vis_inflight_req_us = Some(now_us);
+                            }
+                        }
+                        ExpertBudgetDecision::DeferWhileLlmBusy => {
+                            vis_deferred_req = Some((prio, req, now_us));
+                        }
+                        ExpertBudgetDecision::CoalesceInflight
+                        | ExpertBudgetDecision::DenyPressure => {}
+                    }
                 }
             }
             if let Some((_hdr, fov)) = vbatch.foveal {
                 vis_foveal_frames = vis_foveal_frames.saturating_add(1);
                 vis_last_foveal_us = now_us;
+                vis_inflight_req_us = None;
                 let qv = QuantizedVec384::from_raw_q8(fov.embedding_q8, fov.embedding_scale);
-                match visual_memory.recall_or_register_q8(qv, fov.pos_3d, now_us * 1_000) {
+                let is_novel = match visual_memory.recall_or_register_q8(
+                    qv,
+                    fov.pos_3d,
+                    now_us * 1_000,
+                ) {
                     RecallOutcome::Matched { object_id, .. } => {
                         vis_last_object_id = object_id;
                         vis_last_object_matched = true;
+                        false
                     }
                     RecallOutcome::Novel { object_id } => {
                         vis_last_object_id = object_id;
                         vis_last_object_matched = false;
+                        true
                     }
-                }
+                };
                 let mut z_f32 = [0.0f32; VISUAL_EMB_DIM];
                 for i in 0..VISUAL_EMB_DIM {
                     z_f32[i] = f32::from(fov.embedding_q8[i]) * fov.embedding_scale;
@@ -1863,8 +1963,48 @@ fn main() -> io::Result<()> {
                 let verr = visual_latent.observe_and_update(&z_f32, 0.05);
                 vis_last_latent_err = verr.e_latent;
                 let _ = visual_latent.predict(&z_f32, &[0.0f32; VISUAL_ACTION_DIM]);
+
+                // Two-stage cognitive feedback: elevated latent prediction error or a novel
+                // unlabeled object escalates to semantic/face expert (gated by HardwareGovernor).
+                if is_novel || verr.e_latent >= 0.35 {
+                    workspace.submit(
+                        WorkspaceChannel::VisualPerception,
+                        (0.45 + verr.e_latent).min(2.0),
+                    );
+                    let mut esc = AttentionRequestPayload {
+                        frame_id: fov.frame_id,
+                        roi_norm: fov.roi_norm,
+                        urgency_q8: ((0.5 + verr.e_latent * 0.5).clamp(0.0, 1.0) * 255.0) as u8,
+                        request_kind: AttentionRequestKind::SemanticExpert,
+                        expert_mask: EXPERT_MASK_YOLOX | EXPERT_MASK_FACE_ID,
+                        modality_id: MODALITY_VISION,
+                        request_id: 0,
+                    };
+                    match governor.evaluate_expert_budget(
+                        llm_busy,
+                        AttentionPriorityClass::NoveltyOrLatentSurprise,
+                        esc.urgency_q8,
+                        0,
+                        vis_critical_urgency_thr,
+                    ) {
+                        ExpertBudgetDecision::Allow => {
+                            esc.request_id = vis_next_req_id;
+                            vis_next_req_id = vis_next_req_id.wrapping_add(1).max(1);
+                            if vt.send_attention_request(now_us * 1_000, &esc) {
+                                vis_inflight_req_us = Some(now_us);
+                            }
+                        }
+                        ExpertBudgetDecision::DeferWhileLlmBusy => {
+                            vis_deferred_req =
+                                Some((AttentionPriorityClass::NoveltyOrLatentSurprise, esc, now_us));
+                        }
+                        ExpertBudgetDecision::CoalesceInflight
+                        | ExpertBudgetDecision::DenyPressure => {}
+                    }
+                }
             }
             if let Some((_hdr, lbl)) = vbatch.expert_label {
+                vis_inflight_req_us = None;
                 // Wireheading lock: expert labels attach provenance_expert=true metadata ONLY,
                 // never mutating SelfModel confidence or granting self-reward.
                 let n = usize::from(lbl.label_len).min(32);

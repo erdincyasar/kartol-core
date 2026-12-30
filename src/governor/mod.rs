@@ -13,6 +13,27 @@ pub enum SafetyMachine {
     Recovering,
 }
 
+/// Distinct cognitive priority classes for heavy sensory experts (calibrated separately
+/// from raw `urgency_q8` so latent prediction error never falsely preempts active LLM decode).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttentionPriorityClass {
+    /// Safety / TTC / newly arrived human / direct user visual query.
+    SafetyOrNewHuman,
+    /// Novel unlabeled object or elevated latent prediction error.
+    NoveltyOrLatentSurprise,
+    /// Routine background refresh or low-salience curiosity.
+    RoutineRefresh,
+}
+
+/// Cognitive resource arbitration outcome for heavy sensory experts (zero heap).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpertBudgetDecision {
+    Allow,
+    DeferWhileLlmBusy,
+    CoalesceInflight,
+    DenyPressure,
+}
+
 pub struct HardwareGovernor {
     pub state: SafetyMachine,
     pub metabolic_throttle: f32,
@@ -180,6 +201,42 @@ impl HardwareGovernor {
             }
         }
         true
+    }
+
+    /// Single-authority Cognitive Resource Arbiter gate for heavy sensory experts
+    /// (YOLOX-S, DINOv2, YuNet+SFace, and future ASR/VLM). Zero-heap, serotonin-independent.
+    ///
+    /// - `SafetyMachine::Braked`: always denies heavy experts (dorsal perception continues).
+    /// - `inflight_experts >= 1`: coalesces until current expert completes or times out.
+    /// - `llm_busy == true`: defers `NoveltyOrLatentSurprise` and `RoutineRefresh` so Qwen4
+    ///   decode/prefill is never starved; allows `SafetyOrNewHuman` only when urgency clears
+    ///   the calibrated threshold (`critical_urgency_threshold`, default 210).
+    pub fn evaluate_expert_budget(
+        &self,
+        llm_busy: bool,
+        priority: AttentionPriorityClass,
+        urgency_q8: u8,
+        inflight_experts: u8,
+        critical_urgency_threshold: u8,
+    ) -> ExpertBudgetDecision {
+        if self.state == SafetyMachine::Braked {
+            return ExpertBudgetDecision::DenyPressure;
+        }
+        if inflight_experts >= 1 {
+            return ExpertBudgetDecision::CoalesceInflight;
+        }
+        if llm_busy {
+            match priority {
+                AttentionPriorityClass::SafetyOrNewHuman
+                    if urgency_q8 >= critical_urgency_threshold =>
+                {
+                    ExpertBudgetDecision::Allow
+                }
+                _ => ExpertBudgetDecision::DeferWhileLlmBusy,
+            }
+        } else {
+            ExpertBudgetDecision::Allow
+        }
     }
 }
 

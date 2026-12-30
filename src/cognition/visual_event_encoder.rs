@@ -10,7 +10,8 @@ use crate::arena::synapse_slab::SynapseSlabAllocator;
 use crate::cognition::global_workspace::GW_FEATURES;
 use crate::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 use crate::sensory::vision_protocol::{
-    AttentionRequestKind, AttentionRequestPayload, DorsalObservationPayload,
+    AttentionRequestKind, AttentionRequestPayload, DorsalObservationPayload, EXPERT_MASK_DINOV2,
+    MODALITY_VISION,
 };
 
 /// Start neuron ID for `REGION_VISUAL` (disjoint from `0..384`).
@@ -42,6 +43,9 @@ pub struct VisualEventEncoder {
     sustained_high_frames: u8,
     /// Last dominant 8x8 cell index (`0..64`) for spatial persistence.
     last_peak_cell: u8,
+    /// Zero-heap 8x8 Inhibition-of-Return / habituation cooldown (frames remaining per cell).
+    /// Suppresses repeated attention storms on a static object while keeping new regions instant.
+    ior_cooldown: [u8; 64],
 }
 
 impl Default for VisualEventEncoder {
@@ -51,6 +55,7 @@ impl Default for VisualEventEncoder {
             attention_salience_threshold: 0.45,
             sustained_high_frames: 0,
             last_peak_cell: 0,
+            ior_cooldown: [0u8; 64],
         }
     }
 }
@@ -62,6 +67,7 @@ impl VisualEventEncoder {
             attention_salience_threshold: 0.45,
             sustained_high_frames: 0,
             last_peak_cell: 0,
+            ior_cooldown: [0u8; 64],
         }
     }
 
@@ -172,13 +178,18 @@ impl VisualEventEncoder {
         }
     }
 
-    /// Short-window temporal persistence filter: suppresses single-frame flashes and
-    /// emits a top-down [`AttentionRequestPayload`] only after [`ATTENTION_SUSTAIN_FRAMES`]
-    /// consecutive high-salience frames in a consistent spatial neighborhood.
+    /// Short-window temporal persistence + 8x8 Inhibition-of-Return (IOR) habituation filter:
+    /// suppresses single-frame flashes AND static-region request storms while keeping novel
+    /// spatial regions immediate.
     pub fn maybe_emit_attention_request(
         &mut self,
         obs: &DorsalObservationPayload,
     ) -> Option<AttentionRequestPayload> {
+        // Decay IOR habituation map every dorsal frame (zero heap).
+        for c in &mut self.ior_cooldown {
+            *c = c.saturating_sub(1);
+        }
+
         let salience = self.compute_dorsal_salience(obs);
         if salience < self.attention_salience_threshold {
             self.sustained_high_frames = 0;
@@ -194,6 +205,12 @@ impl VisualEventEncoder {
                 peak_idx = i;
             }
         }
+        // If this spatial cell is still habituated (IOR active), do not re-spam the same static spot.
+        if self.ior_cooldown[peak_idx] > 0 {
+            self.sustained_high_frames = 0;
+            return None;
+        }
+
         let px = (peak_idx % 8) as i32;
         let py = (peak_idx / 8) as i32;
         let lx = (self.last_peak_cell as usize % 8) as i32;
@@ -208,12 +225,21 @@ impl VisualEventEncoder {
         self.last_peak_cell = peak_idx as u8;
 
         if self.sustained_high_frames >= ATTENTION_SUSTAIN_FRAMES {
-            // Reset counter so requests are paced rather than firing every single frame.
+            // Reset counter and apply 8x8 IOR (~4 s at 15 FPS) on the attended cell + immediate neighbors.
             self.sustained_high_frames = 0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let nx = px + dx;
+                    let ny = py + dy;
+                    if (0..8).contains(&nx) && (0..8).contains(&ny) {
+                        let idx = (ny as usize) * 8 + (nx as usize);
+                        self.ior_cooldown[idx] = self.ior_cooldown[idx].max(60);
+                    }
+                }
+            }
             let roi = if obs.proto_roi_norm[2] > 0 && obs.proto_roi_norm[3] > 0 {
                 obs.proto_roi_norm
             } else {
-                // Derive normalized ROI from peak 8x8 cell with margin.
                 let cell_w = 65535u16 / 8;
                 let u = ((px as u16).saturating_mul(cell_w)).saturating_sub(cell_w / 4);
                 let v = ((py as u16).saturating_mul(cell_w)).saturating_sub(cell_w / 4);
@@ -224,6 +250,9 @@ impl VisualEventEncoder {
                 roi_norm: roi,
                 urgency_q8: (salience * 255.0).clamp(0.0, 255.0) as u8,
                 request_kind: AttentionRequestKind::FovealEncode,
+                expert_mask: EXPERT_MASK_DINOV2,
+                modality_id: MODALITY_VISION,
+                request_id: 0,
             })
         } else {
             None

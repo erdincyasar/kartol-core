@@ -126,7 +126,23 @@ impl VisionTransducer {
         // Bound drain iterations per tick so a flood can never starve the SNN loop.
         for _ in 0..256 {
             let recv_res = match &mut self.socket {
-                VisionSocket::Unix { sock, .. } => sock.recv(&mut self.rx_buf),
+                VisionSocket::Unix { sock, peer_path, .. } => {
+                    match sock.recv_from(&mut self.rx_buf) {
+                        Ok((n, addr)) => {
+                            if let Some(p) = addr.as_pathname() {
+                                let should_update = match peer_path.as_deref() {
+                                    Some(cur) => cur != p,
+                                    None => true,
+                                };
+                                if should_update {
+                                    *peer_path = Some(p.to_path_buf());
+                                }
+                            }
+                            Ok(n)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 VisionSocket::Udp { sock, peer_addr } => match sock.recv_from(&mut self.rx_buf) {
                     Ok((n, src)) => {
                         if peer_addr.is_none() {

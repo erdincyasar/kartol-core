@@ -18,7 +18,19 @@ pub const DORSAL_PAYLOAD_BYTES: usize = 132;
 pub const FOVEAL_PAYLOAD_BYTES: usize = 416;
 pub const EXPERT_LABEL_PAYLOAD_BYTES: usize = 52;
 pub const ATTENTION_REQ_PAYLOAD_BYTES: usize = 20;
+pub const ATTENTION_REQ_PAYLOAD_BYTES_EXT: usize = 24;
 pub const HEALTH_TELEM_PAYLOAD_BYTES: usize = 12;
+
+/// Expert bitmask carried in `AttentionRequestPayload::expert_mask`.
+pub const EXPERT_MASK_YOLOX: u8 = 1 << 0;
+pub const EXPERT_MASK_DINOV2: u8 = 1 << 1;
+pub const EXPERT_MASK_FACE_ID: u8 = 1 << 2;
+pub const EXPERT_MASK_VLM: u8 = 1 << 3;
+
+/// Sensory modality discriminator carried in `AttentionRequestPayload::modality_id`.
+pub const MODALITY_VISION: u8 = 0;
+pub const MODALITY_AUDITION: u8 = 1;
+pub const MODALITY_TOUCH: u8 = 2;
 
 /// Protocol capability/state bitflags carried in [`KobsHeader::flags`].
 pub const KOBS_FLAG_CAMERA_MOVING: u16 = 1 << 0;
@@ -180,13 +192,19 @@ impl Default for ExpertLabelPayload {
     }
 }
 
-/// Top-down attention / saccade / expert request from `kartol-core` (20 bytes).
+/// Top-down attention / saccade / expert request from `kartol-core` (20 B legacy / 24 B extended).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct AttentionRequestPayload {
     pub frame_id: u64,
     pub roi_norm: [u16; 4],
     pub urgency_q8: u8,
     pub request_kind: AttentionRequestKind,
+    /// Bitmask of specific experts requested (`EXPERT_MASK_*`); `0` falls back to `request_kind`.
+    pub expert_mask: u8,
+    /// Sensory modality (`MODALITY_VISION=0`, `MODALITY_AUDITION=1`, `MODALITY_TOUCH=2`).
+    pub modality_id: u8,
+    /// Monotonic correlation ID for matching expert responses (`0` in legacy 20 B packets).
+    pub request_id: u32,
 }
 
 /// Adapter health & thermal telemetry (12 bytes).
@@ -414,7 +432,8 @@ pub fn encode_attention_request(
     timestamp_ns: u64,
     p: &AttentionRequestPayload,
 ) -> Result<usize, KobsError> {
-    let total = KOBS_HEADER_BYTES + ATTENTION_REQ_PAYLOAD_BYTES;
+    let payload_len = ATTENTION_REQ_PAYLOAD_BYTES_EXT;
+    let total = KOBS_HEADER_BYTES + payload_len;
     if out.len() < total {
         return Err(KobsError::BufferTooSmall);
     }
@@ -425,14 +444,16 @@ pub fn encode_attention_request(
     }
     body[16] = p.urgency_q8;
     body[17] = p.request_kind as u8;
-    write_u16(body, 18, 0);
+    body[18] = p.expert_mask;
+    body[19] = p.modality_id;
+    write_u32(body, 20, p.request_id);
     Ok(finalize_packet(
         out,
         KobsMsgType::AttentionRequest,
         flags,
         sequence,
         timestamp_ns,
-        ATTENTION_REQ_PAYLOAD_BYTES,
+        payload_len,
     ))
 }
 
@@ -568,7 +589,9 @@ pub fn decode_packet(buf: &[u8]) -> Result<KobsPacket, KobsError> {
             Ok(KobsPacket::ExpertLabel(hdr, p))
         }
         KobsMsgType::AttentionRequest => {
-            if payload_len != ATTENTION_REQ_PAYLOAD_BYTES {
+            if payload_len != ATTENTION_REQ_PAYLOAD_BYTES
+                && payload_len != ATTENTION_REQ_PAYLOAD_BYTES_EXT
+            {
                 return Err(KobsError::PayloadLengthMismatch);
             }
             let mut roi_norm = [0u16; 4];
@@ -577,11 +600,19 @@ pub fn decode_packet(buf: &[u8]) -> Result<KobsPacket, KobsError> {
             }
             let kind = AttentionRequestKind::from_u8(body[17])
                 .ok_or(KobsError::UnknownMsgType(u16::from(body[17])))?;
+            let request_id = if payload_len == ATTENTION_REQ_PAYLOAD_BYTES_EXT {
+                read_u32(body, 20)
+            } else {
+                0
+            };
             let p = AttentionRequestPayload {
                 frame_id: read_u64(body, 0),
                 roi_norm,
                 urgency_q8: body[16],
                 request_kind: kind,
+                expert_mask: body[18],
+                modality_id: body[19],
+                request_id,
             };
             Ok(KobsPacket::AttentionRequest(hdr, p))
         }
@@ -655,10 +686,11 @@ mod tests {
             roi_norm: [1000, 2000, 3000, 4000],
             urgency_q8: 220,
             request_kind: AttentionRequestKind::FovealEncode,
+            ..AttentionRequestPayload::default()
         };
         let mut buf = [0u8; KOBS_MAX_PACKET_BYTES];
         let n = encode_attention_request(&mut buf, 0, 9, 555_000, &req).expect("encode");
-        assert_eq!(n, KOBS_HEADER_BYTES + ATTENTION_REQ_PAYLOAD_BYTES);
+        assert_eq!(n, KOBS_HEADER_BYTES + ATTENTION_REQ_PAYLOAD_BYTES_EXT);
 
         match decode_packet(&buf[..n]).expect("decode") {
             KobsPacket::AttentionRequest(hdr, got) => {
@@ -712,6 +744,63 @@ mod tests {
         match decode_packet(&buf[..n2]).expect("decode_expert") {
             KobsPacket::ExpertLabel(_, got) => assert_eq!(got, lbl),
             _ => panic!("expected ExpertLabel"),
+        }
+    }
+
+    #[test]
+    fn kobs_attention_request_24b_extended_and_20b_legacy_backward_compat() {
+        // 1) Extended 24-byte roundtrip with expert_mask, modality_id, and request_id.
+        let req_ext = AttentionRequestPayload {
+            frame_id: 555,
+            roi_norm: [1000, 2000, 12000, 14000],
+            urgency_q8: 215,
+            request_kind: AttentionRequestKind::SemanticExpert,
+            expert_mask: EXPERT_MASK_YOLOX | EXPERT_MASK_FACE_ID,
+            modality_id: MODALITY_VISION,
+            request_id: 9001,
+        };
+        let mut buf = [0u8; KOBS_MAX_PACKET_BYTES];
+        let n = encode_attention_request(&mut buf, 0, 7, 123_456, &req_ext).expect("encode_ext");
+        assert_eq!(n, KOBS_HEADER_BYTES + ATTENTION_REQ_PAYLOAD_BYTES_EXT);
+        match decode_packet(&buf[..n]).expect("decode_ext") {
+            KobsPacket::AttentionRequest(hdr, got) => {
+                assert_eq!(hdr.payload_len as usize, ATTENTION_REQ_PAYLOAD_BYTES_EXT);
+                assert_eq!(got, req_ext);
+            }
+            _ => panic!("expected AttentionRequest"),
+        }
+
+        // 2) Hand-built legacy 20-byte KOBS/1 packet must decode cleanly with request_id == 0.
+        let mut legacy = [0u8; KOBS_MAX_PACKET_BYTES];
+        let body = &mut legacy[KOBS_HEADER_BYTES..KOBS_HEADER_BYTES + ATTENTION_REQ_PAYLOAD_BYTES];
+        write_u64(body, 0, 777);
+        write_u16(body, 8, 100);
+        write_u16(body, 10, 200);
+        write_u16(body, 12, 3000);
+        write_u16(body, 14, 4000);
+        body[16] = 180;
+        body[17] = AttentionRequestKind::FovealEncode as u8;
+        write_u16(body, 18, 0);
+        let n_leg = finalize_packet(
+            &mut legacy,
+            KobsMsgType::AttentionRequest,
+            0,
+            8,
+            222_333,
+            ATTENTION_REQ_PAYLOAD_BYTES,
+        );
+        assert_eq!(n_leg, KOBS_HEADER_BYTES + ATTENTION_REQ_PAYLOAD_BYTES);
+        match decode_packet(&legacy[..n_leg]).expect("decode_legacy_20b") {
+            KobsPacket::AttentionRequest(hdr, got) => {
+                assert_eq!(hdr.payload_len as usize, ATTENTION_REQ_PAYLOAD_BYTES);
+                assert_eq!(got.frame_id, 777);
+                assert_eq!(got.urgency_q8, 180);
+                assert_eq!(got.request_kind, AttentionRequestKind::FovealEncode);
+                assert_eq!(got.expert_mask, 0);
+                assert_eq!(got.modality_id, 0);
+                assert_eq!(got.request_id, 0);
+            }
+            _ => panic!("expected legacy AttentionRequest"),
         }
     }
 }
