@@ -617,40 +617,44 @@ fn social_decision_allows_proactive_outreach(
     }
 }
 
-/// Phase 22 Step 2: causal attribution window (120 s) and short direct-reply
-/// window (25 s). NOTE: temporal proximity alone is a heuristic, so attribution
-/// is strengthened by requiring at least one of:
-/// 1. an active pending probe (`has_pending_probe == true`),
-/// 2. topical/lexical reply overlap (`hybrid_similarity >= 0.15`) with Kartol's
-///    last delivered broadcast, OR
-/// 3. a short direct acknowledgment/correction (`<= 60` chars) within `25 s`.
+/// Phase 22 Step 2: causal attribution windows.
+///
+/// NOTE: Without an explicit client-supplied `reply_to_broadcast_id`, turn-adjacency
+/// is a bounded heuristic (not guaranteed causal identity). To avoid false attribution
+/// from unrelated short remarks (e.g. a stray `"tamam"`), attribution requires:
+/// 1. Explicit `reply_to_broadcast_id == Some(bid)` (exact causal match), OR
+/// 2. Within `120 s` AND (`has_pending_probe` OR topical/lexical reply overlap `>= 0.15`), OR
+/// 3. Within a tight `10 s` immediate-reaction window AND short (`<= 60` chars) AND
+///    strong explicit valence (`|valence_pe| >= 0.35`).
 const SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US: u64 = 120_000_000;
-const SOCIAL_FEEDBACK_SHORT_REPLY_WINDOW_US: u64 = 25_000_000;
+const SOCIAL_FEEDBACK_IMMEDIATE_WINDOW_US: u64 = 10_000_000;
 const SOCIAL_FEEDBACK_MIN_REPLY_SIMILARITY: f32 = 0.15;
+const SOCIAL_FEEDBACK_IMMEDIATE_MIN_VALENCE: f32 = 0.35;
 
-/// Returns `Some(SocialFeedbackKind)` ONLY when the human utterance is causally
-/// correlated with Kartol's last delivered broadcast (pending probe, lexical/topic
-/// reply overlap, or short direct reply within 25 s). Long unrelated topic shifts
-/// inside the 120 s window return `None` so `theta_speak` is not spuriously shifted.
 fn attribute_human_feedback_for_calibration(
     last_broadcast: Option<&(u64, u64, u64, SocialAction, ClaimFingerprint)>,
     now_us: u64,
     human_text: &str,
     valence_pe: f32,
     has_pending_probe: bool,
+    reply_to_broadcast_id: Option<u64>,
 ) -> Option<SocialFeedbackKind> {
-    let (_bid, _tid, emitted_us, _action, broadcast_fp) = last_broadcast?;
-    let dt_us = now_us.saturating_sub(*emitted_us);
-    if dt_us > SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US {
-        return None;
-    }
-    let reply_fp = ClaimFingerprint::from_text(human_text, None);
-    let has_topic_overlap =
-        reply_fp.hybrid_similarity(broadcast_fp) >= SOCIAL_FEEDBACK_MIN_REPLY_SIMILARITY;
-    let is_short_direct_reply =
-        dt_us <= SOCIAL_FEEDBACK_SHORT_REPLY_WINDOW_US && human_text.trim().chars().count() <= 60;
-    if !has_pending_probe && !has_topic_overlap && !is_short_direct_reply {
-        return None;
+    let (bid, _tid, emitted_us, _action, broadcast_fp) = last_broadcast?;
+    let explicit_match = reply_to_broadcast_id.map(|r| r == *bid).unwrap_or(false);
+    if !explicit_match {
+        let dt_us = now_us.saturating_sub(*emitted_us);
+        if dt_us > SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US {
+            return None;
+        }
+        let reply_fp = ClaimFingerprint::from_text(human_text, None);
+        let has_topic_overlap =
+            reply_fp.hybrid_similarity(broadcast_fp) >= SOCIAL_FEEDBACK_MIN_REPLY_SIMILARITY;
+        let is_strong_immediate = dt_us <= SOCIAL_FEEDBACK_IMMEDIATE_WINDOW_US
+            && human_text.trim().chars().count() <= 60
+            && valence_pe.abs() >= SOCIAL_FEEDBACK_IMMEDIATE_MIN_VALENCE;
+        if !has_pending_probe && !has_topic_overlap && !is_strong_immediate {
+            return None;
+        }
     }
     if valence_pe > 0.15 {
         Some(SocialFeedbackKind::PositiveEngagement {
@@ -662,6 +666,144 @@ fn attribute_human_feedback_for_calibration(
         })
     } else {
         None
+    }
+}
+
+/// Phase 22 Steps 1–3: unified production proactive outreach pipeline executed
+/// by `kartol-daemon` when an autonomous (non-human-initiated) LLM response lands.
+///
+/// Runs: `InnerThoughtGuard` → `SocialParticipationLayer` (`θ_speak`/`θ_interrupt`
+/// + `WAIT`/`OBSERVE` hold) → `RoomServer::broadcast_utterance_with_causal_ids` →
+/// verified `record_verified_broadcast` → real `ThoughtRecord` sync callback.
+#[allow(clippy::too_many_arguments)]
+fn execute_proactive_outreach_pipeline<F>(
+    now_us: u64,
+    origin_event_id: u64,
+    summon_id: u64,
+    generation: u64,
+    clean_utterance: &str,
+    evidence_summary: &str,
+    evidence_display: &str,
+    verdict: VerdictKind,
+    confidence: f32,
+    is_critical_alert: bool,
+    sp_salience: f32,
+    sp_novelty: f32,
+    self_uncertainty: f32,
+    calibration_ece: f32,
+    human_floor: HumanFloorState,
+    peer_present: bool,
+    guard: &mut InnerThoughtGuard,
+    sp: &mut SocialParticipationLayer,
+    room: Option<&mut RoomServer>,
+    mut sync_thought: F,
+) -> (
+    bool,
+    Option<SocialParticipationDecision>,
+    Option<(u64, u64, u64, SocialAction, ClaimFingerprint)>,
+)
+where
+    F: FnMut(u64, u32, &str, &str),
+{
+    let (decision, fp) = guard.evaluate_proactive_outreach(
+        now_us,
+        origin_event_id,
+        summon_id,
+        generation,
+        clean_utterance,
+        evidence_summary,
+        None,
+        confidence,
+        matches!(verdict, VerdictKind::Refuted),
+    );
+    let (thought_id, revision_id) = match decision {
+        BroadcastGateDecision::Allow {
+            thought_id,
+            revision_id,
+        } => (thought_id, revision_id),
+        _ => return (false, None, None),
+    };
+
+    let live_sp = sp.evaluate(&SocialParticipationInputs {
+        salience: sp_salience.clamp(0.0, 1.0),
+        novelty: sp_novelty.clamp(0.0, 1.0),
+        urgency: if is_critical_alert { 0.96 } else { 0.15 },
+        self_confidence: confidence.clamp(0.0, 1.0),
+        self_uncertainty: self_uncertainty.clamp(0.0, 1.0),
+        calibration_ece: calibration_ece.clamp(0.0, 1.0),
+        contradiction_bonus: if matches!(verdict, VerdictKind::Refuted) {
+            0.8
+        } else {
+            0.0
+        },
+        redundancy_penalty: 0.0,
+        human_floor,
+        trp_readiness: if matches!(human_floor, HumanFloorState::Speaking) {
+            0.05
+        } else {
+            1.0
+        },
+        brp_readiness: 0.0,
+        has_unexpressed_candidate: true,
+        peer_present,
+    });
+
+    if !social_decision_allows_proactive_outreach(&live_sp, is_critical_alert) {
+        if matches!(live_sp.chosen, SocialAction::Observe | SocialAction::Think) {
+            let _ = guard.reservoir.set_status(
+                thought_id,
+                kartol_core::cognition::ThoughtStatus::Covert,
+                now_us,
+            );
+        }
+        if let Some(rec) = guard.reservoir.get(thought_id) {
+            sync_thought(rec.thought_id, rec.revision_id, rec.status.as_str(), evidence_display);
+        }
+        return (false, Some(live_sp), None);
+    }
+
+    let Some(room) = room else {
+        if let Some(rec) = guard.reservoir.get(thought_id) {
+            sync_thought(rec.thought_id, rec.revision_id, rec.status.as_str(), evidence_display);
+        }
+        return (false, Some(live_sp), None);
+    };
+
+    let expected_bid = Some(guard.hot_ring.next_broadcast_id());
+    let delivery = room.broadcast_utterance_with_causal_ids(
+        now_us / 1_000,
+        verdict.as_str(),
+        confidence,
+        clean_utterance,
+        evidence_display,
+        Some(thought_id),
+        expected_bid,
+    );
+    let delivered = delivery.is_delivered();
+    let fp_attr = fp.clone();
+    if let Some(bid) = guard.record_verified_broadcast(
+        now_us,
+        origin_event_id,
+        summon_id,
+        generation,
+        thought_id,
+        revision_id,
+        fp,
+        delivered,
+    ) {
+        if let Some(rec) = guard.reservoir.get(thought_id) {
+            sync_thought(rec.thought_id, rec.revision_id, rec.status.as_str(), clean_utterance);
+        }
+        (
+            true,
+            Some(live_sp),
+            Some((bid, thought_id, now_us, live_sp.chosen, fp_attr)),
+        )
+    } else {
+        if let Some(rec) = guard.reservoir.get(thought_id) {
+            sync_thought(rec.thought_id, rec.revision_id, rec.status.as_str(), evidence_display);
+        }
+        (false, Some(live_sp), None)
     }
 }
 
@@ -2275,6 +2417,7 @@ fn main() -> io::Result<()> {
                             &text,
                             soc_out.valence_pe,
                             pending_vocal_tag.is_some(),
+                            None,
                         ) {
                             social_participation.calibrate(fb);
                             last_attributed_broadcast = None;
@@ -2554,9 +2697,8 @@ fn main() -> io::Result<()> {
                     } else {
                         sanitize_room_utterance(&v.utterance)
                     };
-                    // ADR v2 Phase 1 + Phase 2 (cold-path): evaluate causal inner-thought,
-                    // indexed claim archive, AND live SocialParticipationLayer (θ_speak / θ_interrupt
-                    // + WAIT/OBSERVE hold). Keep EventId strictly distinct from SummonId (resp.tag_id).
+                    // ADR v2 Phase 1–3: execute unified proactive outreach pipeline
+                    // (or direct human reply path). Keep EventId distinct from SummonId.
                     let origin_event_id = inflight_summon_event_id
                         .take()
                         .unwrap_or_else(|| inner_thought_guard.allocate_event_id());
@@ -2566,157 +2708,43 @@ fn main() -> io::Result<()> {
                         .as_ref()
                         .map(|r| r.peer_count() > 0)
                         .unwrap_or(false);
-                    let mut pending_broadcast_meta: Option<(u64, u32, ClaimFingerprint, SocialAction)> =
-                        None;
-                    let outreach_permitted = if resp.is_human_initiated {
-                        // Direct human replies are NEVER suppressed by proactive dedup or WAIT/OBSERVE;
-                        // only protect against duplicate (summon_id, generation_id) broadcast.
-                        broadcastable
+                    if resp.is_human_initiated {
+                        let human_ok = broadcastable
+                            && !v.utterance.trim().is_empty()
                             && !inner_thought_guard
                                 .hot_ring
-                                .has_summon_generation(resp.tag_id, resp.generation)
-                    } else if !broadcastable
-                        || v.intent.is_silent()
-                        || efference_utt.is_empty()
-                        || proactive_text_is_repetitive(&last_proactive_utterance, &efference_utt)
-                    {
-                        false
-                    } else {
-                        let (decision, fp) = inner_thought_guard.evaluate_proactive_outreach(
-                            now_us,
-                            origin_event_id,
-                            resp.tag_id,
-                            resp.generation,
-                            &efference_utt,
-                            &v.evidence_summary,
-                            None,
-                            v.confidence,
-                            matches!(v.verdict, VerdictKind::Refuted),
-                        );
-                        match decision {
-                            BroadcastGateDecision::Allow {
-                                thought_id,
-                                revision_id,
-                            } => {
-                                // Live Phase 2 gate: evaluate θ_speak / θ_interrupt and honor WAIT/OBSERVE.
-                                let live_sp = social_participation.evaluate(&SocialParticipationInputs {
-                                    salience: v.confidence.clamp(0.0, 1.0).max(0.70),
-                                    novelty: last_wm_pe.clamp(0.0, 1.0).max(0.65),
-                                    urgency: if is_critical_alert { 0.96 } else { 0.15 },
-                                    self_confidence: v.confidence.clamp(0.0, 1.0),
-                                    self_uncertainty: self_model.uncertainty.epistemic.clamp(0.0, 1.0),
-                                    calibration_ece: self_model.calibration_ece().clamp(0.0, 1.0),
-                                    contradiction_bonus: if matches!(v.verdict, VerdictKind::Refuted) {
-                                        0.8
-                                    } else {
-                                        0.0
-                                    },
-                                    redundancy_penalty: 0.0,
-                                    human_floor: if peer_present_now {
-                                        HumanFloorState::Idle
-                                    } else {
-                                        HumanFloorState::Away
-                                    },
-                                    trp_readiness: 1.0,
-                                    brp_readiness: 0.0,
-                                    has_unexpressed_candidate: true,
-                                    peer_present: peer_present_now,
-                                });
-                                last_social_decision = Some(live_sp);
-                                if social_decision_allows_proactive_outreach(&live_sp, is_critical_alert) {
-                                    pending_broadcast_meta =
-                                        Some((thought_id, revision_id, fp, live_sp.chosen));
-                                    true
-                                } else {
-                                    // Held by WAIT/OBSERVE/THINK: demote fresh Candidate to Covert
-                                    // when OBSERVE/THINK keeps it internal, and sync real reservoir state.
-                                    if matches!(live_sp.chosen, SocialAction::Observe | SocialAction::Think) {
-                                        let _ = inner_thought_guard.reservoir.set_status(
-                                            thought_id,
-                                            kartol_core::cognition::ThoughtStatus::Covert,
-                                            now_us,
-                                        );
-                                    }
-                                    if let (Some(worker), Some(rec)) = (
-                                        llm_worker.as_ref(),
-                                        inner_thought_guard.reservoir.get(thought_id),
-                                    ) {
-                                        worker.sync_structured_thought(
-                                            rec.thought_id,
-                                            rec.revision_id,
-                                            rec.status.as_str(),
-                                            &evidence,
-                                        );
-                                    }
-                                    false
-                                }
+                                .has_summon_generation(resp.tag_id, resp.generation);
+                        if !human_ok {
+                            if let Some(ref mut room) = room_server {
+                                room.record_insight(
+                                    now_us / 1_000,
+                                    v.verdict.as_str(),
+                                    v.confidence,
+                                    &evidence,
+                                );
                             }
-                            _ => false,
-                        }
-                    };
-                    if v.utterance.trim().is_empty() || !outreach_permitted {
-                        // Silent endogenous/stale/repetitive observation: log to
-                        // insights.jsonl only, never broadcast to the room.
-                        if let Some(ref mut room) = room_server {
-                            room.record_insight(
-                                now_us / 1_000,
-                                v.verdict.as_str(),
-                                v.confidence,
-                                &evidence,
-                            );
-                        }
-                    } else {
-                        let clean = efference_utt.as_str();
-                        if let Some(ref mut room) = room_server {
+                        } else if let Some(ref mut room) = room_server {
+                            let clean = efference_utt.as_str();
                             if clean.is_empty() {
                                 room.broadcast_system(
                                     now_us / 1_000,
                                     "LLM çıktısı dejenerate bulundu, yayınlandığı filtreledi",
                                 );
                             } else {
-                                let expected_tid =
-                                    pending_broadcast_meta.as_ref().map(|(tid, _, _, _)| *tid);
-                                let expected_bid = Some(inner_thought_guard.hot_ring.next_broadcast_id());
+                                let expected_bid =
+                                    Some(inner_thought_guard.hot_ring.next_broadcast_id());
                                 let delivery = room.broadcast_utterance_with_causal_ids(
                                     now_us / 1_000,
                                     v.verdict.as_str(),
                                     v.confidence,
                                     clean,
                                     &evidence,
-                                    expected_tid,
+                                    None,
                                     expected_bid,
                                 );
                                 let delivered = delivery.is_delivered();
                                 utterance_broadcasted = delivered;
-                                if let Some((tid, rev, fp, action)) = pending_broadcast_meta.take() {
-                                    let fp_attr = fp.clone();
-                                    if let Some(bid) = inner_thought_guard.record_verified_broadcast(
-                                        now_us,
-                                        origin_event_id,
-                                        resp.tag_id,
-                                        resp.generation,
-                                        tid,
-                                        rev,
-                                        fp,
-                                        delivered,
-                                    ) {
-                                        last_attributed_broadcast =
-                                            Some((bid, tid, now_us, action, fp_attr));
-                                        if let (Some(worker), Some(rec)) = (
-                                            llm_worker.as_ref(),
-                                            inner_thought_guard.reservoir.get(tid),
-                                        ) {
-                                            worker.sync_structured_thought(
-                                                rec.thought_id,
-                                                rec.revision_id,
-                                                rec.status.as_str(),
-                                                clean,
-                                            );
-                                        }
-                                    }
-                                } else if delivered {
-                                    // Direct human reply: archive expressed claim ONLY after
-                                    // verified delivery and sync real ThoughtRecord into LlmOrgan.
+                                if delivered {
                                     let fp = ClaimFingerprint::from_text(clean, None);
                                     let fp_attr = fp.clone();
                                     let ev_hash = kartol_core::cognition::inner_thought::fnv1a64(
@@ -2766,10 +2794,75 @@ fn main() -> io::Result<()> {
                                         }
                                     }
                                 }
-                                if delivered && !resp.is_human_initiated {
-                                    last_proactive_utterance.clear();
-                                    last_proactive_utterance.push_str(clean);
+                            }
+                        }
+                    } else {
+                        let proactive_eligible = broadcastable
+                            && !v.intent.is_silent()
+                            && !v.utterance.trim().is_empty()
+                            && !efference_utt.is_empty()
+                            && !proactive_text_is_repetitive(
+                                &last_proactive_utterance,
+                                &efference_utt,
+                            );
+                        if !proactive_eligible {
+                            if let Some(ref mut room) = room_server {
+                                room.record_insight(
+                                    now_us / 1_000,
+                                    v.verdict.as_str(),
+                                    v.confidence,
+                                    &evidence,
+                                );
+                            }
+                        } else {
+                            let clean = efference_utt.as_str();
+                            let (sent, sp_opt, attr_opt) = execute_proactive_outreach_pipeline(
+                                now_us,
+                                origin_event_id,
+                                resp.tag_id,
+                                resp.generation,
+                                clean,
+                                &v.evidence_summary,
+                                &evidence,
+                                v.verdict,
+                                v.confidence,
+                                is_critical_alert,
+                                v.confidence.clamp(0.0, 1.0).max(0.70),
+                                last_wm_pe.clamp(0.0, 1.0).max(0.65),
+                                self_model.uncertainty.epistemic.clamp(0.0, 1.0),
+                                self_model.calibration_ece().clamp(0.0, 1.0),
+                                if peer_present_now {
+                                    HumanFloorState::Idle
+                                } else {
+                                    HumanFloorState::Away
+                                },
+                                peer_present_now,
+                                &mut inner_thought_guard,
+                                &mut social_participation,
+                                room_server.as_mut(),
+                                |tid, rev, status, summary| {
+                                    if let Some(worker) = llm_worker.as_ref() {
+                                        worker.sync_structured_thought(tid, rev, status, summary);
+                                    }
+                                },
+                            );
+                            if let Some(d) = sp_opt {
+                                last_social_decision = Some(d);
+                            }
+                            if sent {
+                                utterance_broadcasted = true;
+                                if let Some(attr) = attr_opt {
+                                    last_attributed_broadcast = Some(attr);
                                 }
+                                last_proactive_utterance.clear();
+                                last_proactive_utterance.push_str(clean);
+                            } else if let Some(ref mut room) = room_server {
+                                room.record_insight(
+                                    now_us / 1_000,
+                                    v.verdict.as_str(),
+                                    v.confidence,
+                                    &evidence,
+                                );
                             }
                         }
                     }
@@ -4722,31 +4815,30 @@ mod tests {
 
         // 1. No prior broadcast -> None.
         assert_eq!(
-            attribute_human_feedback_for_calibration(None, 10_000_000, "hayır yanlış", -0.7, false),
+            attribute_human_feedback_for_calibration(None, 10_000_000, "hayır yanlış", -0.7, false, None),
             None
         );
-        // 2. Prior broadcast too old (> 120 s) -> None.
+        // 2. Stray neutral/weak short remark ("tamam") even within 5 s -> None (no false attribution!).
         assert_eq!(
-            attribute_human_feedback_for_calibration(Some(&rec), 200_000_000, "BIST 100 yanlış", -0.7, false),
+            attribute_human_feedback_for_calibration(Some(&rec), 5_000_000, "tamam", 0.20, false, None),
             None
         );
-        // 3. Long UNRELATED new topic inside 120 s (after 25 s) with no pending probe -> None!
+        // 3. Short message after 10 s without overlap or probe -> None.
         assert_eq!(
-            attribute_human_feedback_for_calibration(
-                Some(&rec),
-                45_000_000,
-                "Yarın sabah kahve makinesinin filtresini değiştirip elektrik faturasını ödemem gerekiyor, bambaşka bir konu açtım.",
-                -0.6,
-                false,
-            ),
+            attribute_human_feedback_for_calibration(Some(&rec), 15_000_000, "hayır yanlış", -0.6, false, None),
             None
         );
-        // 4. Short direct reply within 25 s -> attributed!
+        // 4. Strong immediate reaction within 10 s (|valence_pe| >= 0.35) -> attributed!
         assert_eq!(
-            attribute_human_feedback_for_calibration(Some(&rec), 15_000_000, "hayır yanlış", -0.6, false),
+            attribute_human_feedback_for_calibration(Some(&rec), 8_000_000, "hayır yanlış", -0.6, false, None),
             Some(SocialFeedbackKind::NegativeValencePushback { severity: 0.6 })
         );
-        // 5. Topically overlapping reply at 60 s -> attributed!
+        // 5. Explicit reply_to_broadcast_id -> 100% causal attribution even without lexical overlap!
+        assert_eq!(
+            attribute_human_feedback_for_calibration(Some(&rec), 90_000_000, "katılmıyorum", -0.5, false, Some(1)),
+            Some(SocialFeedbackKind::NegativeValencePushback { severity: 0.5 })
+        );
+        // 6. Topically overlapping reply at 60 s -> attributed!
         assert_eq!(
             attribute_human_feedback_for_calibration(
                 Some(&rec),
@@ -4754,10 +4846,11 @@ mod tests {
                 "BIST 100 endeksi 610 günlük ortalama analizi çok doğru, harika olmuş.",
                 0.7,
                 false,
+                None,
             ),
             Some(SocialFeedbackKind::PositiveEngagement { strength: 0.7 })
         );
-        // 6. Refuted alone is NOT a critical emergency interrupt condition.
+        // 7. Refuted alone is NOT a critical emergency interrupt condition.
         assert!(!is_critical_interrupt_condition(
             SafetyMachine::Healthy,
             kartol_core::bridge::llm_organ::ContactIntent::Chat
@@ -4776,6 +4869,17 @@ mod tests {
     fn daemon_thought_lifecycle_covert_candidate_expressed_revised_contradicted() {
         use kartol_core::bridge::llm_organ::{LlmConfig, LlmOrgan};
         use kartol_core::cognition::ThoughtStatus;
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("kartol_p22_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("room.sock");
+        let mut room = RoomServer::bind(&sock, None).unwrap();
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        let mut evs = Vec::new();
+        room.poll_inbound_with_ids(&mut evs);
+        assert_eq!(room.peer_count(), 1);
 
         let mut guard = InnerThoughtGuard::new();
         let mut sp = SocialParticipationLayer::new();
@@ -4784,73 +4888,85 @@ mod tests {
         let utt = "BIST 100 endeksi 610 günlük ortalamanın üzerinde kapanış yaptı ve hacim dengeli.";
         let ev1 = guard.allocate_event_id();
 
-        // 1. Held by OBSERVE -> demoted to COVERT in reservoir and synced to LlmOrgan.
-        let (d_hold, _) = guard.evaluate_proactive_outreach(
-            1_000, ev1, 1, 1, utt, "ev_initial", Some("bist"), 0.80, false,
+        // 1. Real daemon pipeline under low salience -> OBSERVE holds -> COVERT in reservoir + LlmOrgan!
+        let (sent1, dec1, _) = execute_proactive_outreach_pipeline(
+            1_000, ev1, 1, 1, utt, "ev_initial", "ev_initial", VerdictKind::Supported, 0.80,
+            false, 0.12, 0.10, 0.2, 0.05, HumanFloorState::Idle, true,
+            &mut guard, &mut sp, Some(&mut room),
+            |tid, rev, st, sum| organ.record_structured_thought(tid, rev, st, sum),
         );
-        let tid = match d_hold {
-            BroadcastGateDecision::Allow { thought_id, .. } => thought_id,
-            other => panic!("expected allow: {:?}", other),
-        };
-        let dec_obs = sp.evaluate(&SocialParticipationInputs {
-            salience: 0.12,
-            novelty: 0.10,
-            peer_present: true,
-            has_unexpressed_candidate: true,
-            ..Default::default()
-        });
-        assert!(!social_decision_allows_proactive_outreach(&dec_obs, false));
-        assert!(guard.reservoir.set_status(tid, ThoughtStatus::Covert, 1_000));
-        let r_cov = guard.reservoir.get(tid).unwrap();
-        assert_eq!(r_cov.status, ThoughtStatus::Covert);
-        organ.record_structured_thought(r_cov.thought_id, r_cov.revision_id, r_cov.status.as_str(), "ev_initial");
+        assert!(!sent1);
+        assert_eq!(dec1.unwrap().chosen, SocialAction::Observe);
+        let snap1 = organ.structured_thoughts_snapshot();
+        assert_eq!(snap1.len(), 1);
+        let tid = snap1[0].thought_id;
+        assert_eq!(guard.reservoir.get(tid).unwrap().status, ThoughtStatus::Covert);
+        assert_eq!(snap1[0].status, "COVERT");
 
-        // 2. Promoted to CANDIDATE when salience/novelty rises and social gate opens.
-        assert!(guard.reservoir.set_status(tid, ThoughtStatus::Candidate, 2_000));
-        let r_cand = guard.reservoir.get(tid).unwrap();
-        assert_eq!(r_cand.status, ThoughtStatus::Candidate);
-        organ.record_structured_thought(r_cand.thought_id, r_cand.revision_id, r_cand.status.as_str(), utt);
-
-        // 3. Verified delivery -> EXPRESSED.
-        let fp = ClaimFingerprint::from_text(utt, Some("bist"));
-        let bid = guard
-            .record_verified_broadcast(3_000, ev1, 2, 1, tid, r_cand.revision_id, fp, true)
-            .expect("verified broadcast must succeed");
-        assert_eq!(bid, 1);
-        let r_exp = guard.reservoir.get(tid).unwrap();
-        assert_eq!(r_exp.status, ThoughtStatus::Expressed);
-        assert_eq!(r_exp.thought_id, tid);
-        organ.record_structured_thought(r_exp.thought_id, r_exp.revision_id, r_exp.status.as_str(), utt);
-
-        // 4. Meaningful confidence shift (0.80 -> 0.55) -> REVISED (same tid, rev+1).
+        // 2. Real daemon pipeline with high salience + speaking floor -> WAIT holds -> stays Candidate/Covert without broadcast.
         let ev2 = guard.allocate_event_id();
-        let (d_rev, _) = guard.evaluate_proactive_outreach(
-            4_000, ev2, 3, 1, utt, "ev_conf_drop", Some("bist"), 0.55, false,
+        let (sent2, dec2, _) = execute_proactive_outreach_pipeline(
+            2_000, ev2, 2, 1, utt, "ev_wait", "ev_wait", VerdictKind::Supported, 0.80,
+            false, 0.85, 0.80, 0.2, 0.05, HumanFloorState::Speaking, true,
+            &mut guard, &mut sp, Some(&mut room),
+            |tid, rev, st, sum| organ.record_structured_thought(tid, rev, st, sum),
         );
-        assert!(d_rev.is_allowed());
-        let r_rev = guard.reservoir.get(tid).unwrap();
-        assert_eq!(r_rev.status, ThoughtStatus::Revised);
-        assert_eq!(r_rev.thought_id, tid);
-        assert_eq!(r_rev.revision_id, 2);
-        organ.record_structured_thought(r_rev.thought_id, r_rev.revision_id, r_rev.status.as_str(), "guven dustu");
+        assert!(!sent2);
+        assert!(!dec2.unwrap().chosen.is_outreach());
 
-        // 5. Refuted verdict -> CONTRADICTED (same tid, rev+1, NOT an emergency interrupt!).
+        // 3. Real daemon pipeline with Idle floor + high salience -> delivered over real Unix socket -> EXPRESSED!
         let ev3 = guard.allocate_event_id();
-        let (d_con, _) = guard.evaluate_proactive_outreach(
-            5_000, ev3, 4, 1, utt, "ev_refuted", Some("bist"), 0.55, true,
+        let (sent3, _, attr3) = execute_proactive_outreach_pipeline(
+            3_000, ev3, 3, 1, utt, "ev_send", "ev_send", VerdictKind::Supported, 0.85,
+            false, 0.90, 0.85, 0.2, 0.05, HumanFloorState::Idle, true,
+            &mut guard, &mut sp, Some(&mut room),
+            |tid, rev, st, sum| organ.record_structured_thought(tid, rev, st, sum),
         );
-        assert!(d_con.is_allowed());
-        let r_con = guard.reservoir.get(tid).unwrap();
-        assert_eq!(r_con.status, ThoughtStatus::Contradicted);
-        assert_eq!(r_con.thought_id, tid);
-        assert_eq!(r_con.revision_id, 3);
-        organ.record_structured_thought(r_con.thought_id, r_con.revision_id, r_con.status.as_str(), "yanlislandi");
+        assert!(sent3, "Idle high-salience outreach must deliver over real RoomServer");
+        assert!(attr3.is_some());
+        assert_eq!(guard.reservoir.get(tid).unwrap().status, ThoughtStatus::Expressed);
+        assert_eq!(organ.structured_thoughts_snapshot()[0].status, "EXPRESSED");
 
-        let snap = organ.structured_thoughts_snapshot();
-        assert_eq!(snap.len(), 1, "Same thought_id updates in place without duplicating entries");
-        assert_eq!(snap[0].thought_id, tid);
-        assert_eq!(snap[0].revision_id, 3);
-        assert_eq!(snap[0].status, "CONTRADICTED");
+        // Verify peer really received the JSON frame with thought_id!
+        peer.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut buf = [0u8; 4096];
+        let n = std::io::Read::read(&mut peer, &mut buf).unwrap_or(0);
+        let frame = String::from_utf8_lossy(&buf[..n]);
+        assert!(frame.contains(&format!("\"thought_id\":{}", tid)), "frame: {}", frame);
+
+        // 4. Meaningful confidence drop (0.85 -> 0.55) while held -> REVISED (same tid, rev=2)!
+        let ev4 = guard.allocate_event_id();
+        let (sent4, _, _) = execute_proactive_outreach_pipeline(
+            4_000, ev4, 4, 1, utt, "ev_conf_drop", "ev_conf_drop", VerdictKind::Supported, 0.55,
+            false, 0.85, 0.80, 0.2, 0.05, HumanFloorState::Speaking, true,
+            &mut guard, &mut sp, Some(&mut room),
+            |tid, rev, st, sum| organ.record_structured_thought(tid, rev, st, sum),
+        );
+        assert!(!sent4);
+        assert_eq!(guard.reservoir.get(tid).unwrap().status, ThoughtStatus::Revised);
+        assert_eq!(guard.reservoir.get(tid).unwrap().revision_id, 2);
+        assert_eq!(organ.structured_thoughts_snapshot()[0].status, "REVISED");
+
+        // 5. VerdictKind::Refuted while held -> CONTRADICTED (same tid, rev=3, NOT emergency interrupt)!
+        let ev5 = guard.allocate_event_id();
+        let (sent5, _, _) = execute_proactive_outreach_pipeline(
+            5_000, ev5, 5, 1, utt, "ev_refuted", "ev_refuted", VerdictKind::Refuted, 0.55,
+            false, 0.85, 0.80, 0.2, 0.05, HumanFloorState::Speaking, true,
+            &mut guard, &mut sp, Some(&mut room),
+            |tid, rev, st, sum| organ.record_structured_thought(tid, rev, st, sum),
+        );
+        assert!(!sent5);
+        assert_eq!(guard.reservoir.get(tid).unwrap().status, ThoughtStatus::Contradicted);
+        assert_eq!(guard.reservoir.get(tid).unwrap().revision_id, 3);
+        let final_snap = organ.structured_thoughts_snapshot();
+        assert_eq!(final_snap.len(), 1);
+        assert_eq!(final_snap[0].thought_id, tid);
+        assert_eq!(final_snap[0].revision_id, 3);
+        assert_eq!(final_snap[0].status, "CONTRADICTED");
+
+        drop(peer);
+        drop(room);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

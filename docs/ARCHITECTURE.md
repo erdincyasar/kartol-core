@@ -300,17 +300,17 @@ Verification (Step 4D): `python3 -m unittest tools.knowledge.test_knowledge` →
 
 ## Phase 22 Step 2 — Zero-Heap Autonomous `SocialParticipationLayer` *(Implemented)*
 
-- **Module:** `src/cognition/social_participation.rs` (`40 B`, `Copy`, zero-heap, `~62 ns/op` in release).
-- **Two-stage Boundary-7 decision:**
+- **Module:** `src/cognition/social_participation.rs` (`40 B`, `Copy`, zero-heap, `~59 ns/op` in release).
+- **Two-stage Boundary-7 decision & live outreach gate (`execute_proactive_outreach_pipeline`):**
   1. First-class silence (`OBSERVE`, `WAIT`) competes with positive conservation/deferral utilities against `THINK`, `BACKCHANNEL`, `CONTRIBUTE`, `QUESTION`, and `INTERRUPT` via max-subtracted temperature softmax (`T = 0.45`).
-  2. Outreach winners must additionally clear adaptive thresholds (`θ_speak ∈ [0.25, 0.85]` + `0.20·ECE`, `θ_interrupt ∈ [0.45, 0.92]`) and minimum probability margin (`0.18`), falling back continuously to `OBSERVE` or `WAIT` otherwise.
-- **Omission-distinguished calibration:** `BenignOmission` (peer away/busy or non-probe silence) leaves `θ_speak` untouched (`Δθ = 0.0`); `NegativeValencePushback` and `UnansweredDirectProbe` raise `θ_speak`; `PositiveEngagement` gently relaxes it.
+  2. Outreach winners must additionally clear adaptive thresholds (`θ_speak ∈ [0.25, 0.85]` + `0.20·ECE`, `θ_interrupt ∈ [0.45, 0.92]`) and minimum probability margin (`0.18`), falling back continuously to `OBSERVE` or `WAIT` otherwise. `WAIT`/`OBSERVE`/`THINK` hold proactive external broadcasts; `INTERRUPT` requires explicit critical alert conditions (`SafetyMachine::Braked` or `ContactIntent::Alert`; `VerdictKind::Refuted` alone is not an emergency interrupt).
+- **Omission-distinguished & reply-correlated calibration (`KSP1` sidecar):** `theta_speak` persists atomically in `social_participation.state` (`KSP1`, `flock` + FNV-1a + parent `fsync`; `KIT1`/`KRTLCHK6` untouched). `BenignOmission` leaves `θ_speak` untouched (`Δθ = 0.0`); human feedback attribution requires explicit `reply_to_broadcast_id`, active pending probe, topical overlap (`>= 0.15`), or strong immediate reaction (`<= 10 s`, `|valence_pe| >= 0.35`) — explicitly documented as a bounded heuristic when no `reply_to_broadcast_id` is supplied.
 - **Continuous prior only:** `project_to_core_evidence_deltas` feeds bounded `[-0.20, +0.20]` priors into `ActionSelection::select_contextual_with_motivation` when `!has_human_msg`; `ActionCore` remains 4 channels and Boundary 1 (`serotonin` / `HardwareGovernor`) is untouched.
 
 ---
 
 ## Phase 22 Step 3 — `LlmOrgan` Structured Thought Bridge & Hardened `kartol.chk.memory` *(Implemented)*
 
-- **Structured prompt state (`src/bridge/llm_organ.rs`):** `StructuredThoughtEntry` (`thought_id`, `revision_id`, `status`, `summary`) renders `INNER_THOUGHT_STATE:` alongside legacy `INNER_THOUGHT_HISTORY:`, enabling the LLM to distinguish `COVERT` vs `EXPRESSED`/`REVISED` thoughts.
-- **Hardened atomic sidecar (`kartol.chk.memory`):** `save_memory_sidecar` acquires `libc::flock(LOCK_EX)`, writes FNV-1a-checksummed `THOUGHT\t` records plus all legacy tags (`T\t`, `COMPACT\t`, `I\t`, `AUTOBIO\t`, unknown lines) to a PID/nonce `.tmp`, calls `sync_all()`, atomically renames (cleaning `.tmp` on error), and `fsync`s the parent directory. `load_memory_sidecar` cleans orphan `.tmp.*` crash files and skips truncated/corrupt `THOUGHT\t` lines without losing valid or legacy records (`KRTLCHK6` untouched).
-- **Backward-compatible causal telemetry (`src/ipc/room_socket.rs`, `src/bin/kartol-daemon.rs`):** `RoomServer::broadcast_utterance_with_causal_ids` appends optional `thought_id` and `broadcast_id` JSON fields to outbound frames and `insights.jsonl`.
+- **Live `ThoughtReservoir` → `LlmOrgan` sync (`src/bridge/llm_organ.rs`, `src/bin/kartol-daemon.rs`):** Real `ThoughtRecord` lifecycle transitions (`Covert` → `Candidate` → `Expressed` → `Revised` → `Contradicted`, preserving exact `thought_id` and `revision_id`) flow through `LlmWorkerHandle::sync_structured_thought` into `LlmOrgan`'s `INNER_THOUGHT_STATE:` prompt block alongside legacy `INNER_THOUGHT_HISTORY:`.
+- **Concurrent-safe atomic sidecar (`kartol.chk.memory` & `KIT1`):** Both `save_*` and `load_*` acquire `libc::flock(LOCK_EX)` on the shared `.lock` file BEFORE cleaning orphan `.tmp.*` crash files, verifying per-line FNV-1a checksums on `THOUGHT\t` records, flushing (`sync_all()`), atomically renaming (cleaning `.tmp` on error), and `fsync`ing the parent directory (`KRTLCHK6` untouched).
+- **Backward-compatible causal telemetry (`src/ipc/room_socket.rs`, `src/bin/kartol-daemon.rs`):** `RoomServer::broadcast_utterance_with_causal_ids` appends optional `thought_id` and `broadcast_id` JSON fields to outbound frames and `insights.jsonl`. Verified end-to-end with `200/200` release lib tests and `47/47` release daemon tests.
