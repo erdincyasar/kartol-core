@@ -14,14 +14,15 @@
 use kartol_core::action::basal_ganglia::{ActionCore, ActionSelection};
 use kartol_core::arena::neuron_arena::{NeuronArena, NEURON_CAPACITY, REGION_ASSOCIATIVE, REGION_SENSORY};
 use kartol_core::arena::synapse_slab::SynapseSlabAllocator;
+use kartol_core::cognition::epistemic_bridge::SynapticTagRing;
 use kartol_core::cognition::{
-    ContingencyTracker, GlobalWorkspaceV2, PopulationEncoder, SocialAppraisalEngine,
-    SocialEventClass, WorldModel, WorkspaceItem, WorkspaceSource, GW_FEATURES, GW_SOCIAL_OFFSET,
-    WM_ACTION_DIM, WM_EVENT_DIM,
+    ContingencyTracker, PopulationEncoder, SocialAppraisalEngine, SocialEventClass, WorldModel,
+    GW_FEATURES, GW_SOCIAL_OFFSET, WM_ACTION_DIM, WM_EVENT_DIM,
 };
 use kartol_core::ipc::SOCIAL_CHANNEL;
 use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
+use kartol_core::plasticity::ThreeFactorStdp;
 use kartol_core::runtime::event_queue::{Event, EventClass, EventQueue, EventSource};
 
 #[test]
@@ -233,8 +234,10 @@ fn gate2b_unified_omission_lifecycle_never_penalizes_delayed_reply() {
 
 #[test]
 fn gate3_cognitive_impact_design_b_beats_baseline_and_ablation() {
-    // Scenario 10: Learned social experience measurably shifts BOTH ActionSelection (D1/D2)
-    // AND WorldModel representation/prediction across all three arms (Baseline, Ablation, Design B).
+    // Scenario 10: Fair 3-arm comparison (Baseline vs Ablation vs Design B) on:
+    //   1) ActionSelection D1/D2 scores under repeated rejection, AND
+    //   2) WorldModel prediction error on a **shared** held-out test sequence where ALL THREE
+    //      arms are trained and evaluated on the EXACT SAME observable outcome targets `ev[0..4]`.
     let ctx = [0.8, 0.5, 0.6, 0.9];
     let base_ev = [0.5, 0.5, 0.3, 0.6];
     let prof = kartol_core::cognition::ContingencyProfile {
@@ -243,118 +246,200 @@ fn gate3_cognitive_impact_design_b_beats_baseline_and_ablation() {
         ..Default::default()
     };
 
-    // 1) Baseline (blind DA += 0.25 & fixed +0.75 credit even on negative/rejected feedback;
-    //    no social appraisal features in gw_features[460..468])
+    // --- Part 1: ActionSelection D1/D2 under repeated rejection ---
     let mut act_baseline = ActionSelection::default();
-    let mut wm_baseline = WorldModel::new(42);
-    let mut gw_baseline = GlobalWorkspaceV2::default();
-    let mut pred_baseline = [0.0f32; WM_EVENT_DIM];
-    for k in 0..20u64 {
-        if k < 4 {
-            act_baseline.reinforce_context(ctx, ActionCore::N_SUMMON_LLM, 0.75, 0.15);
-        }
-        let mut feats = [0.0f32; GW_FEATURES];
-        feats[448] = 1.0; // blind saturated DA regardless of valence
-        let _ = gw_baseline.submit_item(WorkspaceItem {
-            active: true,
-            source: WorkspaceSource::Sensory,
-            salience: 0.7,
-            novelty: 0.1,
-            prediction_error: 0.1,
-            confidence: 0.8,
-            timestamp_us: (k + 1) * 5_000_000,
-            features: feats,
-        });
-        let _ = gw_baseline.compete_and_broadcast(0.6);
-        let mut ev = [0.0f32; WM_EVENT_DIM];
-        for i in 0..WM_EVENT_DIM {
-            ev[i] = 0.5 * (gw_baseline.broadcast_state[2 * i] + gw_baseline.broadcast_state[2 * i + 1]);
-        }
-        if k > 0 {
-            let _ = wm_baseline.observe_next_and_update(&ev, 0.05);
-        }
-        pred_baseline = wm_baseline.step_and_predict(&ev, &[0.0f32; WM_ACTION_DIM]);
+    for _ in 0..4 {
+        act_baseline.reinforce_context(ctx, ActionCore::N_SUMMON_LLM, 0.75, 0.15);
     }
     act_baseline.select_contextual(ctx, base_ev, 0.5);
-    let baseline_summon_score = act_baseline.scores[ActionSelection::core_index(ActionCore::N_SUMMON_LLM)];
+    let baseline_summon_score =
+        act_baseline.scores[ActionSelection::core_index(ActionCore::N_SUMMON_LLM)];
 
-    // 2) Ablation (SPE disabled -> zero contextual update, zero social GW features)
     let mut act_ablation = ActionSelection::default();
-    let mut wm_ablation = WorldModel::new(42);
-    let mut pred_ablation = [0.0f32; WM_EVENT_DIM];
-    for k in 0..20u64 {
-        if k > 0 {
-            let _ = wm_ablation.observe_next_and_update(&[0.0f32; WM_EVENT_DIM], 0.05);
-        }
-        pred_ablation = wm_ablation.step_and_predict(&[0.0f32; WM_EVENT_DIM], &[0.0f32; WM_ACTION_DIM]);
-    }
     act_ablation.select_contextual(ctx, base_ev, 0.5);
-    let ablation_summon_score = act_ablation.scores[ActionSelection::core_index(ActionCore::N_SUMMON_LLM)];
+    let ablation_summon_score =
+        act_ablation.scores[ActionSelection::core_index(ActionCore::N_SUMMON_LLM)];
 
-    // 3) Design B (signed SPE from repeated negative/rejection -> strengthens D2 caution
-    //    AND drives a genuinely informative WorldModel social prediction state)
-    let mut eng = SocialAppraisalEngine::default();
+    let mut eng_act = SocialAppraisalEngine::default();
     let mut act_design_b = ActionSelection::default();
-    let mut gw_v2 = GlobalWorkspaceV2::default();
-    let mut wm_design_b = WorldModel::new(42);
-    let mut design_b_last_ev = [0.0f32; WM_EVENT_DIM];
-    let mut pred_design_b = [0.0f32; WM_EVENT_DIM];
-
-    for k in 0..20u64 {
-        let out = eng.on_human_utterance("hayır yanlış, dur", (k + 1) * 5_000_000, 0.8);
-        if k < 4 {
-            act_design_b.reinforce_context(ctx, ActionCore::N_SUMMON_LLM, out.plasticity_credit, 0.15);
-        }
-
-        let mut feats = [0.0f32; GW_FEATURES];
-        eng.fill_gw_social_features(&prof, (k + 1) * 5_000_000, &mut feats);
-        let _ = gw_v2.submit_item(WorkspaceItem {
-            active: true,
-            source: WorkspaceSource::Sensory,
-            salience: out.social_salience,
-            novelty: out.valence_pe.abs().min(1.0),
-            prediction_error: out.valence_pe.abs(),
-            confidence: 0.8,
-            timestamp_us: (k + 1) * 5_000_000,
-            features: feats,
-        });
-        let _ = gw_v2.compete_and_broadcast(0.6);
-        let mut ev = [0.0f32; WM_EVENT_DIM];
-        for i in 0..WM_EVENT_DIM {
-            ev[i] = 0.5 * (gw_v2.broadcast_state[2 * i] + gw_v2.broadcast_state[2 * i + 1]);
-        }
-        if k > 0 {
-            let _ = wm_design_b.observe_next_and_update(&ev, 0.05);
-        }
-        pred_design_b = wm_design_b.step_and_predict(&ev, &[0.0f32; WM_ACTION_DIM]);
-        design_b_last_ev = ev;
+    for k in 0..4u64 {
+        let out = eng_act.on_human_utterance("hayır yanlış, dur", (k + 1) * 5_000_000, 0.8);
+        act_design_b.reinforce_context(ctx, ActionCore::N_SUMMON_LLM, out.plasticity_credit, 0.15);
     }
-
     act_design_b.select_contextual(ctx, base_ev, 0.5);
-    let design_b_summon_score = act_design_b.scores[ActionSelection::core_index(ActionCore::N_SUMMON_LLM)];
+    let design_b_summon_score =
+        act_design_b.scores[ActionSelection::core_index(ActionCore::N_SUMMON_LLM)];
 
     assert!(
         design_b_summon_score < ablation_summon_score && ablation_summon_score < baseline_summon_score,
         "Design B ({design_b_summon_score:.3}) must lower summon score under repeated rejection vs Ablation ({ablation_summon_score:.3}) and Baseline ({baseline_summon_score:.3})"
     );
 
-    // WorldModel 3-arm comparison on the social-affective slice (230..234 = gw_features[460..468]
-    // downsampled 2:1 into WM_EVENT_DIM): compare each arm's pre-update next-turn prediction
-    // against the actual next social state `design_b_last_ev[230..234]`.
-    let social_slice_l2 = |pred: &[f32; WM_EVENT_DIM], actual: &[f32; WM_EVENT_DIM]| -> f32 {
-        (230..234)
-            .map(|i| {
-                let d = pred[i] - actual[i];
-                d * d
-            })
-            .sum::<f32>()
-            .sqrt()
+    // --- Part 2: Fair WorldModel 3-arm comparison on shared train + held-out targets ---
+    // Non-periodic deterministic sequence (24 train + 8 held-out): positive social cue at turn t
+    // leads to shared observable outcome [+0.8, +0.6, +0.4, +0.2] at turn t+1; negative cue leads
+    // to [-0.8, -0.6, -0.4, -0.2] at turn t+1. All 3 arms observe the exact same target `ev[0..4]`.
+    let seq_is_pos: [bool; 33] = [
+        true, false, true, true, false, false, true, false,
+        true, false, false, true, true, false, true, false,
+        false, true, true, false, true, true, false, false, // 0..24 = train
+        true, false, false, true, true, false, true, false, true, // 24..33 = held-out
+    ];
+    let outcome_of = |pos: bool| -> [f32; 4] {
+        if pos {
+            [0.8, 0.6, 0.4, 0.2]
+        } else {
+            [-0.8, -0.6, -0.4, -0.2]
+        }
     };
-    let err_design_b = social_slice_l2(&pred_design_b, &design_b_last_ev);
-    let err_baseline = social_slice_l2(&pred_baseline, &design_b_last_ev);
-    let err_ablation = social_slice_l2(&pred_ablation, &design_b_last_ev);
+
+    let mut wm_baseline = WorldModel::new(42);
+    let mut wm_ablation = WorldModel::new(42);
+    let mut wm_design_b = WorldModel::new(42);
+    let mut eng_wm = SocialAppraisalEngine::default();
+
+    let mut err_baseline_sum = 0.0f32;
+    let mut err_ablation_sum = 0.0f32;
+    let mut err_design_b_sum = 0.0f32;
+    let mut heldout_n = 0u32;
+
+    let mut prev_pred_base = [0.0f32; WM_EVENT_DIM];
+    let mut prev_pred_abla = [0.0f32; WM_EVENT_DIM];
+    let mut prev_pred_desb = [0.0f32; WM_EVENT_DIM];
+
+    for t in 0..seq_is_pos.len() {
+        let now_us = (t as u64 + 1) * 5_000_000;
+        let cur_outcome = if t == 0 {
+            [0.0; 4]
+        } else {
+            outcome_of(seq_is_pos[t - 1])
+        };
+        let cue_text = if seq_is_pos[t] {
+            "harika oldu, doğru"
+        } else {
+            "hayır yanlış, dur"
+        };
+
+        // Shared observable target slice `ev[0..4]` is identical across all three arms.
+        let mut ev_base = [0.0f32; WM_EVENT_DIM];
+        let mut ev_abla = [0.0f32; WM_EVENT_DIM];
+        let mut ev_desb = [0.0f32; WM_EVENT_DIM];
+        ev_base[..4].copy_from_slice(&cur_outcome);
+        ev_abla[..4].copy_from_slice(&cur_outcome);
+        ev_desb[..4].copy_from_slice(&cur_outcome);
+
+        // Baseline auxiliary cue: blind saturated DA regardless of valence.
+        ev_base[224] = 1.0;
+
+        // Ablation auxiliary cue: none (all zeros outside shared observable outcome).
+
+        // Design B auxiliary cue: SocialAppraisalEngine features in `ev[230..234]`.
+        let _ = eng_wm.on_human_utterance(cue_text, now_us, 0.8);
+        let mut gw_f = [0.0f32; GW_FEATURES];
+        eng_wm.fill_gw_social_features(&prof, now_us, &mut gw_f);
+        for i in 230..234 {
+            ev_desb[i] = 0.5 * (gw_f[2 * i] + gw_f[2 * i + 1]);
+        }
+
+        if t > 0 {
+            if t < 25 {
+                // Training phase (turns 1..24): same learning rate across all 3 arms.
+                let _ = wm_baseline.observe_next_and_update(&ev_base, 0.08);
+                let _ = wm_ablation.observe_next_and_update(&ev_abla, 0.08);
+                let _ = wm_design_b.observe_next_and_update(&ev_desb, 0.08);
+            } else {
+                // Held-out evaluation (turns 25..32, lr = 0.0): measure all 3 arms against
+                // the EXACT SAME shared observable target `cur_outcome` (`ev[0..4]`).
+                let target_l2 = |pred: &[f32; WM_EVENT_DIM]| -> f32 {
+                    (0..4)
+                        .map(|i| {
+                            let d = pred[i] - cur_outcome[i];
+                            d * d
+                        })
+                        .sum::<f32>()
+                        .sqrt()
+                };
+                err_baseline_sum += target_l2(&prev_pred_base);
+                err_ablation_sum += target_l2(&prev_pred_abla);
+                err_design_b_sum += target_l2(&prev_pred_desb);
+                heldout_n += 1;
+            }
+        }
+
+        prev_pred_base = wm_baseline.step_and_predict(&ev_base, &[0.0f32; WM_ACTION_DIM]);
+        prev_pred_abla = wm_ablation.step_and_predict(&ev_abla, &[0.0f32; WM_ACTION_DIM]);
+        prev_pred_desb = wm_design_b.step_and_predict(&ev_desb, &[0.0f32; WM_ACTION_DIM]);
+    }
+
+    let mean_base = err_baseline_sum / heldout_n as f32;
+    let mean_abla = err_ablation_sum / heldout_n as f32;
+    let mean_desb = err_design_b_sum / heldout_n as f32;
     assert!(
-        err_design_b < err_baseline && err_design_b < err_ablation,
-        "Design B WorldModel social-slice error ({err_design_b:.4}) must beat Baseline ({err_baseline:.4}) and Ablation ({err_ablation:.4})"
+        mean_desb < mean_base && mean_desb < mean_abla,
+        "Design B held-out shared-target WorldModel L2 ({mean_desb:.4}) must beat Baseline ({mean_base:.4}) and Ablation ({mean_abla:.4})"
+    );
+}
+
+#[test]
+fn gate3b_negative_social_spe_reduces_bound_synapse_weight_once() {
+    // Direct synaptic weight LTD verification:
+    // 1) Create a bound synapse + an unrelated control synapse, record initial weights.
+    // 2) Tag only the bound synapse via SynapticTaggingCapture.
+    // 3) Apply negative social SPE credit from SocialAppraisalEngine.
+    // 4) Assert bound synapse weight strictly decreases while control synapse is untouched.
+    // 5) Re-applying credit with the same tag_id is a no-op (single-use tag).
+    let mut slabs = SynapseSlabAllocator::new(4096);
+    let stdp = ThreeFactorStdp::default();
+    let mut action_sel = ActionSelection::default();
+    let mut stc = SynapticTagRing::new();
+    let mut eng = SocialAppraisalEngine::default();
+
+    let bound_syn = slabs.add_synapse(SOCIAL_CHANNEL as u32, 70, 4.0, 2_000).unwrap();
+    let other_syn = slabs.add_synapse(10, 71, 4.0, 2_000).unwrap();
+    let w_before = slabs.weights[bound_syn as usize];
+    let w_other_before = slabs.weights[other_syn as usize];
+
+    let tid = stc.tag_episode(
+        1_000_000,
+        ActionCore::N_SUMMON_LLM,
+        [0.8, 0.5, 0.6, 0.9],
+        &[bound_syn],
+        None,
+    );
+
+    let out = eng.on_human_utterance("hayır yanlış, katılmıyorum", 4_000_000, 0.8);
+    assert!(out.plasticity_credit < -0.30, "expected negative social SPE credit");
+
+    let applied_first = stc.apply_delayed_credit(
+        tid,
+        out.plasticity_credit,
+        &stdp,
+        &mut slabs,
+        &mut action_sel,
+    );
+    assert!(applied_first, "first delayed credit on active tag must succeed");
+
+    let w_after = slabs.weights[bound_syn as usize];
+    assert!(
+        w_after < w_before,
+        "negative social SPE must reduce bound synapse weight (before={w_before:.4}, after={w_after:.4})"
+    );
+    assert_eq!(
+        slabs.weights[other_syn as usize], w_other_before,
+        "unrelated synapse must remain untouched"
+    );
+
+    // Second call with the same tag_id must be ignored and leave weight unchanged.
+    let applied_second = stc.apply_delayed_credit(
+        tid,
+        out.plasticity_credit,
+        &stdp,
+        &mut slabs,
+        &mut action_sel,
+    );
+    assert!(!applied_second, "re-applying credit on consumed tag must return false");
+    assert_eq!(
+        slabs.weights[bound_syn as usize], w_after,
+        "consumed tag must not modify synaptic weight a second time"
     );
 }
