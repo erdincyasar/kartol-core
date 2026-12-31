@@ -75,6 +75,12 @@ pub use social_appraisal::{
     SocialAppraisalEngine, SocialAppraisalOutcome, SocialEventClass, DEFAULT_SOCIAL_OMISSION_US,
     GW_SOCIAL_LEN, GW_SOCIAL_OFFSET,
 };
+pub mod social_participation;
+pub use social_participation::{
+    HumanFloorState, SocialAction, SocialFeedbackKind, SocialParticipationDecision,
+    SocialParticipationInputs, SocialParticipationLayer, MAX_SOCIAL_PRIOR_DELTA, N_SOCIAL_ACTIONS,
+    THETA_SPEAK_DEFAULT, THETA_SPEAK_MAX, THETA_SPEAK_MIN,
+};
 pub mod inner_thought;
 pub use inner_thought::{
     ActiveBroadcastRing, ArchivedClaim, BroadcastGateDecision, BroadcastSlot, ClaimFingerprint,

@@ -368,14 +368,41 @@ impl RoomServer {
         utterance: &str,
         summary: &str,
     ) -> BroadcastDelivery {
-        let mut frame = String::with_capacity(utterance.len() + summary.len() + 128);
+        self.broadcast_utterance_with_causal_ids(
+            t_ms, verdict, confidence, utterance, summary, None, None,
+        )
+    }
+
+    /// Phase 22 Step 3: backward-compatible verified broadcast that optionally
+    /// embeds `thought_id` and `broadcast_id` JSON metadata fields for causal
+    /// telemetry without breaking existing room clients (`kartol-studio`,
+    /// `telegram-bridge`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn broadcast_utterance_with_causal_ids(
+        &mut self,
+        t_ms: u64,
+        verdict: &str,
+        confidence: f32,
+        utterance: &str,
+        summary: &str,
+        thought_id: Option<u64>,
+        broadcast_id: Option<u64>,
+    ) -> BroadcastDelivery {
+        let mut frame = String::with_capacity(utterance.len() + summary.len() + 192);
         let _ = write!(frame, "{{\"t_ms\":{},\"from\":\"kartol\",\"verdict\":\"", t_ms);
         push_escaped(&mut frame, verdict);
         let _ = write!(frame, "\",\"confidence\":{:.3},\"text\":\"", confidence);
         push_escaped(&mut frame, utterance);
         frame.push_str("\",\"summary\":\"");
         push_escaped(&mut frame, summary);
-        frame.push_str("\"}\n");
+        frame.push('"');
+        if let Some(tid) = thought_id {
+            let _ = write!(frame, ",\"thought_id\":{}", tid);
+        }
+        if let Some(bid) = broadcast_id {
+            let _ = write!(frame, ",\"broadcast_id\":{}", bid);
+        }
+        frame.push_str("}\n");
 
         self.write_frame_to_peers_and_insights_verified(frame.as_bytes())
     }
@@ -889,6 +916,45 @@ mod tests {
             drop(server);
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn broadcast_utterance_with_causal_ids_emits_optional_metadata() {
+        let base = temp_base("causal-ids");
+        let sock = base.join("room.sock");
+        let insights = base.join("insights.jsonl");
+        let mut server = RoomServer::bind(&sock, Some(&insights)).unwrap();
+
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        let mut inbound = Vec::new();
+        server.poll_inbound(&mut inbound);
+
+        let del = server.broadcast_utterance_with_causal_ids(
+            12345,
+            "SUPPORTED",
+            0.91,
+            "nedensel test",
+            "kanıt",
+            Some(42),
+            Some(9),
+        );
+        assert!(del.delivered_to_user());
+        assert!(del.recorded_internally());
+
+        peer.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut buf = [0u8; 4096];
+        let n = peer.read(&mut buf).unwrap_or(0);
+        let frame = String::from_utf8_lossy(&buf[..n]);
+        assert!(frame.contains("\"thought_id\":42"), "frame: {}", frame);
+        assert!(frame.contains("\"broadcast_id\":9"), "frame: {}", frame);
+
+        let log = fs::read_to_string(&insights).unwrap();
+        assert!(log.contains("\"thought_id\":42"), "log: {}", log);
+        assert!(log.contains("\"broadcast_id\":9"), "log: {}", log);
+
+        drop(peer);
+        drop(server);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -78,9 +78,11 @@ use kartol_core::sensory::{
 use kartol_core::cognition::visual_event_encoder::clear_inflight_if_matched;
 use kartol_core::cognition::visual_memory::CrossModalIdentityBinder;
 use kartol_core::cognition::{
-    ensure_visual_neuron_band, BroadcastGateDecision, ClaimFingerprint, InnerThoughtGuard,
-    QuantizedVec384, RecallOutcome, SocialAppraisalEngine, VisualEventEncoder,
-    VisualLatentPredictor, VisualMemoryHnsw, VISUAL_ACTION_DIM, VISUAL_EMB_DIM,
+    ensure_visual_neuron_band, BroadcastGateDecision, ClaimFingerprint, HumanFloorState,
+    InnerThoughtGuard, QuantizedVec384, RecallOutcome, SocialAction, SocialAppraisalEngine,
+    SocialFeedbackKind, SocialParticipationDecision, SocialParticipationInputs,
+    SocialParticipationLayer, VisualEventEncoder, VisualLatentPredictor, VisualMemoryHnsw,
+    VISUAL_ACTION_DIM, VISUAL_EMB_DIM,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1208,6 +1210,8 @@ fn main() -> io::Result<()> {
     lexicon.bind(SOCIAL_CHANNEL, b"room:human", 0, 0);
     let mut contingency = ContingencyTracker::new();
     let mut social_appraisal = SocialAppraisalEngine::default();
+    let mut social_participation = SocialParticipationLayer::new();
+    let mut last_social_decision: Option<SocialParticipationDecision> = None;
     let mut chunker = FeatureChunker::new();
     let mut rules = RuleTable::new();
     let mut stc = SynapticTagRing::new();
@@ -2169,6 +2173,17 @@ fn main() -> io::Result<()> {
                         // (replaces blind `bus.dopamine += 0.25` and fixed positive STDP/BTSP credit).
                         let social_agency = contingency.profile(SOCIAL_CHANNEL).agency_score;
                         let soc_out = social_appraisal.on_human_utterance(&text, now_us, social_agency);
+                        if soc_out.valence_pe > 0.15 {
+                            social_participation.calibrate(SocialFeedbackKind::PositiveEngagement {
+                                strength: soc_out.valence_pe.min(1.0),
+                            });
+                        } else if soc_out.valence_pe < -0.15 {
+                            social_participation.calibrate(
+                                SocialFeedbackKind::NegativeValencePushback {
+                                    severity: (-soc_out.valence_pe).min(1.0),
+                                },
+                            );
+                        }
                         bus.dopamine = (bus.dopamine + soc_out.da_delta).min(1.0);
                         bus.noradrenaline = (bus.noradrenaline + soc_out.ne_delta).min(1.0);
                         bus.acetylcholine = (bus.acetylcholine + soc_out.ach_delta).min(1.0);
@@ -2507,12 +2522,16 @@ fn main() -> io::Result<()> {
                                     "LLM çıktısı dejenerate bulundu, yayınlandığı filtreledi",
                                 );
                             } else {
-                                let delivery = room.broadcast_utterance_verified(
+                                let expected_tid = pending_broadcast_meta.as_ref().map(|(tid, _, _)| *tid);
+                                let expected_bid = Some(inner_thought_guard.hot_ring.next_broadcast_id());
+                                let delivery = room.broadcast_utterance_with_causal_ids(
                                     now_us / 1_000,
                                     v.verdict.as_str(),
                                     v.confidence,
                                     clean,
                                     &evidence,
+                                    expected_tid,
+                                    expected_bid,
                                 );
                                 let delivered = delivery.is_delivered();
                                 utterance_broadcasted = delivered;
@@ -3011,6 +3030,14 @@ fn main() -> io::Result<()> {
             // during ambient silence and never fires while LLM is busy or before `omission_timeout_us`).
             if !llm_busy {
                 if let Some(om) = social_appraisal.poll_omission(now_us) {
+                    let was_direct_probe = last_social_decision
+                        .map(|d| matches!(d.chosen, SocialAction::Question | SocialAction::Interrupt))
+                        .unwrap_or(false);
+                    if has_peer && was_direct_probe {
+                        social_participation.calibrate(SocialFeedbackKind::UnansweredDirectProbe);
+                    } else {
+                        social_participation.calibrate(SocialFeedbackKind::BenignOmission);
+                    }
                     bus.noradrenaline = (bus.noradrenaline + om.ne_delta).min(1.0);
                     bus.acetylcholine = (bus.acetylcholine + om.ach_delta).min(1.0);
                     workspace.submit(WorkspaceChannel::Social, om.social_salience);
@@ -3495,15 +3522,46 @@ fn main() -> io::Result<()> {
                 }
                 ev
             };
+            let sp_inp = SocialParticipationInputs {
+                salience: (curiosity_evidence / 2.2).clamp(0.0, 1.0),
+                novelty: last_wm_pe.clamp(0.0, 1.0),
+                urgency: if governor.state == SafetyMachine::Braked { 0.85 } else { 0.10 },
+                self_confidence: (1.0 - self_model.uncertainty.epistemic).clamp(0.0, 1.0),
+                self_uncertainty: self_model.uncertainty.epistemic.clamp(0.0, 1.0),
+                calibration_ece: self_model.calibration_ece().clamp(0.0, 1.0),
+                contradiction_bonus: 0.0,
+                redundancy_penalty: if inner_thought_guard.blocked_duplicates > 0 {
+                    0.35
+                } else {
+                    0.0
+                },
+                human_floor: if has_peer {
+                    HumanFloorState::Idle
+                } else {
+                    HumanFloorState::Away
+                },
+                trp_readiness: if has_human_msg { 1.0 } else { 0.75 },
+                brp_readiness: 0.0,
+                has_unexpressed_candidate: inner_thought_guard.reservoir.active_count() > 0,
+                peer_present: has_peer,
+            };
+            let sp_dec = social_participation.evaluate(&sp_inp);
+            last_social_decision = Some(sp_dec);
+            let sp_deltas = if has_human_msg {
+                [0.0; 4]
+            } else {
+                SocialParticipationLayer::project_to_core_evidence_deltas(&sp_dec)
+            };
+
             burst_evidence *= 0.88;
             last_action = action_sel.select_contextual_with_motivation(
                 last_ctx_features,
                 evidence,
                 [
-                    IM_CORE_PRIOR_GAIN * im_core[0],
-                    IM_CORE_PRIOR_GAIN * im_core[1],
-                    IM_CORE_PRIOR_GAIN * im_core[2],
-                    IM_CORE_PRIOR_GAIN * im_core[3],
+                    IM_CORE_PRIOR_GAIN * im_core[0] + sp_deltas[0],
+                    IM_CORE_PRIOR_GAIN * im_core[1] + sp_deltas[1],
+                    IM_CORE_PRIOR_GAIN * im_core[2] + sp_deltas[2],
+                    IM_CORE_PRIOR_GAIN * im_core[3] + sp_deltas[3],
                 ],
                 bus.dopamine,
             );

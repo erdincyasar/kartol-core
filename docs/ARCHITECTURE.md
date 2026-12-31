@@ -295,3 +295,22 @@ Verification (Step 4D): `python3 -m unittest tools.knowledge.test_knowledge` →
     - `ExpressedClaimArchive`: topic/claim-indexed bounded retrieval (`O(1)` exact `claim_hash` + `O(<=16)` `topic_index` bucket + `O(<=32)` `recency_band`; capped at `MAX_ARCHIVE_ENTRIES = 2048`, measured `~8.6 µs/op` at `N = 2048`).
     - **Versioned atomic `KIT1` sidecar (`inner_thought_archive.kit1`):** `libc::flock(LOCK_EX)` + PID/nonce `.tmp` + per-line FNV-1a checksum + `tmp.sync_all()` + atomic `rename` (cleans `.tmp` on rename failure) + parent dir `fsync` (errors propagated); corrupt/truncated lines and orphan `.tmp` files are safely skipped/cleaned on startup (`KRTLCHK6` untouched). *Data-loss window:* bounded by `--checkpoint-secs` between periodic saves on sudden `SIGKILL`/power loss. *Persisted IDs:* `next_thought_id`, `next_broadcast_id`, `next_event_id`, archived `CLAIM` records, and 32-slot hot-ring seed; *ephemeral:* `EventIdempotencyRing`, `SummonId`, `GenerationId`, covert `ThoughtReservoir` slots.
 - **Verified delivery & daemon integration (`src/ipc/room_socket.rs`, `src/bin/kartol-daemon.rs`):** `RoomServer::broadcast_utterance_verified` separately reports `delivered_to_user()` (connected peers > 0) and `recorded_internally()` (`insights.jsonl` flush); `InnerThoughtGuard::record_verified_broadcast` marks `Expressed` and archives ONLY when delivery succeeded, allowing retries after failed delivery. Existing `ActionCore`, `BasalGanglia`, `GlobalWorkspaceV2`, `SocialAppraisalEngine`, and `KRTLCHK6` behaviors remain untouched.
+
+---
+
+## Phase 22 Step 2 — Zero-Heap Autonomous `SocialParticipationLayer` *(Implemented)*
+
+- **Module:** `src/cognition/social_participation.rs` (`40 B`, `Copy`, zero-heap, `~62 ns/op` in release).
+- **Two-stage Boundary-7 decision:**
+  1. First-class silence (`OBSERVE`, `WAIT`) competes with positive conservation/deferral utilities against `THINK`, `BACKCHANNEL`, `CONTRIBUTE`, `QUESTION`, and `INTERRUPT` via max-subtracted temperature softmax (`T = 0.45`).
+  2. Outreach winners must additionally clear adaptive thresholds (`θ_speak ∈ [0.25, 0.85]` + `0.20·ECE`, `θ_interrupt ∈ [0.45, 0.92]`) and minimum probability margin (`0.18`), falling back continuously to `OBSERVE` or `WAIT` otherwise.
+- **Omission-distinguished calibration:** `BenignOmission` (peer away/busy or non-probe silence) leaves `θ_speak` untouched (`Δθ = 0.0`); `NegativeValencePushback` and `UnansweredDirectProbe` raise `θ_speak`; `PositiveEngagement` gently relaxes it.
+- **Continuous prior only:** `project_to_core_evidence_deltas` feeds bounded `[-0.20, +0.20]` priors into `ActionSelection::select_contextual_with_motivation` when `!has_human_msg`; `ActionCore` remains 4 channels and Boundary 1 (`serotonin` / `HardwareGovernor`) is untouched.
+
+---
+
+## Phase 22 Step 3 — `LlmOrgan` Structured Thought Bridge & Hardened `kartol.chk.memory` *(Implemented)*
+
+- **Structured prompt state (`src/bridge/llm_organ.rs`):** `StructuredThoughtEntry` (`thought_id`, `revision_id`, `status`, `summary`) renders `INNER_THOUGHT_STATE:` alongside legacy `INNER_THOUGHT_HISTORY:`, enabling the LLM to distinguish `COVERT` vs `EXPRESSED`/`REVISED` thoughts.
+- **Hardened atomic sidecar (`kartol.chk.memory`):** `save_memory_sidecar` acquires `libc::flock(LOCK_EX)`, writes FNV-1a-checksummed `THOUGHT\t` records plus all legacy tags (`T\t`, `COMPACT\t`, `I\t`, `AUTOBIO\t`, unknown lines) to a PID/nonce `.tmp`, calls `sync_all()`, atomically renames (cleaning `.tmp` on error), and `fsync`s the parent directory. `load_memory_sidecar` cleans orphan `.tmp.*` crash files and skips truncated/corrupt `THOUGHT\t` lines without losing valid or legacy records (`KRTLCHK6` untouched).
+- **Backward-compatible causal telemetry (`src/ipc/room_socket.rs`, `src/bin/kartol-daemon.rs`):** `RoomServer::broadcast_utterance_with_causal_ids` appends optional `thought_id` and `broadcast_id` JSON fields to outbound frames and `insights.jsonl`.

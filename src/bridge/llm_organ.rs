@@ -8,15 +8,83 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+static MEMORY_SIDECAR_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Phase 22 Step 3: structured inner-thought entry persisted with per-line
+/// FNV-1a checksum in `kartol.chk.memory` (`THOUGHT\t...`) and rendered in
+/// `INNER_THOUGHT_STATE:` so the LLM distinguishes COVERT vs EXPRESSED thoughts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuredThoughtEntry {
+    pub thought_id: u64,
+    pub revision_id: u32,
+    pub status: String,
+    pub summary: String,
+}
+
+#[inline]
+fn sidecar_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+struct MemorySidecarLock {
+    file: fs::File,
+}
+
+impl MemorySidecarLock {
+    fn acquire(sidecar_path: &Path) -> io::Result<Self> {
+        let mut lock_os = sidecar_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for MemorySidecarLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn fsync_memory_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = fs::File::open(dir_path)?;
+        dir.sync_all()?;
+    }
+    Ok(())
+}
 
 use crate::bridge::policy::PolicyConfig;
 use crate::bridge::tool_broker::{
@@ -408,6 +476,10 @@ pub struct LlmOrgan {
     /// endogenous wake-up keeps continuity instead of starting with inner
     /// amnesia. Newest last.
     inner_thoughts: VecDeque<String>,
+    /// Phase 22 Step 3: structured inner-thought records (`thought_id`,
+    /// `revision_id`, `status`, `summary`) persisted as FNV-1a-checksummed
+    /// `THOUGHT\t` lines in `kartol.chk.memory`.
+    structured_thoughts: VecDeque<StructuredThoughtEntry>,
     /// Phase 18 Step 4D: latest autobiographical summary snapshot (rebuilt
     /// cold-path from the episodic SQLite store, persisted as the `AUTOBIO`
     /// sidecar line). Empty when the episodic layer is disabled.
@@ -429,6 +501,7 @@ impl LlmOrgan {
             recent_turns: VecDeque::with_capacity(RECENT_TURNS_CAP),
             compacted_turns: VecDeque::with_capacity(COMPACTED_TURNS_CAP),
             inner_thoughts: VecDeque::with_capacity(INNER_THOUGHTS_CAP),
+            structured_thoughts: VecDeque::with_capacity(INNER_THOUGHTS_CAP),
             autobio_summary: String::new(),
             preserved_lines: Vec::new(),
             last_prompt_tokens: 0,
@@ -585,13 +658,66 @@ impl LlmOrgan {
     /// endogenous wake-ups continuity across sessions. Cold path only; every
     /// thought is truncated to 240 bytes on char boundaries.
     fn append_inner_thoughts(&self, user_content: &mut String) {
-        if self.inner_thoughts.is_empty() {
+        if !self.inner_thoughts.is_empty() {
+            user_content.push_str("\nINNER_THOUGHT_HISTORY:");
+            for thought in &self.inner_thoughts {
+                let _ = write!(user_content, "\n- {}", truncate_utf8(thought.clone(), 240));
+            }
+        }
+        if !self.structured_thoughts.is_empty() {
+            user_content.push_str("\nINNER_THOUGHT_STATE:");
+            for entry in &self.structured_thoughts {
+                let _ = write!(
+                    user_content,
+                    "\n- [tid={} rev={} status={}] {}",
+                    entry.thought_id,
+                    entry.revision_id,
+                    entry.status,
+                    truncate_utf8(entry.summary.clone(), 200)
+                );
+            }
+        }
+    }
+
+    /// Phase 22 Step 3: record a structured thought state (`COVERT`,
+    /// `CANDIDATE`, `EXPRESSED`, `REVISED`, `CONTRADICTED`) for cold-path
+    /// prompt continuity and checksummed sidecar persistence.
+    pub fn record_structured_thought(
+        &mut self,
+        thought_id: u64,
+        revision_id: u32,
+        status: &str,
+        summary: &str,
+    ) {
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
             return;
         }
-        user_content.push_str("\nINNER_THOUGHT_HISTORY:");
-        for thought in &self.inner_thoughts {
-            let _ = write!(user_content, "\n- {}", truncate_utf8(thought.clone(), 240));
+        let clean_status = status.trim();
+        if clean_status.is_empty() {
+            return;
         }
+        if let Some(pos) = self
+            .structured_thoughts
+            .iter()
+            .position(|e| e.thought_id == thought_id)
+        {
+            self.structured_thoughts.remove(pos);
+        }
+        self.structured_thoughts.push_back(StructuredThoughtEntry {
+            thought_id,
+            revision_id,
+            status: clean_status.to_string(),
+            summary: truncate_utf8(trimmed.to_string(), 240),
+        });
+        while self.structured_thoughts.len() > INNER_THOUGHTS_CAP {
+            self.structured_thoughts.pop_front();
+        }
+    }
+
+    /// Phase 22 Step 3: read-only snapshot of structured inner thoughts.
+    pub fn structured_thoughts_snapshot(&self) -> Vec<StructuredThoughtEntry> {
+        self.structured_thoughts.iter().cloned().collect()
     }
 
     /// Record one inner observation/hypothesis into the bounded ring buffer
@@ -674,6 +800,13 @@ impl LlmOrgan {
     /// `sync_all`, then renamed over the target, so a crash never leaves a
     /// half-written sidecar.
     pub fn save_memory_sidecar(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let _lock = MemorySidecarLock::acquire(path)?;
+
         let mut buf = String::new();
         for (role, text) in &self.recent_turns {
             let _ = writeln!(
@@ -689,6 +822,18 @@ impl LlmOrgan {
         for thought in &self.inner_thoughts {
             let _ = writeln!(buf, "I\t{}", escape_sidecar_field(thought));
         }
+        // Phase 22 Step 3: structured inner thoughts with per-line FNV-1a checksum.
+        for entry in &self.structured_thoughts {
+            let payload = format!(
+                "THOUGHT\t{}\t{}\t{}\t{}",
+                entry.thought_id,
+                entry.revision_id,
+                escape_sidecar_field(&entry.status),
+                escape_sidecar_field(&entry.summary),
+            );
+            let csum = sidecar_fnv1a64(payload.as_bytes());
+            let _ = writeln!(buf, "{payload}\t{csum:016x}");
+        }
         // Phase 18 Step 4D: autobiographical summary snapshot (if any).
         if !self.autobio_summary.is_empty() {
             let _ = writeln!(buf, "AUTOBIO\t{}", escape_sidecar_field(&self.autobio_summary));
@@ -697,26 +842,54 @@ impl LlmOrgan {
         for line in &self.preserved_lines {
             let _ = writeln!(buf, "{}", line);
         }
+        let pid = std::process::id();
+        let nonce = MEMORY_SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
+        tmp_os.push(format!(".tmp.{pid}.{nonce}"));
         let tmp_path = PathBuf::from(tmp_os);
-        {
+        let write_res = (|| -> io::Result<()> {
             let mut f = fs::File::create(&tmp_path)?;
             f.write_all(buf.as_bytes())?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
         }
-        fs::rename(&tmp_path, path)
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        fsync_memory_parent_dir(path)
     }
 
-    /// Phase 16 Step 2B: restore the autobiographical memory from a sidecar
-    /// file written by [`save_memory_sidecar`](Self::save_memory_sidecar).
+    /// Phase 16 Step 2B + Phase 22 Step 3: restore autobiographical memory and
+    /// checksummed `THOUGHT\t` records from a sidecar file written by
+    /// [`save_memory_sidecar`](Self::save_memory_sidecar).
     ///
-    /// COLD PATH ONLY (`--resume` startup). A missing file is not an error —
-    /// the organ simply keeps its empty history. A corrupt/unreadable file
-    /// clears any partial history and returns `Err` so the caller can warn
-    /// and continue cleanly; startup never crashes on a bad sidecar.
-    /// Malformed individual lines are skipped (forward compatibility).
+    /// Cleans orphaned `.tmp.*` crash files, verifies per-line FNV-1a checksums
+    /// on `THOUGHT\t` lines (skipping truncated/corrupt lines cleanly), and
+    /// preserves 100% backward compatibility with legacy `T\t`, `COMPACT\t`,
+    /// `I\t`, `AUTOBIO\t`, and unknown lines.
     pub fn load_memory_sidecar(&mut self, path: &Path) -> io::Result<()> {
+        // Clean orphaned `.tmp.*` crash artifacts in the parent directory.
+        if let (Some(parent), Some(fname)) = (
+            path.parent(),
+            path.file_name().and_then(|s| s.to_str()),
+        ) {
+            let prefix = format!("{fname}.tmp.");
+            if let Ok(entries) = fs::read_dir(parent) {
+                for ent in entries.flatten() {
+                    if let Some(name) = ent.file_name().to_str() {
+                        if name.starts_with(&prefix) {
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                }
+            }
+        }
+
         let content = match fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -725,6 +898,7 @@ impl LlmOrgan {
                 self.recent_turns.clear();
                 self.compacted_turns.clear();
                 self.inner_thoughts.clear();
+                self.structured_thoughts.clear();
                 self.autobio_summary.clear();
                 self.preserved_lines.clear();
                 return Err(e);
@@ -733,6 +907,7 @@ impl LlmOrgan {
         self.recent_turns.clear();
         self.compacted_turns.clear();
         self.inner_thoughts.clear();
+        self.structured_thoughts.clear();
         self.autobio_summary.clear();
         self.preserved_lines.clear();
         for line in content.lines() {
@@ -754,6 +929,35 @@ impl LlmOrgan {
                 if !t.trim().is_empty() {
                     self.inner_thoughts.push_back(t);
                 }
+            } else if line.starts_with("THOUGHT\t") {
+                if let Some(last_tab) = line.rfind('\t') {
+                    let payload = &line[..last_tab];
+                    let csum_hex = &line[last_tab + 1..];
+                    if let Ok(expected) = u64::from_str_radix(csum_hex, 16) {
+                        if sidecar_fnv1a64(payload.as_bytes()) == expected {
+                            let cols: Vec<&str> = payload.split('\t').collect();
+                            if cols.len() == 5 && cols[0] == "THOUGHT" {
+                                if let (Ok(tid), Ok(rev)) =
+                                    (cols[1].parse::<u64>(), cols[2].parse::<u32>())
+                                {
+                                    let status = unescape_sidecar_field(cols[3]);
+                                    let summary = unescape_sidecar_field(cols[4]);
+                                    if !status.trim().is_empty() && !summary.trim().is_empty() {
+                                        self.structured_thoughts.push_back(
+                                            StructuredThoughtEntry {
+                                                thought_id: tid,
+                                                revision_id: rev,
+                                                status,
+                                                summary: truncate_utf8(summary, 240),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Corrupt/truncated THOUGHT lines are skipped cleanly without preserving garbage.
             } else if let Some(summary) = line.strip_prefix("AUTOBIO\t") {
                 // Phase 18 Step 4D: autobiographical summary snapshot.
                 let t = unescape_sidecar_field(summary);
@@ -778,6 +982,9 @@ impl LlmOrgan {
         }
         while self.inner_thoughts.len() > INNER_THOUGHTS_CAP {
             self.inner_thoughts.pop_front();
+        }
+        while self.structured_thoughts.len() > INNER_THOUGHTS_CAP {
+            self.structured_thoughts.pop_front();
         }
         Ok(())
     }
@@ -1956,6 +2163,72 @@ mod tests {
         assert!(buf.contains("INNER_THOUGHT_HISTORY:"));
         assert!(buf.contains("- ic gozlem 4"));
         assert!(!buf.contains("ic gozlem 3"), "evicted thought must not render");
+    }
+
+    #[test]
+    fn sidecar_structured_thoughts_roundtrip_and_corrupt_checksum_recovery() {
+        use std::fs::OpenOptions;
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!(
+            "kartol_p22_s3_mem_{}_{}",
+            std::process::id(),
+            super::MEMORY_SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kartol.chk.memory");
+
+        // Orphan crash tmp artifact should be cleaned on load.
+        let orphan = dir.join("kartol.chk.memory.tmp.99999.7");
+        fs::write(&orphan, b"half written crash").unwrap();
+
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+        organ.record_inner_thought("legacy duz dusunce");
+        organ.record_structured_thought(12, 1, "EXPRESSED", "kuantum dekoherans ozeti");
+        organ.record_structured_thought(15, 2, "REVISED", "yeni olasiliksal yaklasim");
+        organ.set_autobio_summary("otobiyografi ozeti");
+        organ.save_memory_sidecar(&path).expect("atomic save must succeed");
+
+        // Append truncated and bad-checksum THOUGHT lines to simulate disk corruption.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "THOUGHT\t99\t1\tCOVERT\ttruncated_line_without_csum").unwrap();
+            writeln!(f, "THOUGHT\t100\t1\tEXPRESSED\tbozuk_checksum\tdeadbeef00000000").unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let mut loaded = LlmOrgan::new(LlmConfig::default());
+        loaded.load_memory_sidecar(&path).expect("load must recover valid records");
+        assert!(!orphan.exists(), "Orphan .tmp file must be cleaned on load");
+        assert_eq!(loaded.inner_thoughts_snapshot(), vec!["legacy duz dusunce".to_string()]);
+        assert_eq!(loaded.autobio_summary(), "otobiyografi ozeti");
+
+        let st = loaded.structured_thoughts_snapshot();
+        assert_eq!(st.len(), 2, "Only the 2 checksum-valid THOUGHT lines must load");
+        assert_eq!(st[0].thought_id, 12);
+        assert_eq!(st[0].status, "EXPRESSED");
+        assert_eq!(st[1].thought_id, 15);
+        assert_eq!(st[1].revision_id, 2);
+        assert_eq!(st[1].status, "REVISED");
+
+        let mut rendered = String::new();
+        loaded.append_inner_thoughts(&mut rendered);
+        assert!(rendered.contains("INNER_THOUGHT_STATE:"));
+        assert!(rendered.contains("[tid=12 rev=1 status=EXPRESSED]"));
+        assert!(rendered.contains("[tid=15 rev=2 status=REVISED]"));
+
+        // Real atomic save failure: target is an existing directory -> returns Err & leaves no .tmp.
+        let dir_target = dir.join("dir_target.memory");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(loaded.save_memory_sidecar(&dir_target).is_err());
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().map(|n| n.contains(".tmp.")).unwrap_or(false))
+            .collect();
+        assert!(leftover.is_empty(), "Failed atomic save must clean up .tmp: {:?}", leftover);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// With a human utterance present, `HUMAN_IN_ROOM=` must ride at the very
