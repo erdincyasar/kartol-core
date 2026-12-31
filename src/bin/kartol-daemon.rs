@@ -640,8 +640,13 @@ fn attribute_human_feedback_for_calibration(
     reply_to_broadcast_id: Option<u64>,
 ) -> Option<SocialFeedbackKind> {
     let (bid, _tid, emitted_us, _action, broadcast_fp) = last_broadcast?;
-    let explicit_match = reply_to_broadcast_id.map(|r| r == *bid).unwrap_or(false);
-    if !explicit_match {
+    if let Some(explicit_bid) = reply_to_broadcast_id {
+        // Explicit client-supplied reply ID is authoritative: a mismatch MUST
+        // reject immediately and NEVER fall back to heuristic matching.
+        if explicit_bid != *bid {
+            return None;
+        }
+    } else {
         let dt_us = now_us.saturating_sub(*emitted_us);
         if dt_us > SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US {
             return None;
@@ -779,7 +784,9 @@ where
         Some(thought_id),
         expected_bid,
     );
-    let delivered = delivery.is_delivered();
+    // Social expression & feedback attribution require actual user-facing delivery
+    // (`delivered_to_user()`), NOT merely internal `insights.jsonl` logging.
+    let delivered_to_user = delivery.delivered_to_user();
     let fp_attr = fp.clone();
     if let Some(bid) = guard.record_verified_broadcast(
         now_us,
@@ -789,7 +796,7 @@ where
         thought_id,
         revision_id,
         fp,
-        delivered,
+        delivered_to_user,
     ) {
         if let Some(rec) = guard.reservoir.get(thought_id) {
             sync_thought(rec.thought_id, rec.revision_id, rec.status.as_str(), clean_utterance);
@@ -2313,6 +2320,7 @@ fn main() -> io::Result<()> {
             room.poll_inbound_with_ids(&mut room_events_buf);
             for ev in room_events_buf.drain(..) {
                 let source_event_id = ev.event_id;
+                let explicit_reply_bid = ev.reply_to_broadcast_id;
                 if !inner_thought_guard.accept_event(source_event_id) {
                     continue;
                 }
@@ -2417,7 +2425,7 @@ fn main() -> io::Result<()> {
                             &text,
                             soc_out.valence_pe,
                             pending_vocal_tag.is_some(),
-                            None,
+                            explicit_reply_bid,
                         ) {
                             social_participation.calibrate(fb);
                             last_attributed_broadcast = None;
@@ -2742,9 +2750,10 @@ fn main() -> io::Result<()> {
                                     None,
                                     expected_bid,
                                 );
-                                let delivered = delivery.is_delivered();
-                                utterance_broadcasted = delivered;
-                                if delivered {
+                                // User-facing delivery only (distinct from internal insights.jsonl log).
+                                let delivered_to_user = delivery.delivered_to_user();
+                                utterance_broadcasted = delivered_to_user;
+                                if delivered_to_user {
                                     let fp = ClaimFingerprint::from_text(clean, None);
                                     let fp_attr = fp.clone();
                                     let ev_hash = kartol_core::cognition::inner_thought::fnv1a64(
@@ -4838,6 +4847,18 @@ mod tests {
             attribute_human_feedback_for_calibration(Some(&rec), 90_000_000, "katılmıyorum", -0.5, false, Some(1)),
             Some(SocialFeedbackKind::NegativeValencePushback { severity: 0.5 })
         );
+        // 5b. Explicit WRONG reply_to_broadcast_id MUST reject and NEVER fall back to heuristic!
+        assert_eq!(
+            attribute_human_feedback_for_calibration(
+                Some(&rec),
+                5_000_000,
+                "BIST 100 endeksi 610 günlük ortalama analizi yanlış",
+                -0.8,
+                true,
+                Some(999),
+            ),
+            None
+        );
         // 6. Topically overlapping reply at 60 s -> attributed!
         assert_eq!(
             attribute_human_feedback_for_calibration(
@@ -4965,6 +4986,45 @@ mod tests {
         assert_eq!(final_snap[0].status, "CONTRADICTED");
 
         drop(peer);
+        drop(room);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_peers_with_insights_log_does_not_mark_expressed_or_archive() {
+        use kartol_core::cognition::ThoughtStatus;
+
+        let dir = std::env::temp_dir().join(format!("kartol_p22_zeropeer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("room.sock");
+        let insights = dir.join("insights.jsonl");
+        let mut room = RoomServer::bind(&sock, Some(&insights)).unwrap();
+        assert_eq!(room.peer_count(), 0);
+
+        let mut guard = InnerThoughtGuard::new();
+        let mut sp = SocialParticipationLayer::new();
+        let utt = "Sıfır bağlı kullanıcı varken yalnızca insights.jsonl yazımı düşünceyi EXPRESSED yapmamalı.";
+        let ev1 = guard.allocate_event_id();
+
+        let (sent, _, attr) = execute_proactive_outreach_pipeline(
+            1_000, ev1, 1, 1, utt, "ev_zp", "ev_zp", VerdictKind::Supported, 0.90,
+            false, 0.95, 0.90, 0.1, 0.02, HumanFloorState::Idle, true,
+            &mut guard, &mut sp, Some(&mut room),
+            |_, _, _, _| {},
+        );
+        assert!(!sent, "0 peers must NOT count as user delivery even if insights.jsonl wrote");
+        assert!(attr.is_none(), "0 peers must NOT arm last_attributed_broadcast");
+        assert_eq!(guard.archive.len(), 0, "0 peers must NOT archive into ExpressedClaimArchive");
+        assert_eq!(guard.hot_ring.len(), 0, "0 peers must NOT populate ActiveBroadcastRing");
+        assert_eq!(
+            guard.reservoir.get(1).unwrap().status,
+            ThoughtStatus::Candidate,
+            "Thought must stay Candidate, NOT Expressed"
+        );
+        let log = std::fs::read_to_string(&insights).unwrap();
+        assert!(log.contains("Sıfır bağlı kullanıcı"), "Internal insights.jsonl write still succeeded");
+
         drop(room);
         let _ = std::fs::remove_dir_all(&dir);
     }

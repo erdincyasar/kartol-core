@@ -53,15 +53,12 @@ pub enum RoomInbound {
     HumanUtterance(String),
 }
 
-/// Inbound room event paired with a source-originating `event_id`.
-///
-/// - If a client prefixes an utterance with `eid:<u64>:` (e.g. `eid:42:tg:merhaba`),
-///   that exact source-supplied `event_id` is preserved across retries/replays.
-/// - Otherwise `RoomServer` derives a stable non-zero `event_id` from
-///   `(peer_session_id, peer_event_seq)`.
+/// Inbound room event paired with a source-originating `event_id` and optional
+/// explicit `reply_to_broadcast_id` (`reply:<u64>:` wire prefix).
 #[derive(Clone, Debug)]
 pub struct RoomInboundEvent {
     pub event_id: u64,
+    pub reply_to_broadcast_id: Option<u64>,
     pub kind: RoomInbound,
 }
 
@@ -130,18 +127,41 @@ fn derive_source_event_id(session_id: u64, seq: u64, tag: u8) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-/// Parse optional `eid:<u64>:` prefix from an inbound line.
-fn strip_optional_event_id(line: &str) -> (Option<u64>, &str) {
-    if let Some(rest) = line.strip_prefix("eid:") {
-        if let Some(colon) = rest.find(':') {
-            if let Ok(eid) = rest[..colon].parse::<u64>() {
-                if eid != 0 {
-                    return (Some(eid), rest[colon + 1..].trim());
+/// Parse optional `eid:<u64>:` and `reply:<u64>:` prefixes (in either order)
+/// from an inbound wire line.
+fn strip_optional_wire_headers(mut line: &str) -> (Option<u64>, Option<u64>, &str) {
+    let mut eid = None;
+    let mut reply_bid = None;
+    loop {
+        if eid.is_none() {
+            if let Some(rest) = line.strip_prefix("eid:") {
+                if let Some(colon) = rest.find(':') {
+                    if let Ok(v) = rest[..colon].parse::<u64>() {
+                        if v != 0 {
+                            eid = Some(v);
+                            line = rest[colon + 1..].trim();
+                            continue;
+                        }
+                    }
                 }
             }
         }
+        if reply_bid.is_none() {
+            if let Some(rest) = line.strip_prefix("reply:") {
+                if let Some(colon) = rest.find(':') {
+                    if let Ok(v) = rest[..colon].parse::<u64>() {
+                        if v != 0 {
+                            reply_bid = Some(v);
+                            line = rest[colon + 1..].trim();
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        break;
     }
-    (None, line)
+    (eid, reply_bid, line)
 }
 
 /// Non-blocking multi-peer Unix socket server + optional `insights.jsonl` sink.
@@ -235,6 +255,7 @@ impl RoomServer {
                         });
                         out.push(RoomInboundEvent {
                             event_id: ev_id,
+                            reply_to_broadcast_id: None,
                             kind: RoomInbound::PeerEntered,
                         });
                     }
@@ -289,7 +310,8 @@ impl RoomServer {
                             if let Ok(s) = std::str::from_utf8(&line_bytes) {
                                 let trimmed = s.trim();
                                 if !trimmed.is_empty() {
-                                    let (explicit_eid, body) = strip_optional_event_id(trimmed);
+                                    let (explicit_eid, reply_bid, body) =
+                                        strip_optional_wire_headers(trimmed);
                                     let (origin, clean) = match body.strip_prefix("tg:") {
                                         Some(rest) => ("telegram", rest.trim()),
                                         None => ("terminal", body),
@@ -307,6 +329,7 @@ impl RoomServer {
                                         self.broadcast_peer_message_except(idx, t_ms, origin, clean);
                                         out.push(RoomInboundEvent {
                                             event_id: ev_id,
+                                            reply_to_broadcast_id: reply_bid,
                                             kind: RoomInbound::HumanUtterance(clean.to_string()),
                                         });
                                     }
@@ -336,6 +359,7 @@ impl RoomServer {
                 let ev_id = derive_source_event_id(removed.session_id, removed.next_event_seq, 3);
                 out.push(RoomInboundEvent {
                     event_id: ev_id,
+                    reply_to_broadcast_id: None,
                     kind: RoomInbound::PeerLeft,
                 });
             } else {
@@ -778,15 +802,17 @@ mod tests {
         );
         assert_eq!(guard.duplicate_events_dropped, 1);
 
-        // 2) Implicit (session_id, event_seq) IDs without prefix are distinct & non-zero:
+        // 2) Implicit (session_id, event_seq) IDs + explicit `reply:<bid>:` wire header:
         evs.clear();
-        peer.write_all(b"ilk mesaj\nikinci mesaj\n").unwrap();
+        peer.write_all(b"ilk mesaj\neid:5555:reply:77:tg:harika analiz\n").unwrap();
         peer.flush().unwrap();
         server.poll_inbound_with_ids(&mut evs);
         assert_eq!(evs.len(), 2);
         assert_ne!(evs[0].event_id, 0);
-        assert_ne!(evs[1].event_id, 0);
-        assert_ne!(evs[0].event_id, evs[1].event_id);
+        assert_eq!(evs[0].reply_to_broadcast_id, None);
+        assert_eq!(evs[1].event_id, 5555);
+        assert_eq!(evs[1].reply_to_broadcast_id, Some(77));
+        assert!(matches!(&evs[1].kind, RoomInbound::HumanUtterance(s) if s == "harika analiz"));
         assert!(guard.accept_event(evs[0].event_id));
         assert!(guard.accept_event(evs[1].event_id));
 
