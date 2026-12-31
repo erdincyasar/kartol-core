@@ -26,7 +26,69 @@
 //!   as bounded continuous evidence priors (`[-0.20, +0.20]`) into `ActionSelection`.
 //! - **Zero-heap:** Every struct is `Copy` and stack-resident (`< 128 B`).
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::cognition::intrinsic_motivation::N_CORE_EVIDENCE;
+
+static SOCIAL_STATE_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn social_state_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+struct SocialStateLock {
+    file: File,
+}
+
+impl SocialStateLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        let mut lock_os = path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for SocialStateLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn fsync_social_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
+    }
+    Ok(())
+}
 
 /// Number of social participation actions.
 pub const N_SOCIAL_ACTIONS: usize = 7;
@@ -396,6 +458,115 @@ impl SocialParticipationLayer {
 
         [d_observe, d_explore, d_consolidate, d_summon]
     }
+
+    /// Cold-path POSIX-atomic, `flock`-serialized persistence for adaptive
+    /// `theta_speak` (without touching `KIT1` or `KRTLCHK6`).
+    pub fn save_state_atomic(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let _lock = SocialStateLock::acquire(path)?;
+        let pid = std::process::id();
+        let nonce = SOCIAL_STATE_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{pid}.{nonce}"));
+        let tmp_path = PathBuf::from(tmp_os);
+
+        let payload = format!(
+            "KSP1\tv=1\ttheta_speak={:08x}\ttheta_interrupt={:08x}\tbenign_omissions={}",
+            self.theta_speak.to_bits(),
+            self.theta_interrupt.to_bits(),
+            self.total_benign_omissions,
+        );
+        let csum = social_state_fnv1a64(payload.as_bytes());
+        let write_res = (|| -> io::Result<()> {
+            let mut f = File::create(&tmp_path)?;
+            writeln!(f, "{payload}\t{csum:016x}")?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        fsync_social_parent_dir(path)
+    }
+
+    /// Cold-path `flock`-protected loader for adaptive `theta_speak`.
+    /// Missing or corrupt files keep safe defaults without panicking.
+    pub fn load_state(&mut self, path: &Path) -> io::Result<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let _lock = SocialStateLock::acquire(path)?;
+        if let (Some(parent), Some(fname)) = (
+            path.parent(),
+            path.file_name().and_then(|s| s.to_str()),
+        ) {
+            let prefix = format!("{fname}.tmp.");
+            if let Ok(entries) = fs::read_dir(parent) {
+                for ent in entries.flatten() {
+                    if let Some(name) = ent.file_name().to_str() {
+                        if name.starts_with(&prefix) {
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                }
+            }
+        }
+        let content = fs::read_to_string(path)?;
+        let line = match content.lines().find(|l| !l.trim().is_empty()) {
+            Some(l) => l.trim(),
+            None => return Ok(false),
+        };
+        let last_tab = match line.rfind('\t') {
+            Some(idx) => idx,
+            None => return Ok(false),
+        };
+        let payload = &line[..last_tab];
+        let csum_hex = &line[last_tab + 1..];
+        let expected = match u64::from_str_radix(csum_hex, 16) {
+            Ok(v) => v,
+            Err(_) => return Ok(false),
+        };
+        if social_state_fnv1a64(payload.as_bytes()) != expected {
+            return Ok(false);
+        }
+        let parts: Vec<&str> = payload.split('\t').collect();
+        if parts.first().copied() != Some("KSP1") {
+            return Ok(false);
+        }
+        let mut loaded = false;
+        for kv in &parts[1..] {
+            if let Some(hex) = kv.strip_prefix("theta_speak=") {
+                if let Ok(bits) = u32::from_str_radix(hex, 16) {
+                    let v = f32::from_bits(bits);
+                    if v.is_finite() {
+                        self.theta_speak = v.clamp(THETA_SPEAK_MIN, THETA_SPEAK_MAX);
+                        loaded = true;
+                    }
+                }
+            } else if let Some(hex) = kv.strip_prefix("theta_interrupt=") {
+                if let Ok(bits) = u32::from_str_radix(hex, 16) {
+                    let v = f32::from_bits(bits);
+                    if v.is_finite() {
+                        self.theta_interrupt = v.clamp(0.45, 0.90);
+                    }
+                }
+            } else if let Some(n) = kv.strip_prefix("benign_omissions=") {
+                if let Ok(v) = n.parse::<u64>() {
+                    self.total_benign_omissions = v;
+                }
+            }
+        }
+        Ok(loaded)
+    }
 }
 
 #[cfg(test)]
@@ -539,5 +710,78 @@ mod tests {
             std::mem::size_of::<SocialParticipationLayer>(),
             ns_per_op,
         );
+    }
+
+    #[test]
+    fn test_theta_speak_persistence_restart_and_corrupt_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "kartol_ksp1_{}_{}",
+            std::process::id(),
+            SOCIAL_STATE_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("social_participation.state");
+
+        let mut layer = SocialParticipationLayer::new();
+        layer.calibrate(SocialFeedbackKind::NegativeValencePushback { severity: 1.0 });
+        layer.calibrate(SocialFeedbackKind::NegativeValencePushback { severity: 1.0 });
+        layer.calibrate(SocialFeedbackKind::BenignOmission);
+        let expected_theta = layer.theta_speak;
+        assert!(expected_theta > THETA_SPEAK_DEFAULT);
+        layer.save_state_atomic(&state_path).expect("save must succeed");
+
+        let mut restarted = SocialParticipationLayer::new();
+        assert!(restarted.load_state(&state_path).expect("load must succeed"));
+        assert!((restarted.theta_speak - expected_theta).abs() < 1e-6);
+        assert_eq!(restarted.total_benign_omissions, 1);
+
+        // Corrupt checksum keeps default safely without panicking.
+        fs::write(&state_path, b"KSP1\tv=1\ttheta_speak=3f400000\tbadchecksum12345\n").unwrap();
+        let mut corrupt_check = SocialParticipationLayer::new();
+        assert!(!corrupt_check.load_state(&state_path).unwrap());
+        assert_eq!(corrupt_check.theta_speak, THETA_SPEAK_DEFAULT);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ece_monotonic_threshold_and_500_step_calibration_stability() {
+        let mut layer = SocialParticipationLayer::new();
+        let mut prev_eff = 0.0f32;
+        for step in 0..=10 {
+            let ece = step as f32 * 0.1;
+            let dec = layer.evaluate(&SocialParticipationInputs {
+                salience: 0.7,
+                novelty: 0.7,
+                calibration_ece: ece,
+                peer_present: true,
+                has_unexpressed_candidate: true,
+                ..Default::default()
+            });
+            assert!(
+                dec.effective_speak_threshold >= prev_eff - 1e-6,
+                "Effective speak threshold must be monotonic in ECE"
+            );
+            prev_eff = dec.effective_speak_threshold;
+        }
+
+        // 500-step online calibration stress test: stays finite and strictly bounded.
+        for i in 0..500u32 {
+            let fb = match i % 4 {
+                0 => SocialFeedbackKind::PositiveEngagement { strength: 0.7 },
+                1 => SocialFeedbackKind::NegativeValencePushback { severity: 0.5 },
+                2 => SocialFeedbackKind::BenignOmission,
+                _ => SocialFeedbackKind::UnansweredDirectProbe,
+            };
+            layer.calibrate(fb);
+            assert!(layer.theta_speak.is_finite());
+            assert!(
+                layer.theta_speak >= THETA_SPEAK_MIN && layer.theta_speak <= THETA_SPEAK_MAX,
+                "theta_speak escaped bounds: {}",
+                layer.theta_speak
+            );
+        }
+        assert_eq!(layer.total_benign_omissions, 125);
     }
 }

@@ -602,6 +602,51 @@ fn proactive_text_is_repetitive(prev: &str, next: &str) -> bool {
     union > 0 && (inter as f32 / union as f32) >= 0.55
 }
 
+/// Phase 22 Step 2: live proactive outreach gate enforcing `SocialParticipationDecision.chosen`,
+/// `θ_speak`, and `θ_interrupt` (explicit critical alert required for `Interrupt`).
+/// `WAIT`, `OBSERVE`, and `THINK` genuinely hold/defer external proactive broadcasts.
+#[inline]
+fn social_decision_allows_proactive_outreach(
+    dec: &SocialParticipationDecision,
+    is_critical_alert: bool,
+) -> bool {
+    match dec.chosen {
+        SocialAction::Observe | SocialAction::Think | SocialAction::Wait => false,
+        SocialAction::Interrupt => is_critical_alert,
+        SocialAction::Contribute | SocialAction::Question | SocialAction::Backchannel => true,
+    }
+}
+
+/// Phase 22 Step 2: causal attribution window (120 s) binding human feedback to
+/// Kartol's actual recent broadcast before calibrating `theta_speak`.
+const SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US: u64 = 120_000_000;
+
+/// Returns `Some(SocialFeedbackKind)` ONLY when the human utterance arrives within
+/// `SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US` of a verified Kartol broadcast; unrelated
+/// human messages return `None` so `theta_speak` is never spuriously shifted.
+#[inline]
+fn attribute_human_feedback_for_calibration(
+    last_broadcast: Option<(u64, u64, u64, SocialAction)>,
+    now_us: u64,
+    valence_pe: f32,
+) -> Option<SocialFeedbackKind> {
+    let (_bid, _tid, emitted_us, _action) = last_broadcast?;
+    if now_us.saturating_sub(emitted_us) > SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US {
+        return None;
+    }
+    if valence_pe > 0.15 {
+        Some(SocialFeedbackKind::PositiveEngagement {
+            strength: valence_pe.min(1.0),
+        })
+    } else if valence_pe < -0.15 {
+        Some(SocialFeedbackKind::NegativeValencePushback {
+            severity: (-valence_pe).min(1.0),
+        })
+    } else {
+        None
+    }
+}
+
 /// Phase 16 Step 2A: zero-heap pending-action state for CAUSAL action-outcome
 /// attribution. Stamped when a local (non-LLM) action is chosen in one
 /// cognitive cycle and evaluated on the NEXT cycle, once its actual effect
@@ -1212,6 +1257,26 @@ fn main() -> io::Result<()> {
     let mut social_appraisal = SocialAppraisalEngine::default();
     let mut social_participation = SocialParticipationLayer::new();
     let mut last_social_decision: Option<SocialParticipationDecision> = None;
+    let mut last_attributed_broadcast: Option<(u64, u64, u64, SocialAction)> = None;
+    let social_state_path: Option<PathBuf> = cfg
+        .checkpoint_path
+        .as_ref()
+        .map(|p| p.with_file_name("social_participation.state"));
+    if let Some(ref ssp) = social_state_path {
+        match social_participation.load_state(ssp) {
+            Ok(true) => eprintln!(
+                "[kartol-daemon] KSP1 loaded adaptive theta_speak={:.3} from {}",
+                social_participation.theta_speak,
+                ssp.display()
+            ),
+            Ok(false) => {}
+            Err(e) => eprintln!(
+                "[kartol-daemon] warn: failed to load KSP1 {}: {:?}",
+                ssp.display(),
+                e
+            ),
+        }
+    }
     let mut chunker = FeatureChunker::new();
     let mut rules = RuleTable::new();
     let mut stc = SynapticTagRing::new();
@@ -2173,16 +2238,13 @@ fn main() -> io::Result<()> {
                         // (replaces blind `bus.dopamine += 0.25` and fixed positive STDP/BTSP credit).
                         let social_agency = contingency.profile(SOCIAL_CHANNEL).agency_score;
                         let soc_out = social_appraisal.on_human_utterance(&text, now_us, social_agency);
-                        if soc_out.valence_pe > 0.15 {
-                            social_participation.calibrate(SocialFeedbackKind::PositiveEngagement {
-                                strength: soc_out.valence_pe.min(1.0),
-                            });
-                        } else if soc_out.valence_pe < -0.15 {
-                            social_participation.calibrate(
-                                SocialFeedbackKind::NegativeValencePushback {
-                                    severity: (-soc_out.valence_pe).min(1.0),
-                                },
-                            );
+                        if let Some(fb) = attribute_human_feedback_for_calibration(
+                            last_attributed_broadcast,
+                            now_us,
+                            soc_out.valence_pe,
+                        ) {
+                            social_participation.calibrate(fb);
+                            last_attributed_broadcast = None;
                         }
                         bus.dopamine = (bus.dopamine + soc_out.da_delta).min(1.0);
                         bus.noradrenaline = (bus.noradrenaline + soc_out.ne_delta).min(1.0);
@@ -2459,15 +2521,23 @@ fn main() -> io::Result<()> {
                     } else {
                         sanitize_room_utterance(&v.utterance)
                     };
-                    // ADR v2 Phase 1 (cold-path only): evaluate causal inner-thought
-                    // & indexed claim archive layered on top of existing repeat guard.
-                    // Keep EventId strictly distinct from SummonId (resp.tag_id).
+                    // ADR v2 Phase 1 + Phase 2 (cold-path): evaluate causal inner-thought,
+                    // indexed claim archive, AND live SocialParticipationLayer (θ_speak / θ_interrupt
+                    // + WAIT/OBSERVE hold). Keep EventId strictly distinct from SummonId (resp.tag_id).
                     let origin_event_id = inflight_summon_event_id
                         .take()
                         .unwrap_or_else(|| inner_thought_guard.allocate_event_id());
-                    let mut pending_broadcast_meta: Option<(u64, u32, ClaimFingerprint)> = None;
+                    let is_critical_alert = governor.state == SafetyMachine::Braked
+                        || matches!(v.intent, kartol_core::bridge::llm_organ::ContactIntent::Alert)
+                        || matches!(v.verdict, VerdictKind::Refuted);
+                    let peer_present_now = room_server
+                        .as_ref()
+                        .map(|r| r.peer_count() > 0)
+                        .unwrap_or(false);
+                    let mut pending_broadcast_meta: Option<(u64, u32, ClaimFingerprint, SocialAction)> =
+                        None;
                     let outreach_permitted = if resp.is_human_initiated {
-                        // Direct human replies are NEVER suppressed by proactive dedup;
+                        // Direct human replies are NEVER suppressed by proactive dedup or WAIT/OBSERVE;
                         // only protect against duplicate (summon_id, generation_id) broadcast.
                         broadcastable
                             && !inner_thought_guard
@@ -2496,8 +2566,50 @@ fn main() -> io::Result<()> {
                                 thought_id,
                                 revision_id,
                             } => {
-                                pending_broadcast_meta = Some((thought_id, revision_id, fp));
-                                true
+                                // Live Phase 2 gate: evaluate θ_speak / θ_interrupt and honor WAIT/OBSERVE.
+                                let live_sp = social_participation.evaluate(&SocialParticipationInputs {
+                                    salience: v.confidence.clamp(0.0, 1.0).max(0.70),
+                                    novelty: last_wm_pe.clamp(0.0, 1.0).max(0.65),
+                                    urgency: if is_critical_alert { 0.96 } else { 0.15 },
+                                    self_confidence: v.confidence.clamp(0.0, 1.0),
+                                    self_uncertainty: self_model.uncertainty.epistemic.clamp(0.0, 1.0),
+                                    calibration_ece: self_model.calibration_ece().clamp(0.0, 1.0),
+                                    contradiction_bonus: if matches!(v.verdict, VerdictKind::Refuted) {
+                                        0.8
+                                    } else {
+                                        0.0
+                                    },
+                                    redundancy_penalty: 0.0,
+                                    human_floor: if peer_present_now {
+                                        HumanFloorState::Idle
+                                    } else {
+                                        HumanFloorState::Away
+                                    },
+                                    trp_readiness: 1.0,
+                                    brp_readiness: 0.0,
+                                    has_unexpressed_candidate: true,
+                                    peer_present: peer_present_now,
+                                });
+                                last_social_decision = Some(live_sp);
+                                if social_decision_allows_proactive_outreach(&live_sp, is_critical_alert) {
+                                    pending_broadcast_meta =
+                                        Some((thought_id, revision_id, fp, live_sp.chosen));
+                                    true
+                                } else {
+                                    // Held by WAIT/OBSERVE/THINK: sync real reservoir status into LlmOrgan.
+                                    if let (Some(worker), Some(rec)) = (
+                                        llm_worker.as_ref(),
+                                        inner_thought_guard.reservoir.get(thought_id),
+                                    ) {
+                                        worker.sync_structured_thought(
+                                            rec.thought_id,
+                                            rec.revision_id,
+                                            rec.status.as_str(),
+                                            &evidence,
+                                        );
+                                    }
+                                    false
+                                }
                             }
                             _ => false,
                         }
@@ -2522,7 +2634,8 @@ fn main() -> io::Result<()> {
                                     "LLM çıktısı dejenerate bulundu, yayınlandığı filtreledi",
                                 );
                             } else {
-                                let expected_tid = pending_broadcast_meta.as_ref().map(|(tid, _, _)| *tid);
+                                let expected_tid =
+                                    pending_broadcast_meta.as_ref().map(|(tid, _, _, _)| *tid);
                                 let expected_bid = Some(inner_thought_guard.hot_ring.next_broadcast_id());
                                 let delivery = room.broadcast_utterance_with_causal_ids(
                                     now_us / 1_000,
@@ -2535,8 +2648,8 @@ fn main() -> io::Result<()> {
                                 );
                                 let delivered = delivery.is_delivered();
                                 utterance_broadcasted = delivered;
-                                if let Some((tid, rev, fp)) = pending_broadcast_meta.take() {
-                                    let _ = inner_thought_guard.record_verified_broadcast(
+                                if let Some((tid, rev, fp, action)) = pending_broadcast_meta.take() {
+                                    if let Some(bid) = inner_thought_guard.record_verified_broadcast(
                                         now_us,
                                         origin_event_id,
                                         resp.tag_id,
@@ -2545,10 +2658,23 @@ fn main() -> io::Result<()> {
                                         rev,
                                         fp,
                                         delivered,
-                                    );
+                                    ) {
+                                        last_attributed_broadcast = Some((bid, tid, now_us, action));
+                                        if let (Some(worker), Some(rec)) = (
+                                            llm_worker.as_ref(),
+                                            inner_thought_guard.reservoir.get(tid),
+                                        ) {
+                                            worker.sync_structured_thought(
+                                                rec.thought_id,
+                                                rec.revision_id,
+                                                rec.status.as_str(),
+                                                clean,
+                                            );
+                                        }
+                                    }
                                 } else if delivered {
                                     // Direct human reply: archive expressed claim ONLY after
-                                    // verified delivery so subsequent endogenous wake-ups do not echo it.
+                                    // verified delivery and sync real ThoughtRecord into LlmOrgan.
                                     let fp = ClaimFingerprint::from_text(clean, None);
                                     let ev_hash = kartol_core::cognition::inner_thought::fnv1a64(
                                         v.evidence_summary.as_bytes(),
@@ -2567,7 +2693,7 @@ fn main() -> io::Result<()> {
                                         0,
                                         None,
                                     );
-                                    let _ = inner_thought_guard.record_verified_broadcast(
+                                    if let Some(bid) = inner_thought_guard.record_verified_broadcast(
                                         now_us,
                                         origin_event_id,
                                         resp.tag_id,
@@ -2576,7 +2702,21 @@ fn main() -> io::Result<()> {
                                         up.revision_id,
                                         fp,
                                         true,
-                                    );
+                                    ) {
+                                        last_attributed_broadcast =
+                                            Some((bid, up.thought_id, now_us, SocialAction::Contribute));
+                                        if let (Some(worker), Some(rec)) = (
+                                            llm_worker.as_ref(),
+                                            inner_thought_guard.reservoir.get(up.thought_id),
+                                        ) {
+                                            worker.sync_structured_thought(
+                                                rec.thought_id,
+                                                rec.revision_id,
+                                                rec.status.as_str(),
+                                                clean,
+                                            );
+                                        }
+                                    }
                                 }
                                 if delivered && !resp.is_human_initiated {
                                     last_proactive_utterance.clear();
@@ -4106,6 +4246,11 @@ fn main() -> io::Result<()> {
                         }
                     }
                 }
+                if let Some(ref ssp) = social_state_path {
+                    if let Err(e) = social_participation.save_state_atomic(ssp) {
+                        eprintln!("warn: periodic KSP1 social state save failed: {:?}", e);
+                    }
+                }
                 next_checkpoint_us = now_us + checkpoint_period_us;
             }
         }
@@ -4180,6 +4325,11 @@ fn main() -> io::Result<()> {
                 if let Err(e) = inner_thought_guard.save_archive_sidecar_atomic(itp) {
                     eprintln!("warn: final KIT1 archive save failed: {:?}", e);
                 }
+            }
+        }
+        if let Some(ref ssp) = social_state_path {
+            if let Err(e) = social_participation.save_state_atomic(ssp) {
+                eprintln!("warn: final KSP1 social state save failed: {:?}", e);
             }
         }
     }
@@ -4465,6 +4615,80 @@ mod tests {
         assert!(proactive_text_is_repetitive(a, b));
         assert!(!proactive_text_is_repetitive(a, c));
         assert!(!proactive_text_is_repetitive("", a));
+    }
+
+    #[test]
+    fn social_participation_wait_and_observe_hold_proactive_outreach() {
+        let mut layer = SocialParticipationLayer::new();
+
+        // Low-value state -> OBSERVE -> proactive outreach is held (false).
+        let dec_obs = layer.evaluate(&SocialParticipationInputs {
+            salience: 0.15,
+            novelty: 0.10,
+            peer_present: true,
+            has_unexpressed_candidate: true,
+            ..Default::default()
+        });
+        assert_eq!(dec_obs.chosen, SocialAction::Observe);
+        assert!(!social_decision_allows_proactive_outreach(&dec_obs, false));
+
+        // Human speaking, non-urgent -> WAIT -> proactive outreach is held (false).
+        let dec_wait = layer.evaluate(&SocialParticipationInputs {
+            salience: 0.85,
+            novelty: 0.75,
+            urgency: 0.10,
+            self_confidence: 0.85,
+            human_floor: HumanFloorState::Speaking,
+            trp_readiness: 0.05,
+            peer_present: true,
+            has_unexpressed_candidate: true,
+            ..Default::default()
+        });
+        assert!(!dec_wait.chosen.is_outreach());
+        assert!(!social_decision_allows_proactive_outreach(&dec_wait, false));
+
+        // Critical alert while human speaking -> INTERRUPT -> allowed ONLY when is_critical_alert=true!
+        let dec_int = layer.evaluate(&SocialParticipationInputs {
+            salience: 0.85,
+            novelty: 0.75,
+            urgency: 0.96,
+            self_confidence: 0.85,
+            human_floor: HumanFloorState::Speaking,
+            trp_readiness: 0.05,
+            peer_present: true,
+            has_unexpressed_candidate: true,
+            ..Default::default()
+        });
+        assert_eq!(dec_int.chosen, SocialAction::Interrupt);
+        assert!(!social_decision_allows_proactive_outreach(&dec_int, false));
+        assert!(social_decision_allows_proactive_outreach(&dec_int, true));
+    }
+
+    #[test]
+    fn human_feedback_calibration_requires_attributed_broadcast_within_window() {
+        // No prior broadcast -> unrelated human utterance produces None.
+        assert_eq!(
+            attribute_human_feedback_for_calibration(None, 10_000_000, -0.7),
+            None
+        );
+        // Prior broadcast too old (> 120 s) -> unrelated human utterance produces None.
+        assert_eq!(
+            attribute_human_feedback_for_calibration(
+                Some((1, 10, 1_000_000, SocialAction::Contribute)),
+                200_000_000,
+                -0.7,
+            ),
+            None
+        );
+        // Reply within 120 s window -> properly attributed negative pushback.
+        assert_eq!(
+            attribute_human_feedback_for_calibration(
+                Some((1, 10, 1_000_000, SocialAction::Contribute)),
+                25_000_000,
+                -0.6,
+            ),
+            Some(SocialFeedbackKind::NegativeValencePushback { severity: 0.6 })
+        );
     }
 
     #[test]

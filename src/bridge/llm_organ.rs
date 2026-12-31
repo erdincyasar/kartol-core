@@ -15,7 +15,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -873,7 +873,22 @@ impl LlmOrgan {
     /// preserves 100% backward compatibility with legacy `T\t`, `COMPACT\t`,
     /// `I\t`, `AUTOBIO\t`, and unknown lines.
     pub fn load_memory_sidecar(&mut self, path: &Path) -> io::Result<()> {
-        // Clean orphaned `.tmp.*` crash artifacts in the parent directory.
+        if !path.exists() {
+            let parent_exists = path
+                .parent()
+                .map(|p| p.as_os_str().is_empty() || p.exists())
+                .unwrap_or(true);
+            if !parent_exists {
+                return Ok(());
+            }
+        }
+
+        // Acquire the SAME exclusive flock as save_memory_sidecar BEFORE
+        // cleaning orphan `.tmp.*` files or reading, preventing concurrent
+        // readers from deleting a live writer's `.tmp` file.
+        let _lock = MemorySidecarLock::acquire(path)?;
+
+        // Clean orphaned `.tmp.*` crash artifacts in the parent directory under lock.
         if let (Some(parent), Some(fname)) = (
             path.parent(),
             path.file_name().and_then(|s| s.to_str()),
@@ -1308,6 +1323,9 @@ pub struct LlmWorkerHandle {
     /// u-18-chat-02: shared preemption flag. Set when a human message arrives
     /// so an in-flight endogenous session bails out at its next stage boundary.
     cancel_endogenous: Arc<AtomicBool>,
+    /// Phase 22 Step 3: cold-path queue of real `ThoughtReservoir` state updates
+    /// synced from the daemon without altering `tx_req` channel capacity.
+    pending_thoughts: Arc<Mutex<VecDeque<StructuredThoughtEntry>>>,
     /// Live exact prompt token count reported by the LLM backend (or byte fallback).
     live_prompt_tokens: Arc<AtomicUsize>,
     /// Live count of semantic compaction records held by the organ.
@@ -1324,6 +1342,9 @@ impl LlmWorkerHandle {
         // and the handle so the daemon can cancel an in-flight endogenous session.
         let cancel_endogenous = Arc::new(AtomicBool::new(false));
         let cancel_for_worker = Arc::clone(&cancel_endogenous);
+        let pending_thoughts: Arc<Mutex<VecDeque<StructuredThoughtEntry>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(INNER_THOUGHTS_CAP)));
+        let thoughts_for_worker = Arc::clone(&pending_thoughts);
         let context_window = config.context_window;
         let compaction_threshold_tokens = config.compaction_token_threshold();
         let live_prompt_tokens = Arc::new(AtomicUsize::new(0));
@@ -1335,7 +1356,20 @@ impl LlmWorkerHandle {
             let policy = config.tool_policy;
             let policy_config = config.policy_config.clone();
             let mut organ = LlmOrgan::new(config);
+            let drain_thoughts = |organ: &mut LlmOrgan, q: &Mutex<VecDeque<StructuredThoughtEntry>>| {
+                if let Ok(mut guard) = q.lock() {
+                    while let Some(entry) = guard.pop_front() {
+                        organ.record_structured_thought(
+                            entry.thought_id,
+                            entry.revision_id,
+                            &entry.status,
+                            &entry.summary,
+                        );
+                    }
+                }
+            };
             while let Ok(cmd) = rx_req.recv() {
+                drain_thoughts(&mut organ, &thoughts_for_worker);
                 let req = match cmd {
                     LlmWorkerCommand::Run(req) => {
                         // u-18-chat-02: a human request clears the preemption flag
@@ -1369,6 +1403,7 @@ impl LlmWorkerHandle {
                     }
                     // Phase 16 Step 2B: cold-path sidecar save (periodic or shutdown).
                     LlmWorkerCommand::SaveMemorySidecar { path, ack } => {
+                        drain_thoughts(&mut organ, &thoughts_for_worker);
                         if let Err(e) = organ.save_memory_sidecar(&path) {
                             eprintln!(
                                 "warn: memory sidecar save failed ({}): {}",
@@ -1442,10 +1477,35 @@ impl LlmWorkerHandle {
             tx_req,
             rx_resp,
             cancel_endogenous,
+            pending_thoughts,
             live_prompt_tokens,
             live_compactions,
             context_window,
             compaction_threshold_tokens,
+        }
+    }
+
+    /// Phase 22 Step 3: push a real `ThoughtReservoir` state transition
+    /// (`thought_id`, `revision_id`, `status`, `summary`) into the worker's
+    /// cold-path queue so `INNER_THOUGHT_STATE:` reflects live reservoir state
+    /// on the next LLM session and periodic sidecar save.
+    pub fn sync_structured_thought(
+        &self,
+        thought_id: u64,
+        revision_id: u32,
+        status: &str,
+        summary: &str,
+    ) {
+        if let Ok(mut q) = self.pending_thoughts.lock() {
+            q.push_back(StructuredThoughtEntry {
+                thought_id,
+                revision_id,
+                status: status.to_string(),
+                summary: truncate_utf8(summary.trim().to_string(), 240),
+            });
+            while q.len() > INNER_THOUGHTS_CAP * 2 {
+                q.pop_front();
+            }
         }
     }
 
@@ -2229,6 +2289,91 @@ mod tests {
         assert!(leftover.is_empty(), "Failed atomic save must clean up .tmp: {:?}", leftover);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_concurrent_read_write_flock_safety() {
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!(
+            "kartol_p22_s3_conc_{}_{}",
+            std::process::id(),
+            super::MEMORY_SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kartol.chk.memory");
+
+        let mut init_organ = LlmOrgan::new(LlmConfig::default());
+        init_organ.record_structured_thought(1, 1, "EXPRESSED", "ilk kayit");
+        init_organ.save_memory_sidecar(&path).unwrap();
+
+        let p_w = path.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 2..22u64 {
+                let mut o = LlmOrgan::new(LlmConfig::default());
+                o.record_structured_thought(1, 1, "EXPRESSED", "ilk kayit");
+                o.record_structured_thought(i, 1, "CANDIDATE", &format!("es_zamanli_{i}"));
+                o.save_memory_sidecar(&p_w).expect("concurrent save must succeed");
+            }
+        });
+
+        let p_r = path.clone();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let mut o = LlmOrgan::new(LlmConfig::default());
+                o.load_memory_sidecar(&p_r).expect("concurrent load must succeed");
+                assert!(!o.structured_thoughts_snapshot().is_empty());
+            }
+        });
+
+        writer.join().expect("writer panicked");
+        reader.join().expect("reader panicked");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_thought_reservoir_transitions_reach_stage_a_prompt() {
+        use crate::cognition::{BroadcastGateDecision, InnerThoughtGuard, ThoughtStatus};
+
+        let mut guard = InnerThoughtGuard::new();
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+
+        // 1. Candidate -> Expressed transition driven by real InnerThoughtGuard.
+        let ev1 = guard.allocate_event_id();
+        let utt = "BIST 100 endeksi 610 günlük ortalamanın üzerinde kapanış yaptı.";
+        let (dec1, fp1) = guard.evaluate_proactive_outreach(
+            1_000, ev1, 10, 1, utt, "ev1", Some("bist"), 0.80, false,
+        );
+        let (tid1, rev1) = match dec1 {
+            BroadcastGateDecision::Allow { thought_id, revision_id } => (thought_id, revision_id),
+            other => panic!("expected allow: {:?}", other),
+        };
+        guard.record_verified_broadcast(1_000, ev1, 10, 1, tid1, rev1, fp1, true);
+        let rec1 = guard.reservoir.get(tid1).unwrap();
+        assert_eq!(rec1.status, ThoughtStatus::Expressed);
+        organ.record_structured_thought(rec1.thought_id, rec1.revision_id, rec1.status.as_str(), utt);
+
+        // 2. Meaningful confidence shift -> Revised transition preserving SAME thought_id!
+        let ev2 = guard.allocate_event_id();
+        let (dec2, _) = guard.evaluate_proactive_outreach(
+            2_000, ev2, 11, 1, utt, "ev2_major", Some("bist"), 0.50, false,
+        );
+        assert!(dec2.is_allowed());
+        let rec2 = guard.reservoir.get(tid1).unwrap();
+        assert_eq!(rec2.thought_id, tid1, "thought_id must be preserved across revisions");
+        assert_eq!(rec2.revision_id, rev1 + 1);
+        assert_eq!(rec2.status, ThoughtStatus::Revised);
+        organ.record_structured_thought(rec2.thought_id, rec2.revision_id, rec2.status.as_str(), "revize edilen gozlem");
+
+        // Verify the actual prompt rendered for Stage A contains the exact reservoir IDs & status!
+        let mut user_content = String::from("EPISTEMIC_STATE={}");
+        organ.append_inner_thoughts(&mut user_content);
+        assert!(user_content.contains("INNER_THOUGHT_STATE:"));
+        assert!(
+            user_content.contains(&format!("[tid={} rev={} status=REVISED]", tid1, rec2.revision_id)),
+            "Stage A prompt must contain real reservoir tid/rev/status: {}",
+            user_content
+        );
     }
 
     /// With a human utterance present, `HUMAN_IN_ROOM=` must ride at the very

@@ -116,6 +116,21 @@ impl Default for ThoughtStatus {
     }
 }
 
+impl ThoughtStatus {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "EMPTY",
+            Self::Covert => "COVERT",
+            Self::Candidate => "CANDIDATE",
+            Self::Expressed => "EXPRESSED",
+            Self::Revised => "REVISED",
+            Self::Contradicted => "CONTRADICTED",
+            Self::Archived => "ARCHIVED",
+        }
+    }
+}
+
 /// Zero-heap structured inner thought record.
 #[derive(Clone, Copy, Debug)]
 pub struct ThoughtRecord {
@@ -1532,7 +1547,24 @@ impl InnerThoughtGuard {
     pub fn load_archive_sidecar(&mut self, path: &Path) -> io::Result<SidecarLoadStats> {
         let mut stats = SidecarLoadStats::default();
 
-        // 1. Clean up orphaned `.tmp.*` files in the parent directory.
+        // If the parent directory does not exist yet and the file is absent,
+        // return cleanly without creating directories.
+        if !path.exists() {
+            let parent_exists = path
+                .parent()
+                .map(|p| p.as_os_str().is_empty() || p.exists())
+                .unwrap_or(true);
+            if !parent_exists {
+                return Ok(stats);
+            }
+        }
+
+        // Acquire the SAME exclusive flock as save_archive_sidecar_atomic BEFORE
+        // cleaning orphan `.tmp.*` files or reading, so concurrent writers' live
+        // temp files can never be deleted mid-write.
+        let _lock = SidecarLockGuard::acquire(path)?;
+
+        // 1. Clean up orphaned `.tmp.*` files in the parent directory under lock.
         if let (Some(parent), Some(fname)) = (
             path.parent(),
             path.file_name().and_then(|s| s.to_str()),
@@ -2055,6 +2087,74 @@ mod tests {
             leftover_tmps
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kit1_concurrent_read_write_flock_safety() {
+        let dir = std::env::temp_dir().join(format!(
+            "kartol_kit1_conc_{}_{}",
+            std::process::id(),
+            SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("inner_thought_archive.kit1");
+
+        let mut init_guard = InnerThoughtGuard::new();
+        let e0 = init_guard.allocate_event_id();
+        let (d0, fp0) = init_guard.evaluate_proactive_outreach(
+            1_000,
+            e0,
+            1,
+            1,
+            "İlk eşzamanlı arşiv kaydı doğrulaması.",
+            "ev0",
+            Some("conc"),
+            0.9,
+            false,
+        );
+        if let BroadcastGateDecision::Allow { thought_id, revision_id } = d0 {
+            init_guard.record_verified_broadcast(1_000, e0, 1, 1, thought_id, revision_id, fp0, true);
+        }
+        init_guard.save_archive_sidecar_atomic(&sidecar).unwrap();
+
+        let p_write = sidecar.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..20u64 {
+                let mut g = init_guard.clone();
+                let ei = g.allocate_event_id();
+                let utt = format!("Eşzamanlı yazıcı mesajı {} benzersiz{}", i, i * 97);
+                let (di, fpi) = g.evaluate_proactive_outreach(
+                    2_000 + i * 100,
+                    ei,
+                    10 + i,
+                    1,
+                    &utt,
+                    &utt,
+                    Some("conc"),
+                    0.85,
+                    false,
+                );
+                if let BroadcastGateDecision::Allow { thought_id, revision_id } = di {
+                    g.record_verified_broadcast(2_000 + i * 100, ei, 10 + i, 1, thought_id, revision_id, fpi, true);
+                }
+                g.save_archive_sidecar_atomic(&p_write).expect("concurrent save must succeed");
+            }
+        });
+
+        let p_read = sidecar.clone();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let mut g = InnerThoughtGuard::new();
+                let st = g.load_archive_sidecar(&p_read).expect("concurrent load must succeed");
+                assert_eq!(st.skipped_corrupt, 0, "Zero corrupt reads under flock");
+                assert!(st.loaded_claims >= 1, "Must always observe at least initial claim");
+            }
+        });
+
+        writer.join().expect("writer thread panicked");
+        reader.join().expect("reader thread panicked");
         let _ = fs::remove_dir_all(&dir);
     }
 
