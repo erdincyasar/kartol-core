@@ -273,34 +273,36 @@ impl NeuronArena {
         self.active_count = active;
     }
 
-    // ---- regional branching-rate (sigma) homeostasis ----
+    // ---- regional firing-probability (sigma) homeostasis ----
 
-    /// Target local branching ratio: 0.98 in the associative (DMN) region,
-    /// 0.70 elsewhere.
+    /// Target per-event spike probability matching the `[0.03, 0.35]`
+    /// physiological homeostatic band (`0.20` in associative/DMN, `0.15` elsewhere).
     #[inline]
     pub fn sigma_target(region: u8) -> f32 {
         if region == REGION_ASSOCIATIVE {
-            0.98
+            0.20
         } else {
-            0.70
+            0.15
         }
     }
 
-    /// EMA update of the local branching-rate estimate.
+    /// EMA update of the local per-event spike-probability estimate (`[0.0, 1.0]`).
     pub fn update_sigma(&mut self, id: u32, spiked: bool, alpha: f32) {
         let i = id as usize;
         let est = self.sigma_est[i];
         self.sigma_est[i] = est + alpha * ((spiked as u8) as f32 - est);
     }
 
-    /// Local homeostatic threshold multiplier keeping firing rate near its regional target
-    /// (negative feedback): quiet neurons (`est < target`) ease threshold down to `0.5`
-    /// without ever creating spontaneous false positives (`v=0 < 0.5`), while hyper-active
-    /// neurons (`est > target`) raise threshold up to `2.5` for stability.
+    /// Local homeostatic threshold multiplier keeping per-event firing rate near
+    /// its regional physiological target (negative feedback):
+    /// - quiet neurons (`est < target`) ease threshold gently down to `0.80`
+    ///   (excitable on real input, zero spontaneous spikes when `v = 0`),
+    /// - hyper-active neurons (`est > target`) raise threshold up to `3.0` to
+    ///   damp runaway Pacemaker/DMN oscillations back into the ~1-3 Hz band.
     pub fn sigma_gain(&self, id: u32) -> f32 {
         let i = id as usize;
         let target = Self::sigma_target(self.region_id[i]).max(1e-3);
         let est = self.sigma_est[i];
-        (est / target).clamp(0.5, 2.5)
+        (est / target).clamp(0.80, 3.0)
     }
 }

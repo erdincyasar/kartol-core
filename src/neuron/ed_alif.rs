@@ -222,8 +222,9 @@ mod tests {
 
         // Calibrate homeostatic gain to ~1.0 (sigma_est = regional target) and
         // seed the biological resting threshold so the comparison is exact.
+        let assoc_target = NeuronArena::sigma_target(REGION_ASSOCIATIVE);
         for id in [81u32, 82, 83, 84] {
-            arena.sigma_est[id as usize] = 0.98;
+            arena.sigma_est[id as usize] = assoc_target;
             arena.theta[id as usize] = 1.0;
         }
 
@@ -254,8 +255,8 @@ mod tests {
         alif.on_event(&mut arena, 83, 100_000, 0.0);
         assert!((arena.s_trace[83 as usize] - s_expected).abs() < 1e-5);
         // Re-calibrate the gain (quiet events pull sigma_est down slightly).
-        arena.sigma_est[82 as usize] = 0.98;
-        arena.sigma_est[83 as usize] = 0.98;
+        arena.sigma_est[82 as usize] = assoc_target;
+        arena.sigma_est[83 as usize] = assoc_target;
         // Same sub-threshold cue (0.995 < theta): the cold neuron 82 stays
         // silent...
         alif.on_event(&mut arena, 82, 100_000, 0.995);
