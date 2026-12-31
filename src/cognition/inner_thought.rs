@@ -405,6 +405,22 @@ impl ThoughtReservoir {
         }
     }
 
+    /// Explicitly transition a thought's lifecycle status (e.g. `Covert` when held
+    /// silently, or `Candidate` when promoted for social evaluation). Zero-heap `O(64)`.
+    pub fn set_status(&mut self, thought_id: u64, status: ThoughtStatus, now_us: u64) -> bool {
+        if let Some(rec) = self
+            .slots
+            .iter_mut()
+            .find(|r| r.status != ThoughtStatus::Empty && r.thought_id == thought_id)
+        {
+            rec.status = status;
+            rec.updated_us = now_us;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Exponentially decay salience of active thoughts and archive stale expressed ones.
     /// Zero-heap `O(64)`.
     pub fn decay_and_archive(&mut self, decay_factor: f32, archive_salience_floor: f32) {

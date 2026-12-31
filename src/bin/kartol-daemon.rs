@@ -617,21 +617,39 @@ fn social_decision_allows_proactive_outreach(
     }
 }
 
-/// Phase 22 Step 2: causal attribution window (120 s) binding human feedback to
-/// Kartol's actual recent broadcast before calibrating `theta_speak`.
+/// Phase 22 Step 2: causal attribution window (120 s) and short direct-reply
+/// window (25 s). NOTE: temporal proximity alone is a heuristic, so attribution
+/// is strengthened by requiring at least one of:
+/// 1. an active pending probe (`has_pending_probe == true`),
+/// 2. topical/lexical reply overlap (`hybrid_similarity >= 0.15`) with Kartol's
+///    last delivered broadcast, OR
+/// 3. a short direct acknowledgment/correction (`<= 60` chars) within `25 s`.
 const SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US: u64 = 120_000_000;
+const SOCIAL_FEEDBACK_SHORT_REPLY_WINDOW_US: u64 = 25_000_000;
+const SOCIAL_FEEDBACK_MIN_REPLY_SIMILARITY: f32 = 0.15;
 
-/// Returns `Some(SocialFeedbackKind)` ONLY when the human utterance arrives within
-/// `SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US` of a verified Kartol broadcast; unrelated
-/// human messages return `None` so `theta_speak` is never spuriously shifted.
-#[inline]
+/// Returns `Some(SocialFeedbackKind)` ONLY when the human utterance is causally
+/// correlated with Kartol's last delivered broadcast (pending probe, lexical/topic
+/// reply overlap, or short direct reply within 25 s). Long unrelated topic shifts
+/// inside the 120 s window return `None` so `theta_speak` is not spuriously shifted.
 fn attribute_human_feedback_for_calibration(
-    last_broadcast: Option<(u64, u64, u64, SocialAction)>,
+    last_broadcast: Option<&(u64, u64, u64, SocialAction, ClaimFingerprint)>,
     now_us: u64,
+    human_text: &str,
     valence_pe: f32,
+    has_pending_probe: bool,
 ) -> Option<SocialFeedbackKind> {
-    let (_bid, _tid, emitted_us, _action) = last_broadcast?;
-    if now_us.saturating_sub(emitted_us) > SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US {
+    let (_bid, _tid, emitted_us, _action, broadcast_fp) = last_broadcast?;
+    let dt_us = now_us.saturating_sub(*emitted_us);
+    if dt_us > SOCIAL_FEEDBACK_ATTRIBUTION_WINDOW_US {
+        return None;
+    }
+    let reply_fp = ClaimFingerprint::from_text(human_text, None);
+    let has_topic_overlap =
+        reply_fp.hybrid_similarity(broadcast_fp) >= SOCIAL_FEEDBACK_MIN_REPLY_SIMILARITY;
+    let is_short_direct_reply =
+        dt_us <= SOCIAL_FEEDBACK_SHORT_REPLY_WINDOW_US && human_text.trim().chars().count() <= 60;
+    if !has_pending_probe && !has_topic_overlap && !is_short_direct_reply {
         return None;
     }
     if valence_pe > 0.15 {
@@ -645,6 +663,18 @@ fn attribute_human_feedback_for_calibration(
     } else {
         None
     }
+}
+
+/// Phase 22 Step 2: explicit critical alert predicate for `SocialAction::Interrupt`.
+/// `VerdictKind::Refuted` alone is NOT an emergency interrupt trigger; it feeds
+/// `contradiction_bonus` and `ThoughtStatus::Contradicted` for normal outreach.
+#[inline]
+fn is_critical_interrupt_condition(
+    gov_state: SafetyMachine,
+    intent: kartol_core::bridge::llm_organ::ContactIntent,
+) -> bool {
+    gov_state == SafetyMachine::Braked
+        || matches!(intent, kartol_core::bridge::llm_organ::ContactIntent::Alert)
 }
 
 /// Phase 16 Step 2A: zero-heap pending-action state for CAUSAL action-outcome
@@ -1257,7 +1287,8 @@ fn main() -> io::Result<()> {
     let mut social_appraisal = SocialAppraisalEngine::default();
     let mut social_participation = SocialParticipationLayer::new();
     let mut last_social_decision: Option<SocialParticipationDecision> = None;
-    let mut last_attributed_broadcast: Option<(u64, u64, u64, SocialAction)> = None;
+    let mut last_attributed_broadcast: Option<(u64, u64, u64, SocialAction, ClaimFingerprint)> =
+        None;
     let social_state_path: Option<PathBuf> = cfg
         .checkpoint_path
         .as_ref()
@@ -2239,9 +2270,11 @@ fn main() -> io::Result<()> {
                         let social_agency = contingency.profile(SOCIAL_CHANNEL).agency_score;
                         let soc_out = social_appraisal.on_human_utterance(&text, now_us, social_agency);
                         if let Some(fb) = attribute_human_feedback_for_calibration(
-                            last_attributed_broadcast,
+                            last_attributed_broadcast.as_ref(),
                             now_us,
+                            &text,
                             soc_out.valence_pe,
+                            pending_vocal_tag.is_some(),
                         ) {
                             social_participation.calibrate(fb);
                             last_attributed_broadcast = None;
@@ -2527,9 +2560,8 @@ fn main() -> io::Result<()> {
                     let origin_event_id = inflight_summon_event_id
                         .take()
                         .unwrap_or_else(|| inner_thought_guard.allocate_event_id());
-                    let is_critical_alert = governor.state == SafetyMachine::Braked
-                        || matches!(v.intent, kartol_core::bridge::llm_organ::ContactIntent::Alert)
-                        || matches!(v.verdict, VerdictKind::Refuted);
+                    let is_critical_alert =
+                        is_critical_interrupt_condition(governor.state, v.intent);
                     let peer_present_now = room_server
                         .as_ref()
                         .map(|r| r.peer_count() > 0)
@@ -2596,7 +2628,15 @@ fn main() -> io::Result<()> {
                                         Some((thought_id, revision_id, fp, live_sp.chosen));
                                     true
                                 } else {
-                                    // Held by WAIT/OBSERVE/THINK: sync real reservoir status into LlmOrgan.
+                                    // Held by WAIT/OBSERVE/THINK: demote fresh Candidate to Covert
+                                    // when OBSERVE/THINK keeps it internal, and sync real reservoir state.
+                                    if matches!(live_sp.chosen, SocialAction::Observe | SocialAction::Think) {
+                                        let _ = inner_thought_guard.reservoir.set_status(
+                                            thought_id,
+                                            kartol_core::cognition::ThoughtStatus::Covert,
+                                            now_us,
+                                        );
+                                    }
                                     if let (Some(worker), Some(rec)) = (
                                         llm_worker.as_ref(),
                                         inner_thought_guard.reservoir.get(thought_id),
@@ -2649,6 +2689,7 @@ fn main() -> io::Result<()> {
                                 let delivered = delivery.is_delivered();
                                 utterance_broadcasted = delivered;
                                 if let Some((tid, rev, fp, action)) = pending_broadcast_meta.take() {
+                                    let fp_attr = fp.clone();
                                     if let Some(bid) = inner_thought_guard.record_verified_broadcast(
                                         now_us,
                                         origin_event_id,
@@ -2659,7 +2700,8 @@ fn main() -> io::Result<()> {
                                         fp,
                                         delivered,
                                     ) {
-                                        last_attributed_broadcast = Some((bid, tid, now_us, action));
+                                        last_attributed_broadcast =
+                                            Some((bid, tid, now_us, action, fp_attr));
                                         if let (Some(worker), Some(rec)) = (
                                             llm_worker.as_ref(),
                                             inner_thought_guard.reservoir.get(tid),
@@ -2676,6 +2718,7 @@ fn main() -> io::Result<()> {
                                     // Direct human reply: archive expressed claim ONLY after
                                     // verified delivery and sync real ThoughtRecord into LlmOrgan.
                                     let fp = ClaimFingerprint::from_text(clean, None);
+                                    let fp_attr = fp.clone();
                                     let ev_hash = kartol_core::cognition::inner_thought::fnv1a64(
                                         v.evidence_summary.as_bytes(),
                                     );
@@ -2703,8 +2746,13 @@ fn main() -> io::Result<()> {
                                         fp,
                                         true,
                                     ) {
-                                        last_attributed_broadcast =
-                                            Some((bid, up.thought_id, now_us, SocialAction::Contribute));
+                                        last_attributed_broadcast = Some((
+                                            bid,
+                                            up.thought_id,
+                                            now_us,
+                                            SocialAction::Contribute,
+                                            fp_attr,
+                                        ));
                                         if let (Some(worker), Some(rec)) = (
                                             llm_worker.as_ref(),
                                             inner_thought_guard.reservoir.get(up.thought_id),
@@ -4666,29 +4714,143 @@ mod tests {
 
     #[test]
     fn human_feedback_calibration_requires_attributed_broadcast_within_window() {
-        // No prior broadcast -> unrelated human utterance produces None.
+        let broadcast_fp = ClaimFingerprint::from_text(
+            "BIST 100 endeksi 610 günlük ortalamanın üzerinde kapanış yaptı ve hacim dengeli.",
+            None,
+        );
+        let rec = (1u64, 10u64, 1_000_000u64, SocialAction::Contribute, broadcast_fp);
+
+        // 1. No prior broadcast -> None.
         assert_eq!(
-            attribute_human_feedback_for_calibration(None, 10_000_000, -0.7),
+            attribute_human_feedback_for_calibration(None, 10_000_000, "hayır yanlış", -0.7, false),
             None
         );
-        // Prior broadcast too old (> 120 s) -> unrelated human utterance produces None.
+        // 2. Prior broadcast too old (> 120 s) -> None.
         assert_eq!(
-            attribute_human_feedback_for_calibration(
-                Some((1, 10, 1_000_000, SocialAction::Contribute)),
-                200_000_000,
-                -0.7,
-            ),
+            attribute_human_feedback_for_calibration(Some(&rec), 200_000_000, "BIST 100 yanlış", -0.7, false),
             None
         );
-        // Reply within 120 s window -> properly attributed negative pushback.
+        // 3. Long UNRELATED new topic inside 120 s (after 25 s) with no pending probe -> None!
         assert_eq!(
             attribute_human_feedback_for_calibration(
-                Some((1, 10, 1_000_000, SocialAction::Contribute)),
-                25_000_000,
+                Some(&rec),
+                45_000_000,
+                "Yarın sabah kahve makinesinin filtresini değiştirip elektrik faturasını ödemem gerekiyor, bambaşka bir konu açtım.",
                 -0.6,
+                false,
             ),
+            None
+        );
+        // 4. Short direct reply within 25 s -> attributed!
+        assert_eq!(
+            attribute_human_feedback_for_calibration(Some(&rec), 15_000_000, "hayır yanlış", -0.6, false),
             Some(SocialFeedbackKind::NegativeValencePushback { severity: 0.6 })
         );
+        // 5. Topically overlapping reply at 60 s -> attributed!
+        assert_eq!(
+            attribute_human_feedback_for_calibration(
+                Some(&rec),
+                60_000_000,
+                "BIST 100 endeksi 610 günlük ortalama analizi çok doğru, harika olmuş.",
+                0.7,
+                false,
+            ),
+            Some(SocialFeedbackKind::PositiveEngagement { strength: 0.7 })
+        );
+        // 6. Refuted alone is NOT a critical emergency interrupt condition.
+        assert!(!is_critical_interrupt_condition(
+            SafetyMachine::Healthy,
+            kartol_core::bridge::llm_organ::ContactIntent::Chat
+        ));
+        assert!(is_critical_interrupt_condition(
+            SafetyMachine::Braked,
+            kartol_core::bridge::llm_organ::ContactIntent::Chat
+        ));
+        assert!(is_critical_interrupt_condition(
+            SafetyMachine::Healthy,
+            kartol_core::bridge::llm_organ::ContactIntent::Alert
+        ));
+    }
+
+    #[test]
+    fn daemon_thought_lifecycle_covert_candidate_expressed_revised_contradicted() {
+        use kartol_core::bridge::llm_organ::{LlmConfig, LlmOrgan};
+        use kartol_core::cognition::ThoughtStatus;
+
+        let mut guard = InnerThoughtGuard::new();
+        let mut sp = SocialParticipationLayer::new();
+        let mut organ = LlmOrgan::new(LlmConfig::default());
+
+        let utt = "BIST 100 endeksi 610 günlük ortalamanın üzerinde kapanış yaptı ve hacim dengeli.";
+        let ev1 = guard.allocate_event_id();
+
+        // 1. Held by OBSERVE -> demoted to COVERT in reservoir and synced to LlmOrgan.
+        let (d_hold, _) = guard.evaluate_proactive_outreach(
+            1_000, ev1, 1, 1, utt, "ev_initial", Some("bist"), 0.80, false,
+        );
+        let tid = match d_hold {
+            BroadcastGateDecision::Allow { thought_id, .. } => thought_id,
+            other => panic!("expected allow: {:?}", other),
+        };
+        let dec_obs = sp.evaluate(&SocialParticipationInputs {
+            salience: 0.12,
+            novelty: 0.10,
+            peer_present: true,
+            has_unexpressed_candidate: true,
+            ..Default::default()
+        });
+        assert!(!social_decision_allows_proactive_outreach(&dec_obs, false));
+        assert!(guard.reservoir.set_status(tid, ThoughtStatus::Covert, 1_000));
+        let r_cov = guard.reservoir.get(tid).unwrap();
+        assert_eq!(r_cov.status, ThoughtStatus::Covert);
+        organ.record_structured_thought(r_cov.thought_id, r_cov.revision_id, r_cov.status.as_str(), "ev_initial");
+
+        // 2. Promoted to CANDIDATE when salience/novelty rises and social gate opens.
+        assert!(guard.reservoir.set_status(tid, ThoughtStatus::Candidate, 2_000));
+        let r_cand = guard.reservoir.get(tid).unwrap();
+        assert_eq!(r_cand.status, ThoughtStatus::Candidate);
+        organ.record_structured_thought(r_cand.thought_id, r_cand.revision_id, r_cand.status.as_str(), utt);
+
+        // 3. Verified delivery -> EXPRESSED.
+        let fp = ClaimFingerprint::from_text(utt, Some("bist"));
+        let bid = guard
+            .record_verified_broadcast(3_000, ev1, 2, 1, tid, r_cand.revision_id, fp, true)
+            .expect("verified broadcast must succeed");
+        assert_eq!(bid, 1);
+        let r_exp = guard.reservoir.get(tid).unwrap();
+        assert_eq!(r_exp.status, ThoughtStatus::Expressed);
+        assert_eq!(r_exp.thought_id, tid);
+        organ.record_structured_thought(r_exp.thought_id, r_exp.revision_id, r_exp.status.as_str(), utt);
+
+        // 4. Meaningful confidence shift (0.80 -> 0.55) -> REVISED (same tid, rev+1).
+        let ev2 = guard.allocate_event_id();
+        let (d_rev, _) = guard.evaluate_proactive_outreach(
+            4_000, ev2, 3, 1, utt, "ev_conf_drop", Some("bist"), 0.55, false,
+        );
+        assert!(d_rev.is_allowed());
+        let r_rev = guard.reservoir.get(tid).unwrap();
+        assert_eq!(r_rev.status, ThoughtStatus::Revised);
+        assert_eq!(r_rev.thought_id, tid);
+        assert_eq!(r_rev.revision_id, 2);
+        organ.record_structured_thought(r_rev.thought_id, r_rev.revision_id, r_rev.status.as_str(), "guven dustu");
+
+        // 5. Refuted verdict -> CONTRADICTED (same tid, rev+1, NOT an emergency interrupt!).
+        let ev3 = guard.allocate_event_id();
+        let (d_con, _) = guard.evaluate_proactive_outreach(
+            5_000, ev3, 4, 1, utt, "ev_refuted", Some("bist"), 0.55, true,
+        );
+        assert!(d_con.is_allowed());
+        let r_con = guard.reservoir.get(tid).unwrap();
+        assert_eq!(r_con.status, ThoughtStatus::Contradicted);
+        assert_eq!(r_con.thought_id, tid);
+        assert_eq!(r_con.revision_id, 3);
+        organ.record_structured_thought(r_con.thought_id, r_con.revision_id, r_con.status.as_str(), "yanlislandi");
+
+        let snap = organ.structured_thoughts_snapshot();
+        assert_eq!(snap.len(), 1, "Same thought_id updates in place without duplicating entries");
+        assert_eq!(snap[0].thought_id, tid);
+        assert_eq!(snap[0].revision_id, 3);
+        assert_eq!(snap[0].status, "CONTRADICTED");
     }
 
     #[test]
