@@ -1163,6 +1163,20 @@ fn decode_u64_slice_hex(s: &str, max_len: usize) -> Option<([u64; MAX_LEAD_STEMS
     Some((arr, count))
 }
 
+/// Cold-path POSIX-atomic, `flock`-serialized, versioned (`KIT1`) sidecar
+/// persistence notes:
+/// - **Data-loss window:** `KIT1` is saved on periodic checkpoints (`--checkpoint-secs`)
+///   and graceful shutdown (`SIGINT`/`SIGTERM`). A sudden power loss or `SIGKILL` can
+///   lose archived claims broadcast since the last periodic checkpoint (bounded by
+///   `checkpoint_secs`); `KRTLCHK6` itself is never touched.
+/// - **Persisted across restart:** `next_thought_id`, `next_broadcast_id`,
+///   `next_event_id`, and all archived `CLAIM` records (`thought_id`, `topic_hash`,
+///   `claim_hash`, `revision_id`, `broadcast_id`, `expressed_us`, `salience`,
+///   quantized 384D `ClaimFingerprint`), plus `ActiveBroadcastRing<32>` seeded
+///   from the 32 most recent recovered claims.
+/// - **Ephemeral (not persisted in `KIT1`):** `EventIdempotencyRing<64>` transient
+///   transport window, `SummonId` (`tag_id`), `GenerationId` (`human_generation`),
+///   and unexpressed covert `ThoughtReservoir` slots.
 fn fsync_parent_dir(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         let dir_path = if parent.as_os_str().is_empty() {
@@ -1170,9 +1184,8 @@ fn fsync_parent_dir(path: &Path) -> io::Result<()> {
         } else {
             parent
         };
-        if let Ok(dir) = File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
     }
     Ok(())
 }
@@ -1494,7 +1507,10 @@ impl InnerThoughtGuard {
 
         match write_result {
             Ok(saved_claims) => {
-                fs::rename(&tmp_path, path)?;
+                if let Err(e) = fs::rename(&tmp_path, path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
                 fsync_parent_dir(path)?;
                 Ok(SidecarSaveStats { saved_claims })
             }
@@ -2000,6 +2016,44 @@ mod tests {
         assert_eq!(stats.loaded_claims, 1, "Valid claim must be recovered");
         assert_eq!(stats.skipped_corrupt, 2, "Truncated and bad-checksum lines must be skipped");
         assert_eq!(g2.archive.len(), 1);
+
+        // Bad magic header must be safely skipped without panic.
+        let bad_magic = dir.join("bad_magic.kit1");
+        fs::write(&bad_magic, b"BAD9\tv=1\n").unwrap();
+        let mut g3 = InnerThoughtGuard::new();
+        let st3 = g3.load_archive_sidecar(&bad_magic).unwrap();
+        assert_eq!(st3.loaded_claims, 0);
+        assert_eq!(st3.skipped_corrupt, 1);
+
+        // Unsupported version header must be safely skipped without panic.
+        let bad_ver = dir.join("bad_ver.kit1");
+        fs::write(&bad_ver, b"KIT1\tv=99\tnext_tid=5\n").unwrap();
+        let mut g4 = InnerThoughtGuard::new();
+        let st4 = g4.load_archive_sidecar(&bad_ver).unwrap();
+        assert_eq!(st4.loaded_claims, 0);
+        assert_eq!(st4.skipped_corrupt, 1);
+
+        // Real atomic write failure: target path is an existing directory -> rename fails,
+        // Err is propagated, and no orphan .tmp file is left behind!
+        let dir_target = dir.join("target_is_a_directory.kit1");
+        fs::create_dir_all(&dir_target).unwrap();
+        let err = g1.save_archive_sidecar_atomic(&dir_target);
+        assert!(err.is_err(), "Saving over a directory target must return Err");
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.contains(".tmp."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "Failed atomic save must clean up its .tmp file: {:?}",
+            leftover_tmps
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

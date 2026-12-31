@@ -45,7 +45,8 @@ use kartol_core::governor::{
 };
 use kartol_core::regime::LlmBackoff;
 use kartol_core::ipc::{
-    default_socket_path, tool_prefixed_summary, RoomInbound, RoomServer, SOCIAL_CHANNEL,
+    default_socket_path, tool_prefixed_summary, RoomInbound, RoomInboundEvent, RoomServer,
+    SOCIAL_CHANNEL,
 };
 use kartol_core::modulator::NeuromodulatorBus;
 use kartol_core::neuron::ed_alif::EventDrivenAlif;
@@ -1608,7 +1609,7 @@ fn main() -> io::Result<()> {
             }
         }
     }
-    let mut room_events_buf: Vec<RoomInbound> = Vec::with_capacity(16);
+    let mut room_events_buf: Vec<RoomInboundEvent> = Vec::with_capacity(16);
     // Exponential backoff for Regime B LLM submits (2 s base, 60 s ceiling).
     let mut llm_backoff = LlmBackoff::new(2_000_000, 60_000_000);
     let mut pending_human_msg: Option<(u64, String)> = None;
@@ -2067,15 +2068,15 @@ fn main() -> io::Result<()> {
 
         if let Some(ref mut room) = room_server {
             room_events_buf.clear();
-            room.poll_inbound(&mut room_events_buf);
+            room.poll_inbound_with_ids(&mut room_events_buf);
             for ev in room_events_buf.drain(..) {
-                match ev {
+                let source_event_id = ev.event_id;
+                if !inner_thought_guard.accept_event(source_event_id) {
+                    continue;
+                }
+                match ev.kind {
                     RoomInbound::PeerEntered => {
-                        let ev_id = inner_thought_guard.allocate_event_id();
-                        if !inner_thought_guard.accept_event(ev_id) {
-                            continue;
-                        }
-                        latest_event_id = ev_id;
+                        latest_event_id = source_event_id;
                         contingency.observe_sensory(SOCIAL_CHANNEL, now_us, 1);
                         let _ = queue.push(Event {
                             t_us: now_us,
@@ -2107,11 +2108,7 @@ fn main() -> io::Result<()> {
                         }
                     }
                     RoomInbound::HumanUtterance(text) => {
-                        let ev_id = inner_thought_guard.allocate_event_id();
-                        if !inner_thought_guard.accept_event(ev_id) {
-                            continue;
-                        }
-                        latest_event_id = ev_id;
+                        latest_event_id = source_event_id;
                         let sig = fnv1a_64(text.as_bytes());
                         contingency.observe_sensory(SOCIAL_CHANNEL, now_us, sig);
                         // Natural cross-modal Hebbian identity binding (no explicit "this is X" command):

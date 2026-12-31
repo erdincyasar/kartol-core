@@ -53,7 +53,22 @@ pub enum RoomInbound {
     HumanUtterance(String),
 }
 
+/// Inbound room event paired with a source-originating `event_id`.
+///
+/// - If a client prefixes an utterance with `eid:<u64>:` (e.g. `eid:42:tg:merhaba`),
+///   that exact source-supplied `event_id` is preserved across retries/replays.
+/// - Otherwise `RoomServer` derives a stable non-zero `event_id` from
+///   `(peer_session_id, peer_event_seq)`.
+#[derive(Clone, Debug)]
+pub struct RoomInboundEvent {
+    pub event_id: u64,
+    pub kind: RoomInbound,
+}
+
 /// Delivery outcome returned by [`RoomServer::broadcast_utterance_verified`].
+///
+/// Separately reports user-facing peer delivery (`delivered_to_user`) and
+/// internal `insights.jsonl` log persistence (`recorded_internally`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BroadcastDelivery {
     /// Number of connected Unix-socket peers that successfully flushed the frame.
@@ -63,21 +78,70 @@ pub struct BroadcastDelivery {
 }
 
 impl BroadcastDelivery {
-    /// Returns `true` only when the utterance actually reached at least one
-    /// connected peer or was durably flushed to `insights.jsonl`.
+    /// `true` iff at least one connected user/bridge peer received the frame.
+    #[inline]
+    pub fn delivered_to_user(&self) -> bool {
+        self.delivered_peers > 0
+    }
+
+    /// `true` iff the frame was durably written and flushed to `insights.jsonl`.
+    #[inline]
+    pub fn recorded_internally(&self) -> bool {
+        self.wrote_insights
+    }
+
+    /// `true` iff either a user peer received the frame OR `insights.jsonl` persisted it.
+    #[inline]
+    pub fn any_sink_succeeded(&self) -> bool {
+        self.delivered_peers > 0 || self.wrote_insights
+    }
+
+    /// Alias for [`Self::any_sink_succeeded`].
     #[inline]
     pub fn is_delivered(&self) -> bool {
-        self.delivered_peers > 0 || self.wrote_insights
+        self.any_sink_succeeded()
     }
 }
 
 struct Peer {
     stream: UnixStream,
     buf: Vec<u8>,
+    session_id: u64,
+    next_event_seq: u64,
     /// Set while trailing bytes of a dropped oversize line are being
     /// discarded up to the next `\n`, so multi-chunk oversize lines never
     /// leak their tail as a fake utterance.
     discarding_oversize: bool,
+}
+
+#[inline]
+fn derive_source_event_id(session_id: u64, seq: u64, tag: u8) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in session_id.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for b in seq.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= tag as u64;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    if h == 0 { 1 } else { h }
+}
+
+/// Parse optional `eid:<u64>:` prefix from an inbound line.
+fn strip_optional_event_id(line: &str) -> (Option<u64>, &str) {
+    if let Some(rest) = line.strip_prefix("eid:") {
+        if let Some(colon) = rest.find(':') {
+            if let Ok(eid) = rest[..colon].parse::<u64>() {
+                if eid != 0 {
+                    return (Some(eid), rest[colon + 1..].trim());
+                }
+            }
+        }
+    }
+    (None, line)
 }
 
 /// Non-blocking multi-peer Unix socket server + optional `insights.jsonl` sink.
@@ -86,6 +150,7 @@ pub struct RoomServer {
     listener: UnixListener,
     peers: Vec<Peer>,
     insights: Option<BufWriter<File>>,
+    next_peer_session_id: u64,
     dropped_oversize_lines: u64,
 }
 
@@ -123,6 +188,7 @@ impl RoomServer {
             listener,
             peers: Vec::with_capacity(MAX_PEERS),
             insights,
+            next_peer_session_id: 1,
             dropped_oversize_lines: 0,
         })
     }
@@ -145,17 +211,32 @@ impl RoomServer {
 
     /// Non-blocking poll for newly arrived peers and newline-delimited utterances.
     pub fn poll_inbound(&mut self, out: &mut Vec<RoomInbound>) {
+        let mut with_ids = Vec::new();
+        self.poll_inbound_with_ids(&mut with_ids);
+        out.extend(with_ids.into_iter().map(|e| e.kind));
+    }
+
+    /// Non-blocking poll returning [`RoomInboundEvent`] with source-originating `event_id`.
+    pub fn poll_inbound_with_ids(&mut self, out: &mut Vec<RoomInboundEvent>) {
         // Accept newly entering peers
         loop {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
                     if self.peers.len() < MAX_PEERS && stream.set_nonblocking(true).is_ok() {
+                        let session_id = self.next_peer_session_id;
+                        self.next_peer_session_id = self.next_peer_session_id.saturating_add(1);
+                        let ev_id = derive_source_event_id(session_id, 0, 1);
                         self.peers.push(Peer {
                             stream,
                             buf: Vec::with_capacity(512),
+                            session_id,
+                            next_event_seq: 1,
                             discarding_oversize: false,
                         });
-                        out.push(RoomInbound::PeerEntered);
+                        out.push(RoomInboundEvent {
+                            event_id: ev_id,
+                            kind: RoomInbound::PeerEntered,
+                        });
                     }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -208,17 +289,26 @@ impl RoomServer {
                             if let Ok(s) = std::str::from_utf8(&line_bytes) {
                                 let trimmed = s.trim();
                                 if !trimmed.is_empty() {
-                                    let (origin, clean) = match trimmed.strip_prefix("tg:") {
+                                    let (explicit_eid, body) = strip_optional_event_id(trimmed);
+                                    let (origin, clean) = match body.strip_prefix("tg:") {
                                         Some(rest) => ("telegram", rest.trim()),
-                                        None => ("terminal", trimmed),
+                                        None => ("terminal", body),
                                     };
                                     if !clean.is_empty() {
+                                        let seq = self.peers[idx].next_event_seq;
+                                        self.peers[idx].next_event_seq = seq.saturating_add(1);
+                                        let ev_id = explicit_eid.unwrap_or_else(|| {
+                                            derive_source_event_id(self.peers[idx].session_id, seq, 2)
+                                        });
                                         let t_ms = std::time::SystemTime::now()
                                             .duration_since(std::time::UNIX_EPOCH)
                                             .map(|d| d.as_millis() as u64)
                                             .unwrap_or(0);
                                         self.broadcast_peer_message_except(idx, t_ms, origin, clean);
-                                        out.push(RoomInbound::HumanUtterance(clean.to_string()));
+                                        out.push(RoomInboundEvent {
+                                            event_id: ev_id,
+                                            kind: RoomInbound::HumanUtterance(clean.to_string()),
+                                        });
                                     }
                                 }
                             }
@@ -242,8 +332,12 @@ impl RoomServer {
                 }
             }
             if disconnected {
-                self.peers.swap_remove(idx);
-                out.push(RoomInbound::PeerLeft);
+                let removed = self.peers.swap_remove(idx);
+                let ev_id = derive_source_event_id(removed.session_id, removed.next_event_seq, 3);
+                out.push(RoomInboundEvent {
+                    event_id: ev_id,
+                    kind: RoomInbound::PeerLeft,
+                });
             } else {
                 idx += 1;
             }
@@ -620,6 +714,181 @@ mod tests {
 
         drop(server);
         drop(peer);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn room_server_source_event_id_replay_dedup_and_session_seq() {
+        use crate::cognition::InnerThoughtGuard;
+
+        let base = temp_base("event-id-replay");
+        let sock = base.join("room.sock");
+        let mut server = RoomServer::bind(&sock, None).unwrap();
+
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        let mut evs = Vec::new();
+        server.poll_inbound_with_ids(&mut evs);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(evs[0].kind, RoomInbound::PeerEntered));
+        assert_ne!(evs[0].event_id, 0);
+
+        let mut guard = InnerThoughtGuard::new();
+        assert!(guard.accept_event(evs[0].event_id));
+
+        // 1) Explicit source-originating EventId replayed twice over Unix socket:
+        evs.clear();
+        peer.write_all(b"eid:4242:tg:merhaba kartol\neid:4242:tg:merhaba kartol\n")
+            .unwrap();
+        peer.flush().unwrap();
+        server.poll_inbound_with_ids(&mut evs);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].event_id, 4242);
+        assert_eq!(evs[1].event_id, 4242);
+        assert!(guard.accept_event(evs[0].event_id), "First delivery must be accepted");
+        assert!(
+            !guard.accept_event(evs[1].event_id),
+            "Replayed duplicate EventId=4242 MUST be dropped by EventIdempotencyRing"
+        );
+        assert_eq!(guard.duplicate_events_dropped, 1);
+
+        // 2) Implicit (session_id, event_seq) IDs without prefix are distinct & non-zero:
+        evs.clear();
+        peer.write_all(b"ilk mesaj\nikinci mesaj\n").unwrap();
+        peer.flush().unwrap();
+        server.poll_inbound_with_ids(&mut evs);
+        assert_eq!(evs.len(), 2);
+        assert_ne!(evs[0].event_id, 0);
+        assert_ne!(evs[1].event_id, 0);
+        assert_ne!(evs[0].event_id, evs[1].event_id);
+        assert!(guard.accept_event(evs[0].event_id));
+        assert!(guard.accept_event(evs[1].event_id));
+
+        drop(server);
+        drop(peer);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn room_server_delivery_matrix_and_retry_archive_gating() {
+        use crate::cognition::{BroadcastGateDecision, InnerThoughtGuard};
+
+        let base = temp_base("delivery-matrix");
+        let sock = base.join("room.sock");
+        let insights = base.join("insights.jsonl");
+
+        // Case 1: Connected peer + insights -> BOTH user delivery and internal record succeed.
+        {
+            let mut server = RoomServer::bind(&sock, Some(&insights)).unwrap();
+            let peer = UnixStream::connect(&sock).unwrap();
+            let mut inbound = Vec::new();
+            server.poll_inbound(&mut inbound);
+            assert_eq!(server.peer_count(), 1);
+
+            let del = server.broadcast_utterance_verified(100, "SUPPORTED", 0.9, "test-1", "ev1");
+            assert_eq!(del.delivered_peers, 1);
+            assert!(del.delivered_to_user());
+            assert!(del.recorded_internally());
+            assert!(del.any_sink_succeeded());
+            drop(peer);
+            drop(server);
+        }
+
+        // Case 2: No peer connected + insights enabled -> user delivery FALSE, internal record TRUE.
+        {
+            let mut server = RoomServer::bind(&sock, Some(&insights)).unwrap();
+            assert_eq!(server.peer_count(), 0);
+            let del = server.broadcast_utterance_verified(200, "SUPPORTED", 0.9, "test-2", "ev2");
+            assert_eq!(del.delivered_peers, 0);
+            assert!(!del.delivered_to_user(), "No user peer connected");
+            assert!(del.recorded_internally(), "Internal insights.jsonl write succeeded");
+            assert!(del.any_sink_succeeded());
+            drop(server);
+        }
+
+        // Case 3: Insights write failure (read-only FD) + no peer -> BOTH user & internal FALSE.
+        {
+            let ro_file_path = base.join("ro_insights.jsonl");
+            fs::write(&ro_file_path, b"").unwrap();
+            let ro_file = std::fs::File::open(&ro_file_path).unwrap(); // read-only handle -> write fails EBADF!
+            let mut server = RoomServer::bind(&sock, None).unwrap();
+            server.insights = Some(std::io::BufWriter::new(ro_file));
+
+            let del = server.broadcast_utterance_verified(300, "SUPPORTED", 0.9, "test-3", "ev3");
+            assert_eq!(del.delivered_peers, 0);
+            assert!(!del.delivered_to_user());
+            assert!(!del.recorded_internally(), "Read-only insights handle must report write failure");
+            assert!(!del.any_sink_succeeded());
+            drop(server);
+        }
+
+        // Case 4: Peer disconnects mid-broadcast (no insights) -> peer pruned, delivery FALSE.
+        // Case 5: Failed delivery does NOT archive -> peer reconnects -> retry succeeds & archives!
+        // Case 6: Duplicate send of same content after successful delivery -> BLOCKED!
+        {
+            let mut server = RoomServer::bind(&sock, None).unwrap();
+            let mut guard = InnerThoughtGuard::new();
+
+            // Connect peer and immediately drop it (peer disconnects before broadcast).
+            let peer_dead = UnixStream::connect(&sock).unwrap();
+            let mut inbound = Vec::new();
+            server.poll_inbound(&mut inbound);
+            assert_eq!(server.peer_count(), 1);
+            drop(peer_dead);
+
+            let utt = "Kritik sistem bildirimi: bağlantı koptuğunda arşive yazılmamalı ve yeniden denenebilmelidir.";
+            let ev_id = 7777u64;
+            let (d1, fp1) = guard.evaluate_proactive_outreach(1_000, ev_id, 10, 1, utt, "ev", Some("sys"), 0.9, false);
+            let (tid1, rev1) = match d1 {
+                BroadcastGateDecision::Allow { thought_id, revision_id } => (thought_id, revision_id),
+                other => panic!("expected allow: {:?}", other),
+            };
+
+            // Broadcast to dead peer (with insights=None) -> fails and removes dead peer!
+            let del_fail = server.broadcast_utterance_verified(400, "SUPPORTED", 0.9, utt, "ev");
+            assert_eq!(del_fail.delivered_peers, 0);
+            assert!(!del_fail.delivered_to_user());
+            assert!(!del_fail.recorded_internally());
+            assert_eq!(server.peer_count(), 0, "Dead peer must be pruned on write failure");
+
+            // Record with delivered=false -> MUST NOT archive!
+            assert!(guard
+                .record_verified_broadcast(1_000, ev_id, 10, 1, tid1, rev1, fp1, del_fail.delivered_to_user())
+                .is_none());
+            assert_eq!(guard.archive.len(), 0);
+
+            // Case 5: Live peer connects -> retry with same EventId (7777) & fresh SummonId (11) succeeds!
+            let mut peer_live = UnixStream::connect(&sock).unwrap();
+            server.poll_inbound(&mut inbound);
+            assert_eq!(server.peer_count(), 1);
+
+            let (d2, fp2) = guard.evaluate_proactive_outreach(2_000, ev_id, 11, 1, utt, "ev", Some("sys"), 0.9, false);
+            let (tid2, rev2) = match d2 {
+                BroadcastGateDecision::Allow { thought_id, revision_id } => (thought_id, revision_id),
+                other => panic!("retry after failed delivery must be allowed: {:?}", other),
+            };
+            let del_ok = server.broadcast_utterance_verified(500, "SUPPORTED", 0.9, utt, "ev");
+            assert_eq!(del_ok.delivered_peers, 1);
+            assert!(del_ok.delivered_to_user());
+            assert!(!del_ok.recorded_internally());
+            assert!(guard
+                .record_verified_broadcast(2_000, ev_id, 11, 1, tid2, rev2, fp2, del_ok.delivered_to_user())
+                .is_some());
+            assert_eq!(guard.archive.len(), 1);
+
+            // Verify peer actually received the frame bytes.
+            peer_live.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            let mut rbuf = [0u8; 4096];
+            let n = peer_live.read(&mut rbuf).unwrap_or(0);
+            assert!(String::from_utf8_lossy(&rbuf[..n]).contains("Kritik sistem bildirimi"));
+
+            // Case 6: Duplicate send of same content after verified delivery -> BLOCKED!
+            let (d3, _) = guard.evaluate_proactive_outreach(3_000, ev_id, 12, 1, utt, "ev", Some("sys"), 0.9, false);
+            assert!(!d3.is_allowed(), "Duplicate send after successful delivery MUST be blocked");
+
+            drop(peer_live);
+            drop(server);
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }
