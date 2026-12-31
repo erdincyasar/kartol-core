@@ -193,10 +193,10 @@ impl NeuronArena {
             Self::bit_clear(&mut self.pacemaker_mask, id);
         }
         self.v[id] = 0.0;
-        self.theta[id] = 0.0;
+        self.theta[id] = 1.0;
         self.s_trace[id] = 0.0;
         self.x_resource[id] = 1.0;
-        self.sigma_est[id] = 0.0;
+        self.sigma_est[id] = Self::sigma_target(region);
         self.pre_trace[id] = 0.0;
         self.post_trace[id] = 0.0;
         self.t_last[id] = u64::MAX;
@@ -293,11 +293,14 @@ impl NeuronArena {
         self.sigma_est[i] = est + alpha * ((spiked as u8) as f32 - est);
     }
 
-    /// Local gain adjustment keeping sigma near its regional target.
+    /// Local homeostatic threshold multiplier keeping firing rate near its regional target
+    /// (negative feedback): quiet neurons (`est < target`) ease threshold down to `0.5`
+    /// without ever creating spontaneous false positives (`v=0 < 0.5`), while hyper-active
+    /// neurons (`est > target`) raise threshold up to `2.5` for stability.
     pub fn sigma_gain(&self, id: u32) -> f32 {
         let i = id as usize;
-        let target = Self::sigma_target(self.region_id[i]);
-        let est = self.sigma_est[i].max(1e-3);
-        (target / est).clamp(0.1, 10.0)
+        let target = Self::sigma_target(self.region_id[i]).max(1e-3);
+        let est = self.sigma_est[i];
+        (est / target).clamp(0.5, 2.5)
     }
 }

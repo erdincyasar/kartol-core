@@ -70,3 +70,8 @@ pub use visual_memory::{
     QuantizedVec384, RecallOutcome, VisualMemoryHnsw, VisualMemoryRecord,
     DEFAULT_NEW_VIEW_THRESHOLD, DEFAULT_RECALL_THRESHOLD, MAX_VIEW_PROTOTYPES,
 };
+pub mod social_appraisal;
+pub use social_appraisal::{
+    SocialAppraisalEngine, SocialAppraisalOutcome, SocialEventClass, DEFAULT_SOCIAL_OMISSION_US,
+    GW_SOCIAL_LEN, GW_SOCIAL_OFFSET,
+};

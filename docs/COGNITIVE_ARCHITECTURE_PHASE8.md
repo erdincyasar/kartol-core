@@ -723,3 +723,11 @@ verifies the full stack on the 200-task series: learning gain `≥ +10` puan
 - `VisualEventEncoder` (`src/cognition/visual_event_encoder.rs`) projects 128 visual/proprioceptive channels into `REGION_VISUAL` (`384..512`) and gates top-down `AttentionRequest` emission with a 3-frame spatial persistence filter.
 
 - **Phase 20 Step 4A:** `VisualLatentPredictor` (`src/cognition/visual_latent.rs`) and `VisualMemoryHnsw` (`src/cognition/visual_memory.rs`) add zero-heap latent-space predictive coding (JEPA/iSTDP) and unlabeled multi-prototype 384D INT8 object recall.
+
+---
+
+## Phase 21 — Social Appraisal & Affective Prediction Loop (Design B)
+
+- `SocialAppraisalEngine` (`src/cognition/social_appraisal.rs`, zero-heap `Copy`) computes orthogonal valence SPE (`valence_obs - expected_valence`), timing surprise (`latency_z`), and probe-armed social omission (`poll_omission`), writing 8 normalized affective features into `gw_features[460..468]` (`GW_SOCIAL_OFFSET = 460`).
+- Signed SPE replaces blind `bus.dopamine += 0.25` and fixed positive STDP/BTSP credit in `kartol-daemon.rs`, routing positive SPE to phasic `DA` + potentiating credit and negative/correction SPE to `NE/ACh` + D2 depression while keeping `serotonin` strictly isolated (Boundary 1).
+- Coupled with negative-feedback `NeuronArena::sigma_gain` homeostasis and `EventClass::Control` social/sensory event injection, verified by the 3-gate 10-scenario suite in [`tests/phase21_social_affect.rs`](../tests/phase21_social_affect.rs).

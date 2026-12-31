@@ -77,8 +77,8 @@ use kartol_core::sensory::{
 use kartol_core::cognition::visual_event_encoder::clear_inflight_if_matched;
 use kartol_core::cognition::visual_memory::CrossModalIdentityBinder;
 use kartol_core::cognition::{
-    ensure_visual_neuron_band, QuantizedVec384, RecallOutcome, VisualEventEncoder,
-    VisualLatentPredictor, VisualMemoryHnsw, VISUAL_ACTION_DIM, VISUAL_EMB_DIM,
+    ensure_visual_neuron_band, QuantizedVec384, RecallOutcome, SocialAppraisalEngine,
+    VisualEventEncoder, VisualLatentPredictor, VisualMemoryHnsw, VISUAL_ACTION_DIM, VISUAL_EMB_DIM,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1204,6 +1204,7 @@ fn main() -> io::Result<()> {
     let mut lexicon = SensoryLexicon::new();
     lexicon.bind(SOCIAL_CHANNEL, b"room:human", 0, 0);
     let mut contingency = ContingencyTracker::new();
+    let mut social_appraisal = SocialAppraisalEngine::default();
     let mut chunker = FeatureChunker::new();
     let mut rules = RuleTable::new();
     let mut stc = SynapticTagRing::new();
@@ -2125,30 +2126,80 @@ fn main() -> io::Result<()> {
                                 }
                             }
                         }
-                        bus.dopamine = (bus.dopamine + 0.25).min(1.0);
+                        // Phase 21 — Design B: Distributed social appraisal & orthogonal SPE
+                        // (replaces blind `bus.dopamine += 0.25` and fixed positive STDP/BTSP credit).
+                        let social_agency = contingency.profile(SOCIAL_CHANNEL).agency_score;
+                        let soc_out = social_appraisal.on_human_utterance(&text, now_us, social_agency);
+                        bus.dopamine = (bus.dopamine + soc_out.da_delta).min(1.0);
+                        bus.noradrenaline = (bus.noradrenaline + soc_out.ne_delta).min(1.0);
+                        bus.acetylcholine = (bus.acetylcholine + soc_out.ach_delta).min(1.0);
+                        workspace.submit(WorkspaceChannel::Social, soc_out.social_salience);
+
                         if let Some((tid, _)) = pending_vocal_tag.take() {
-                            let _ = stc.apply_delayed_credit(
-                                tid,
-                                0.75,
-                                &stdp,
-                                &mut slabs,
-                                &mut action_sel,
-                            );
-                            // Phase 7B: delayed human social feedback acts as a
-                            // dendritic plateau — bind the seconds-old eligibility
-                            // trace in one shot.
-                            btsp_updates_acc += btsp.apply_plateau(&mut slabs, 0.85, &astro) as u64;
+                            if soc_out.plasticity_credit > 0.05 {
+                                let _ = stc.apply_delayed_credit(
+                                    tid,
+                                    soc_out.plasticity_credit,
+                                    &stdp,
+                                    &mut slabs,
+                                    &mut action_sel,
+                                );
+                                btsp_updates_acc += btsp.apply_plateau(
+                                    &mut slabs,
+                                    soc_out.plasticity_credit.min(0.85),
+                                    &astro,
+                                ) as u64;
+                            } else if soc_out.plasticity_credit < -0.05 {
+                                // Negative social prediction error strengthens D2 caution
+                                // without blind punishment or touching hardware serotonin.
+                                action_sel.reinforce_context(
+                                    last_ctx_features,
+                                    ActionCore::N_SUMMON_LLM,
+                                    soc_out.plasticity_credit,
+                                    0.15,
+                                );
+                            }
                         }
-                        // Content population: Top-4 FlyHash neurons (0..62).
+
+                        // Real SNN social + sensory population propagation (EventClass::Control
+                        // bypasses 50 ms Telemetry coalescing; drive scales organically with salience).
+                        let soc_drive = (0.95 + 0.25 * soc_out.valence_pe.abs() + 0.15 * soc_out.timing_surprise)
+                            .clamp(0.95, 1.30);
+                        let _ = queue.push(Event {
+                            t_us: now_us,
+                            class: EventClass::Control,
+                            source: EventSource::External,
+                            neuron: SOCIAL_CHANNEL as u32,
+                            drive: soc_drive,
+                        });
+                        // Contextual social sub-neurons (48..62): valence-distinct coding.
+                        let soc_sub_base: u32 = if soc_out.valence_obs > 0.2 {
+                            52
+                        } else if soc_out.valence_obs < -0.2 {
+                            56
+                        } else {
+                            48
+                        };
+                        for k in 0..2u32 {
+                            let _ = queue.push(Event {
+                                t_us: now_us,
+                                class: EventClass::Control,
+                                source: EventSource::External,
+                                neuron: soc_sub_base + k,
+                                drive: soc_drive,
+                            });
+                        }
+                        // Content population: Top-4 FlyHash sensory neurons (0..48) with adaptive drive.
                         let sdr = pop_encoder.encode_ngram_flyhash(&text);
                         let top = PopulationEncoder::project_to_snn_top_k(&sdr);
+                        let sens_drive = (0.92 + 0.20 * soc_out.ach_delta).clamp(0.92, 1.15);
                         for &n in top.iter().take(4) {
                             let _ = queue.push(Event {
                                 t_us: now_us,
-                                class: EventClass::Telemetry,
+                                class: EventClass::Control,
                                 source: EventSource::External,
-                                neuron: n % 62,
-                                drive: 0.55,
+                                neuron: n % 48,
+                                drive: sens_drive,
                             });
                         }
                         // Phase 10 Step 1B: stream the utterance UTF-8 bytes through
@@ -2419,6 +2470,7 @@ fn main() -> io::Result<()> {
                     // only from the broadcast instant (not the submit time).
                     if should_arm_social_credit_timer(was_human_initiated, utterance_broadcasted) {
                         pending_vocal_tag = Some((resp.tag_id, now_us));
+                        social_appraisal.on_kartol_probe(now_us);
                     }
                 } else {
                     // Offline / protocol failure: back off before the next summon.
@@ -2840,6 +2892,18 @@ fn main() -> io::Result<()> {
 
             let social_prof = contingency.profile(SOCIAL_CHANNEL);
             let has_peer = room_server.as_ref().map(|r| r.peer_count() > 0).unwrap_or(false);
+            // Explicit social omission check (zero false alarms during ambient silence).
+            if let Some(om) = social_appraisal.poll_omission(now_us) {
+                bus.noradrenaline = (bus.noradrenaline + om.ne_delta).min(1.0);
+                bus.acetylcholine = (bus.acetylcholine + om.ach_delta).min(1.0);
+                workspace.submit(WorkspaceChannel::Social, om.social_salience);
+                action_sel.reinforce_context(
+                    last_ctx_features,
+                    ActionCore::N_SUMMON_LLM,
+                    om.plasticity_credit,
+                    0.12,
+                );
+            }
 
             // Event-driven epistemic curiosity (Phase 6 / Faz 3B): the old
             // `dt_cog_s` wall-clock timer is gone. Drive only rises from real
@@ -2971,6 +3035,8 @@ fn main() -> io::Result<()> {
             for c in 0..4 {
                 gw_features[456 + c] = last_ctx_features[c].clamp(0.0, 1.0);
             }
+            // Phase 21 — Design B: populate verified free slice `gw_features[460..468]`.
+            social_appraisal.fill_gw_social_features(&social_prof, now_us, &mut gw_features);
             let gw_item = WorkspaceItem {
                 active: true,
                 source: if ws_focus.active {
