@@ -1654,6 +1654,31 @@ fn main() -> io::Result<()> {
     // ADR v2 Phase 1: structured inner-thought reservoir + causal broadcast
     // ring + cold-path indexed claim archive layered on top of existing guard.
     let mut inner_thought_guard = InnerThoughtGuard::new();
+    let inner_thought_sidecar_path: Option<PathBuf> = cfg
+        .checkpoint_path
+        .as_ref()
+        .map(|p| p.with_file_name("inner_thought_archive.kit1"));
+    if let Some(ref itp) = inner_thought_sidecar_path {
+        match inner_thought_guard.load_archive_sidecar(itp) {
+            Ok(st) if st.loaded_claims > 0 || st.skipped_corrupt > 0 || st.cleaned_orphan_tmps > 0 => {
+                eprintln!(
+                    "[kartol-daemon] KIT1 loaded {} archived claims (skipped_corrupt={}, cleaned_tmps={}) from {}",
+                    st.loaded_claims,
+                    st.skipped_corrupt,
+                    st.cleaned_orphan_tmps,
+                    itp.display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "[kartol-daemon] warn: failed to load KIT1 archive {}: {:?}",
+                itp.display(),
+                e
+            ),
+        }
+    }
+    let mut latest_event_id: u64 = 0;
+    let mut inflight_summon_event_id: Option<u64> = None;
     let social_quiet_us = cfg.social_quiet_secs.saturating_mul(1_000_000);
 
     let start = Instant::now();
@@ -2046,6 +2071,11 @@ fn main() -> io::Result<()> {
             for ev in room_events_buf.drain(..) {
                 match ev {
                     RoomInbound::PeerEntered => {
+                        let ev_id = inner_thought_guard.allocate_event_id();
+                        if !inner_thought_guard.accept_event(ev_id) {
+                            continue;
+                        }
+                        latest_event_id = ev_id;
                         contingency.observe_sensory(SOCIAL_CHANNEL, now_us, 1);
                         let _ = queue.push(Event {
                             t_us: now_us,
@@ -2077,6 +2107,11 @@ fn main() -> io::Result<()> {
                         }
                     }
                     RoomInbound::HumanUtterance(text) => {
+                        let ev_id = inner_thought_guard.allocate_event_id();
+                        if !inner_thought_guard.accept_event(ev_id) {
+                            continue;
+                        }
+                        latest_event_id = ev_id;
                         let sig = fnv1a_64(text.as_bytes());
                         contingency.observe_sensory(SOCIAL_CHANNEL, now_us, sig);
                         // Natural cross-modal Hebbian identity binding (no explicit "this is X" command):
@@ -2414,6 +2449,10 @@ fn main() -> io::Result<()> {
                     };
                     // ADR v2 Phase 1 (cold-path only): evaluate causal inner-thought
                     // & indexed claim archive layered on top of existing repeat guard.
+                    // Keep EventId strictly distinct from SummonId (resp.tag_id).
+                    let origin_event_id = inflight_summon_event_id
+                        .take()
+                        .unwrap_or_else(|| inner_thought_guard.allocate_event_id());
                     let mut pending_broadcast_meta: Option<(u64, u32, ClaimFingerprint)> = None;
                     let outreach_permitted = if resp.is_human_initiated {
                         // Direct human replies are NEVER suppressed by proactive dedup;
@@ -2431,6 +2470,7 @@ fn main() -> io::Result<()> {
                     } else {
                         let (decision, fp) = inner_thought_guard.evaluate_proactive_outreach(
                             now_us,
+                            origin_event_id,
                             resp.tag_id,
                             resp.generation,
                             &efference_utt,
@@ -2470,33 +2510,36 @@ fn main() -> io::Result<()> {
                                     "LLM çıktısı dejenerate bulundu, yayınlandığı filtreledi",
                                 );
                             } else {
-                                room.broadcast_utterance(
+                                let delivery = room.broadcast_utterance_verified(
                                     now_us / 1_000,
                                     v.verdict.as_str(),
                                     v.confidence,
                                     clean,
                                     &evidence,
                                 );
-                                utterance_broadcasted = true;
+                                let delivered = delivery.is_delivered();
+                                utterance_broadcasted = delivered;
                                 if let Some((tid, rev, fp)) = pending_broadcast_meta.take() {
-                                    inner_thought_guard.record_broadcast(
+                                    let _ = inner_thought_guard.record_verified_broadcast(
                                         now_us,
+                                        origin_event_id,
                                         resp.tag_id,
                                         resp.generation,
                                         tid,
                                         rev,
                                         fp,
+                                        delivered,
                                     );
-                                } else {
-                                    // Direct human reply: archive expressed claim so a
-                                    // subsequent endogenous wake-up does not echo it.
+                                } else if delivered {
+                                    // Direct human reply: archive expressed claim ONLY after
+                                    // verified delivery so subsequent endogenous wake-ups do not echo it.
                                     let fp = ClaimFingerprint::from_text(clean, None);
                                     let ev_hash = kartol_core::cognition::inner_thought::fnv1a64(
                                         v.evidence_summary.as_bytes(),
                                     );
                                     let up = inner_thought_guard.reservoir.upsert_thought(
                                         now_us,
-                                        resp.tag_id,
+                                        origin_event_id,
                                         fp.topic_hash,
                                         fp.claim_hash,
                                         ev_hash,
@@ -2508,16 +2551,18 @@ fn main() -> io::Result<()> {
                                         0,
                                         None,
                                     );
-                                    inner_thought_guard.record_broadcast(
+                                    let _ = inner_thought_guard.record_verified_broadcast(
                                         now_us,
+                                        origin_event_id,
                                         resp.tag_id,
                                         resp.generation,
                                         up.thought_id,
                                         up.revision_id,
                                         fp,
+                                        true,
                                     );
                                 }
-                                if !resp.is_human_initiated {
+                                if delivered && !resp.is_human_initiated {
                                     last_proactive_utterance.clear();
                                     last_proactive_utterance.push_str(clean);
                                 }
@@ -3744,9 +3789,15 @@ fn main() -> io::Result<()> {
                                 // once the summon actually submitted.
                                 peer_just_entered = false;
                                 // Remember human-initiation for the in-flight
-                                // summon; the social-credit timer is armed in
-                                // the try_poll arm, at broadcast time.
+                                // summon; bind originating EventId strictly distinct from SummonId (tag_id).
                                 inflight_had_human_msg = had_human_msg;
+                                inflight_summon_event_id = if had_human_msg && latest_event_id != 0 {
+                                    Some(latest_event_id)
+                                } else {
+                                    let ev_id = inner_thought_guard.allocate_event_id();
+                                    let _ = inner_thought_guard.accept_event(ev_id);
+                                    Some(ev_id)
+                                };
                                 // Start the refractory cooldown only for
                                 // endogenous summons; human messages bypass it.
                                 if !had_human_msg {
@@ -3993,6 +4044,13 @@ fn main() -> io::Result<()> {
                         let _ = visual_identity_binder.save_tsv_atomic(ip);
                     }
                 }
+                if let Some(ref itp) = inner_thought_sidecar_path {
+                    if !inner_thought_guard.archive.is_empty() {
+                        if let Err(e) = inner_thought_guard.save_archive_sidecar_atomic(itp) {
+                            eprintln!("warn: periodic KIT1 archive save failed: {:?}", e);
+                        }
+                    }
+                }
                 next_checkpoint_us = now_us + checkpoint_period_us;
             }
         }
@@ -4060,6 +4118,13 @@ fn main() -> io::Result<()> {
         if let Some(ref ip) = visual_id_path {
             if !visual_identity_binder.links.is_empty() {
                 let _ = visual_identity_binder.save_tsv_atomic(ip);
+            }
+        }
+        if let Some(ref itp) = inner_thought_sidecar_path {
+            if !inner_thought_guard.archive.is_empty() {
+                if let Err(e) = inner_thought_guard.save_archive_sidecar_atomic(itp) {
+                    eprintln!("warn: final KIT1 archive save failed: {:?}", e);
+                }
             }
         }
     }

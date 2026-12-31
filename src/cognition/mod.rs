@@ -78,9 +78,10 @@ pub use social_appraisal::{
 pub mod inner_thought;
 pub use inner_thought::{
     ActiveBroadcastRing, ArchivedClaim, BroadcastGateDecision, BroadcastSlot, ClaimFingerprint,
-    EventIdempotencyRing, ExpressedClaimArchive, InnerThoughtGuard, ThoughtRecord,
-    ThoughtReservoir, ThoughtStatus, ThoughtUpsertResult, ACTIVE_BROADCAST_CAPACITY,
-    CLAIM_VEC_DIM, DEFAULT_CLAIM_SIMILARITY_THRESHOLD, IDEMPOTENCY_RING_CAPACITY,
+    EventIdempotencyRing, ExpressedClaimArchive, InnerThoughtGuard, SidecarLoadStats,
+    SidecarSaveStats, ThoughtRecord, ThoughtReservoir, ThoughtStatus, ThoughtUpsertResult,
+    ACTIVE_BROADCAST_CAPACITY, CLAIM_VEC_DIM, DEFAULT_CLAIM_SIMILARITY_THRESHOLD,
+    IDEMPOTENCY_RING_CAPACITY, INNER_THOUGHT_SIDECAR_MAGIC, INNER_THOUGHT_SIDECAR_VERSION,
     MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_PER_TOPIC, MAX_ARCHIVE_RECENCY_BAND,
     MEANINGFUL_CONFIDENCE_DELTA, THOUGHT_RESERVOIR_CAPACITY,
 };

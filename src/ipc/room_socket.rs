@@ -53,6 +53,24 @@ pub enum RoomInbound {
     HumanUtterance(String),
 }
 
+/// Delivery outcome returned by [`RoomServer::broadcast_utterance_verified`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BroadcastDelivery {
+    /// Number of connected Unix-socket peers that successfully flushed the frame.
+    pub delivered_peers: usize,
+    /// Whether the frame was successfully written and flushed to `insights.jsonl`.
+    pub wrote_insights: bool,
+}
+
+impl BroadcastDelivery {
+    /// Returns `true` only when the utterance actually reached at least one
+    /// connected peer or was durably flushed to `insights.jsonl`.
+    #[inline]
+    pub fn is_delivered(&self) -> bool {
+        self.delivered_peers > 0 || self.wrote_insights
+    }
+}
+
 struct Peer {
     stream: UnixStream,
     buf: Vec<u8>,
@@ -243,6 +261,19 @@ impl RoomServer {
         utterance: &str,
         summary: &str,
     ) {
+        let _ = self.broadcast_utterance_verified(t_ms, verdict, confidence, utterance, summary);
+    }
+
+    /// Verified variant of [`Self::broadcast_utterance`] that reports how many
+    /// peers received the frame and whether `insights.jsonl` flushed cleanly.
+    pub fn broadcast_utterance_verified(
+        &mut self,
+        t_ms: u64,
+        verdict: &str,
+        confidence: f32,
+        utterance: &str,
+        summary: &str,
+    ) -> BroadcastDelivery {
         let mut frame = String::with_capacity(utterance.len() + summary.len() + 128);
         let _ = write!(frame, "{{\"t_ms\":{},\"from\":\"kartol\",\"verdict\":\"", t_ms);
         push_escaped(&mut frame, verdict);
@@ -252,10 +283,15 @@ impl RoomServer {
         push_escaped(&mut frame, summary);
         frame.push_str("\"}\n");
 
-        self.write_frame_to_peers_and_insights(frame.as_bytes());
+        self.write_frame_to_peers_and_insights_verified(frame.as_bytes())
     }
 
     fn write_frame_to_peers_and_insights(&mut self, bytes: &[u8]) {
+        let _ = self.write_frame_to_peers_and_insights_verified(bytes);
+    }
+
+    fn write_frame_to_peers_and_insights_verified(&mut self, bytes: &[u8]) -> BroadcastDelivery {
+        let mut delivered_peers = 0usize;
         let mut i = 0usize;
         while i < self.peers.len() {
             if self.peers[i].stream.write_all(bytes).is_err()
@@ -263,13 +299,20 @@ impl RoomServer {
             {
                 self.peers.swap_remove(i);
             } else {
+                delivered_peers += 1;
                 i += 1;
             }
         }
 
-        if let Some(ref mut w) = self.insights {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
+        let wrote_insights = if let Some(ref mut w) = self.insights {
+            w.write_all(bytes).is_ok() && w.flush().is_ok()
+        } else {
+            false
+        };
+
+        BroadcastDelivery {
+            delivered_peers,
+            wrote_insights,
         }
     }
 

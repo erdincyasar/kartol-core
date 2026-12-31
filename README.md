@@ -226,7 +226,6 @@ Kartol now includes a hardware-independent biological visual perception and embo
 - **Acceptance Gate:** `python3 tools/eval/kcc_gate_3_vision.py --mock` (`12/12 PASS`).
 
 ### Phase 22 Step 1 — Structured Inner Thought & Causal Broadcast Guard *(Implemented)*
-- **Module:** `src/cognition/inner_thought.rs` (wired into `src/bin/kartol-daemon.rs` cold-path outreach gate without altering `ActionCore` or `KRTLCHK6`).
-- **Hot-path (zero-heap, ~9.8 KiB, `138 ns/op`):** `ThoughtReservoir<64>` separating `topic_hash`, `thought_id`/`claim_hash`, `evidence_hash`, and meaningful `revision_id`, plus `ActiveBroadcastRing<32>` and `EventIdempotencyRing<64>`.
-- **Cold-path (indexed & bounded, `8.55 µs/op` at `N=2048`):** Turkish-stemmed 384D hybrid `ClaimFingerprint` + topic/claim-indexed `ExpressedClaimArchive` (prevents A/B ping-pong and post-32 resurfacing while allowing distinct claims on the same topic and immediate re-expression on meaningful revisions).
-- **Verification:** `184/184` release lib tests + `44/44` daemon tests (`0` warnings).
+- **Module:** `src/cognition/inner_thought.rs` + `RoomServer::broadcast_utterance_verified` (`src/ipc/room_socket.rs`) wired into `src/bin/kartol-daemon.rs` cold-path outreach gate without altering `ActionCore`, `BasalGanglia`, `GlobalWorkspaceV2`, `SocialAppraisalEngine`, or `KRTLCHK6`.
+- **Hot-path (zero-heap, ~9.8 KiB, `~138 ns/op`):** `ThoughtReservoir<64>` separating `topic_hash`, `thought_id`/`claim_hash`, `evidence_hash`, and meaningful `revision_id`, plus `ActiveBroadcastRing<32>` and live-wired `EventIdempotencyRing<64>` with five distinct causal IDs (`EventId` ≠ `ThoughtId` ≠ `SummonId` ≠ `GenerationId` ≠ `BroadcastId`).
+- **Cold-path (indexed & bounded, `~8.55 µs/op` at `N=2048`):** Pure-Rust 384D signed feature-hash `ClaimFingerprint` (Turkish 5-char stems, NOT a neural sentence embedding) + topic/claim-indexed `ExpressedClaimArchive` persisted atomically via versioned `KIT1` sidecar (`flock` + FNV-1a checksums + `sync_all` + `rename` + parent dir `fsync`). Archiving occurs only after verified delivery.

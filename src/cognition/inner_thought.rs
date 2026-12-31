@@ -2,23 +2,44 @@
 //!
 //! Strictly separates:
 //! - **Hot-path (zero-heap, `Copy`, fixed-size):** [`ThoughtReservoir`] (`64` slots),
-//!   [`ActiveBroadcastRing`] (`32` slots), and causal ID tracking (`EventId`, `ThoughtId`,
-//!   `SummonId`, `GenerationId`, `BroadcastId`). Zero heap allocation, `< 2 µs`.
-//! - **Cold-path (outreach gate only, never called inside SNN hot-loop):**
-//!   [`ClaimFingerprint`] (Turkish-stemmed 384D signed feature-hash cosine + 64-bit
-//!   SimHash + lead overlap) and [`ExpressedClaimArchive`] (topic/claim indexed,
-//!   bounded retrieval `O(1) + O(<=16) + O(<=32)` — never scans the full archive).
+//!   [`ActiveBroadcastRing`] (`32` slots), and [`EventIdempotencyRing`] (`64` slots),
+//!   tracking five strictly distinct causal IDs:
+//!   `EventId` ≠ `ThoughtId` ≠ `SummonId` ≠ `GenerationId` ≠ `BroadcastId`.
+//!   Zero heap allocation, `< 0.2 µs` in release.
+//! - **Cold-path (outreach gate & sidecar persistence only — never called inside SNN hot-loop):**
+//!   [`ClaimFingerprint`] (pure-Rust **384D signed feature-hash vector** over Turkish
+//!   5-char stemmed unigrams + bigrams + 64-bit lead SimHash + `O(32)` lead stem overlap)
+//!   and [`ExpressedClaimArchive`] (topic/claim indexed, bounded retrieval
+//!   `O(1) + O(<=16) + O(<=32)` — never scans the full archive), persisted via a
+//!   versioned, corrupt-tolerant, POSIX-atomic `KIT1` sidecar (`flock` + PID/nonce
+//!   `.tmp` + per-line FNV-1a checksum + `sync_all` + `rename` + parent dir `fsync`).
 //!
-//! Architectural invariants (ADR v2):
+//! ## Honest Similarity Scope & Limitations
+//! [`ClaimFingerprint`] uses **deterministic 384D signed feature hashing** (NOT a neural
+//! `SemanticProjector` dense sentence embedding). It requires 0 extra crates and 0 MB VRAM
+//! and handles Turkish agglutinative morphology well, but pure synonym paraphrases sharing
+//! zero lexical stems cannot be detected by feature hashing alone.
+//!
+//! ## Architectural Invariants (ADR v2)
 //! - `topic_hash` != `thought_id`/`claim_hash` != `evidence_hash` != `revision_id`.
 //! - Same topic with a genuinely different claim is NEVER suppressed.
 //! - Changing `evidence_hash` alone without a meaningful revision (new claim,
 //!   contradiction/refutation, or `|Δconfidence| >= MEANINGFUL_CONFIDENCE_DELTA`)
 //!   does NOT increment `revision_id` and does NOT re-broadcast an already
 //!   expressed thought.
-//! - Thresholds are calibrated empirically on real `insights.jsonl` utterances.
+//! - Archive insertion happens ONLY after verified delivery (`broadcast_delivered == true`).
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Sidecar magic + format version for `ExpressedClaimArchive` persistence.
+pub const INNER_THOUGHT_SIDECAR_MAGIC: &str = "KIT1";
+pub const INNER_THOUGHT_SIDECAR_VERSION: u32 = 1;
+static SIDECAR_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Fixed capacity of the zero-heap covert/active thought reservoir.
 pub const THOUGHT_RESERVOIR_CAPACITY: usize = 64;
@@ -27,7 +48,8 @@ pub const ACTIVE_BROADCAST_CAPACITY: usize = 32;
 /// Fixed capacity of the zero-heap event/summon idempotency ring.
 pub const IDEMPOTENCY_RING_CAPACITY: usize = 64;
 
-/// Dimensionality of the cold-path semantic claim vector (aligned with `SemanticProjector`).
+/// Dimensionality of the cold-path pure-Rust signed feature-hash claim vector
+/// (NOT a neural `SemanticProjector` dense sentence embedding).
 pub const CLAIM_VEC_DIM: usize = 384;
 /// Lead-claim window in UTF-8 characters (captures the core thesis of an utterance).
 pub const LEAD_CLAIM_MAX_CHARS: usize = 260;
@@ -181,6 +203,18 @@ impl ThoughtReservoir {
     #[inline]
     pub fn active_count(&self) -> usize {
         self.active_count
+    }
+
+    #[inline]
+    pub fn next_thought_id(&self) -> u64 {
+        self.next_thought_id
+    }
+
+    #[inline]
+    pub fn set_next_thought_id_at_least(&mut self, min_id: u64) {
+        if min_id > self.next_thought_id {
+            self.next_thought_id = min_id;
+        }
     }
 
     /// Look up a thought by `thought_id` (`O(64)` zero-heap).
@@ -420,6 +454,52 @@ impl ActiveBroadcastRing {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[inline]
+    pub fn next_broadcast_id(&self) -> u64 {
+        self.next_broadcast_id
+    }
+
+    #[inline]
+    pub fn set_next_broadcast_id_at_least(&mut self, min_id: u64) {
+        if min_id > self.next_broadcast_id {
+            self.next_broadcast_id = min_id;
+        }
+    }
+
+    /// Restore a previously persisted broadcast slot on startup without
+    /// allocating a fresh BroadcastId.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_slot(
+        &mut self,
+        event_id: u64,
+        thought_id: u64,
+        topic_hash: u64,
+        claim_hash: u64,
+        revision_id: u32,
+        broadcast_id: u64,
+        expressed_us: u64,
+    ) {
+        self.slots[self.cursor] = BroadcastSlot {
+            valid: true,
+            event_id,
+            thought_id,
+            topic_hash,
+            claim_hash,
+            revision_id,
+            summon_id: 0,
+            generation_id: 0,
+            broadcast_id,
+            expressed_us,
+        };
+        self.cursor = (self.cursor + 1) % ACTIVE_BROADCAST_CAPACITY;
+        if self.len < ACTIVE_BROADCAST_CAPACITY {
+            self.len += 1;
+        }
+        if broadcast_id >= self.next_broadcast_id {
+            self.next_broadcast_id = broadcast_id.saturating_add(1);
+        }
     }
 
     /// Check if `(summon_id, generation_id)` was already broadcast (`O(32)` zero-heap).
@@ -975,6 +1055,156 @@ impl ExpressedClaimArchive {
             entry.salience *= f;
         }
     }
+
+    /// Deterministic oldest-to-newest iterator over archived claims for
+    /// cold-path sidecar serialization.
+    pub fn iter_ordered(&self) -> impl Iterator<Item = &ArchivedClaim> {
+        self.eviction_order
+            .iter()
+            .filter_map(|ch| self.entries.get(ch))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cold-path KIT1 versioned, corrupt-tolerant, POSIX-atomic sidecar helpers
+// ---------------------------------------------------------------------------
+
+/// Summary returned by [`InnerThoughtGuard::save_archive_sidecar_atomic`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SidecarSaveStats {
+    pub saved_claims: usize,
+}
+
+/// Summary returned by [`InnerThoughtGuard::load_archive_sidecar`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SidecarLoadStats {
+    pub loaded_claims: usize,
+    pub skipped_corrupt: usize,
+    pub cleaned_orphan_tmps: usize,
+}
+
+fn encode_hex_u8(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_u8(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn quantize_vec384_i8(v: &[f32; CLAIM_VEC_DIM]) -> [u8; CLAIM_VEC_DIM] {
+    let mut out = [0u8; CLAIM_VEC_DIM];
+    for i in 0..CLAIM_VEC_DIM {
+        let q = (v[i].clamp(-1.0, 1.0) * 127.0).round() as i8;
+        out[i] = q as u8;
+    }
+    out
+}
+
+fn dequantize_vec384_i8(bytes: &[u8]) -> Option<[f32; CLAIM_VEC_DIM]> {
+    if bytes.len() != CLAIM_VEC_DIM {
+        return None;
+    }
+    let mut v = [0.0f32; CLAIM_VEC_DIM];
+    let mut norm_sq = 0.0f32;
+    for i in 0..CLAIM_VEC_DIM {
+        let val = (bytes[i] as i8) as f32 / 127.0;
+        v[i] = val;
+        norm_sq += val * val;
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 1e-6 {
+        let inv = 1.0 / norm;
+        for x in &mut v {
+            *x *= inv;
+        }
+    }
+    Some(v)
+}
+
+fn encode_u64_slice_hex(vals: &[u64]) -> String {
+    let mut raw = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    encode_hex_u8(&raw)
+}
+
+fn decode_u64_slice_hex(s: &str, max_len: usize) -> Option<([u64; MAX_LEAD_STEMS], usize)> {
+    let raw = decode_hex_u8(s)?;
+    if raw.len() % 8 != 0 {
+        return None;
+    }
+    let count = raw.len() / 8;
+    if count > max_len || count > MAX_LEAD_STEMS {
+        return None;
+    }
+    let mut arr = [0u64; MAX_LEAD_STEMS];
+    for (i, chunk) in raw.chunks_exact(8).enumerate() {
+        arr[i] = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+    }
+    Some((arr, count))
+}
+
+fn fsync_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = File::open(dir_path) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Exclusive advisory `flock` guard for concurrent writer protection on sidecar writes.
+struct SidecarLockGuard {
+    file: File,
+}
+
+impl SidecarLockGuard {
+    fn acquire(sidecar_path: &Path) -> io::Result<Self> {
+        let lock_path = sidecar_path.with_extension("kit1.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for SidecarLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,7 +1249,10 @@ pub struct InnerThoughtGuard {
     pub hot_ring: ActiveBroadcastRing,
     pub event_idem: EventIdempotencyRing,
     pub archive: ExpressedClaimArchive,
+    next_event_id: u64,
     pub blocked_duplicates: u64,
+    pub duplicate_events_dropped: u64,
+    pub failed_broadcasts_unarchived: u64,
     pub allowed_broadcasts: u64,
 }
 
@@ -1036,8 +1269,38 @@ impl InnerThoughtGuard {
             hot_ring: ActiveBroadcastRing::new(),
             event_idem: EventIdempotencyRing::new(),
             archive: ExpressedClaimArchive::default(),
+            next_event_id: 1,
             blocked_duplicates: 0,
+            duplicate_events_dropped: 0,
+            failed_broadcasts_unarchived: 0,
             allowed_broadcasts: 0,
+        }
+    }
+
+    /// Allocate a monotonically increasing `EventId` strictly distinct from
+    /// `ThoughtId`, `SummonId`, `GenerationId`, and `BroadcastId`.
+    #[inline]
+    pub fn allocate_event_id(&mut self) -> u64 {
+        let id = self.next_event_id;
+        self.next_event_id = self.next_event_id.saturating_add(1);
+        id
+    }
+
+    #[inline]
+    pub fn next_event_id(&self) -> u64 {
+        self.next_event_id
+    }
+
+    /// Hot-path `O(64)` zero-heap `EventId` idempotency gate. Returns `true`
+    /// if `event_id` has not been processed before; returns `false` and bumps
+    /// `duplicate_events_dropped` if duplicate.
+    #[inline]
+    pub fn accept_event(&mut self, event_id: u64) -> bool {
+        if self.event_idem.mark_if_new(event_id) {
+            true
+        } else {
+            self.duplicate_events_dropped = self.duplicate_events_dropped.saturating_add(1);
+            false
         }
     }
 
@@ -1047,6 +1310,7 @@ impl InnerThoughtGuard {
     pub fn evaluate_proactive_outreach(
         &mut self,
         now_us: u64,
+        origin_event_id: u64,
         summon_id: u64,
         generation_id: u64,
         utterance: &str,
@@ -1062,10 +1326,10 @@ impl InnerThoughtGuard {
         }
 
         let evidence_hash = fnv1a64(evidence_summary.as_bytes());
-        let contradicts_id = if is_contradicted { summon_id.max(1) } else { 0 };
+        let contradicts_id = if is_contradicted { origin_event_id.max(1) } else { 0 };
         let upsert = self.reservoir.upsert_thought(
             now_us,
-            summon_id,
+            origin_event_id,
             fp.topic_hash,
             fp.claim_hash,
             evidence_hash,
@@ -1113,21 +1377,30 @@ impl InnerThoughtGuard {
         )
     }
 
-    /// Record an utterance that actually reached the room (both human-initiated
-    /// replies and approved proactive outreach) so future endogenous wake-ups
-    /// know this claim has already been expressed.
+    /// Record an utterance ONLY after delivery has been verified (`delivered == true`).
+    ///
+    /// If `delivered == false` (e.g., 0 connected peers received the frame AND
+    /// `insights.jsonl` write failed), the thought is NOT marked `Expressed` and
+    /// is NOT inserted into `ActiveBroadcastRing` or `ExpressedClaimArchive`, so
+    /// a legitimate retry can succeed.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_broadcast(
+    pub fn record_verified_broadcast(
         &mut self,
         now_us: u64,
+        origin_event_id: u64,
         summon_id: u64,
         generation_id: u64,
         thought_id: u64,
         revision_id: u32,
         fp: ClaimFingerprint,
-    ) -> u64 {
+        delivered: bool,
+    ) -> Option<u64> {
+        if !delivered {
+            self.failed_broadcasts_unarchived = self.failed_broadcasts_unarchived.saturating_add(1);
+            return None;
+        }
         let bid = self.hot_ring.record(
-            summon_id,
+            origin_event_id,
             thought_id,
             fp.topic_hash,
             fp.claim_hash,
@@ -1148,8 +1421,260 @@ impl InnerThoughtGuard {
             fingerprint: fp,
         });
         self.allowed_broadcasts = self.allowed_broadcasts.saturating_add(1);
-        bid
+        Some(bid)
     }
+
+    /// Cold-path POSIX-atomic, `flock`-serialized, versioned (`KIT1`) sidecar
+    /// save for [`ExpressedClaimArchive`] and monotonic ID counters.
+    ///
+    /// Protocol:
+    /// 1. Acquire exclusive `flock(LOCK_EX)` on `<path>.kit1.lock`.
+    /// 2. Write header + per-line FNV-1a-checksummed `CLAIM` records to a
+    ///    PID/nonce-tagged temp file `<path>.tmp.<pid>.<seq>`.
+    /// 3. `tmp.sync_all()` (flush file data).
+    /// 4. Atomic `fs::rename(&tmp, path)`.
+    /// 5. `fsync` parent directory so the directory entry survives power loss.
+    pub fn save_archive_sidecar_atomic(&self, path: &Path) -> io::Result<SidecarSaveStats> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let _lock = SidecarLockGuard::acquire(path)?;
+
+        let pid = std::process::id();
+        let nonce = SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("inner_thought_archive.kit1");
+        let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{nonce}"));
+
+        let write_result = (|| -> io::Result<usize> {
+            let mut f = File::create(&tmp_path)?;
+            writeln!(
+                f,
+                "{}\tv={}\tnext_tid={}\tnext_bid={}\tnext_eid={}",
+                INNER_THOUGHT_SIDECAR_MAGIC,
+                INNER_THOUGHT_SIDECAR_VERSION,
+                self.reservoir.next_thought_id(),
+                self.hot_ring.next_broadcast_id(),
+                self.next_event_id,
+            )?;
+            let mut saved = 0usize;
+            for claim in self.archive.iter_ordered() {
+                let lead_q = quantize_vec384_i8(&claim.fingerprint.lead_vec);
+                let full_q = quantize_vec384_i8(&claim.fingerprint.full_vec);
+                let stems_hex = encode_u64_slice_hex(
+                    &claim.fingerprint.lead_stem_hashes[..claim.fingerprint.lead_stem_len],
+                );
+                let lead_hex = encode_hex_u8(&lead_q);
+                let full_hex = encode_hex_u8(&full_q);
+                let payload = format!(
+                    "CLAIM\t{}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{:08x}\t{}\t{}\t{}\t{}",
+                    claim.thought_id,
+                    claim.topic_hash,
+                    claim.claim_hash,
+                    claim.revision_id,
+                    claim.broadcast_id,
+                    claim.expressed_us,
+                    claim.salience.to_bits(),
+                    claim.fingerprint.lead_stem_len,
+                    stems_hex,
+                    lead_hex,
+                    full_hex,
+                );
+                let csum = fnv1a64(payload.as_bytes());
+                writeln!(f, "{payload}\t{csum:016x}")?;
+                saved += 1;
+            }
+            f.sync_all()?;
+            Ok(saved)
+        })();
+
+        match write_result {
+            Ok(saved_claims) => {
+                fs::rename(&tmp_path, path)?;
+                fsync_parent_dir(path)?;
+                Ok(SidecarSaveStats { saved_claims })
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(e)
+            }
+        }
+    }
+
+    /// Cold-path corrupt/truncated-tolerant loader for `KIT1` archive sidecars.
+    ///
+    /// - Cleans orphaned `<filename>.tmp.*` artifacts left behind by crashes.
+    /// - Missing file returns cleanly with `loaded_claims = 0`.
+    /// - Truncated, malformed, or FNV-1a-mismatched lines are skipped and
+    ///   counted in `skipped_corrupt` while all valid claims are recovered.
+    /// - Restores `ExpressedClaimArchive`, seeds `ActiveBroadcastRing<32>` with
+    ///   the most recent recovered broadcasts, and advances monotonic IDs.
+    pub fn load_archive_sidecar(&mut self, path: &Path) -> io::Result<SidecarLoadStats> {
+        let mut stats = SidecarLoadStats::default();
+
+        // 1. Clean up orphaned `.tmp.*` files in the parent directory.
+        if let (Some(parent), Some(fname)) = (
+            path.parent(),
+            path.file_name().and_then(|s| s.to_str()),
+        ) {
+            let prefix = format!("{fname}.tmp.");
+            if let Ok(entries) = fs::read_dir(parent) {
+                for ent in entries.flatten() {
+                    if let Some(name) = ent.file_name().to_str() {
+                        if name.starts_with(&prefix) && fs::remove_file(ent.path()).is_ok() {
+                            stats.cleaned_orphan_tmps += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !path.exists() {
+            return Ok(stats);
+        }
+
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+        let mut header_seen = false;
+        let mut recovered: Vec<ArchivedClaim> = Vec::new();
+
+        for line_res in reader.lines() {
+            let line = match line_res {
+                Ok(l) => l,
+                Err(_) => {
+                    stats.skipped_corrupt += 1;
+                    continue;
+                }
+            };
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !header_seen {
+                header_seen = true;
+                let parts: Vec<&str> = trimmed.split('\t').collect();
+                if parts.first().copied() != Some(INNER_THOUGHT_SIDECAR_MAGIC) {
+                    stats.skipped_corrupt += 1;
+                    return Ok(stats);
+                }
+                let mut version_ok = false;
+                for kv in &parts[1..] {
+                    if let Some(v) = kv.strip_prefix("v=") {
+                        if v.parse::<u32>().ok() == Some(INNER_THOUGHT_SIDECAR_VERSION) {
+                            version_ok = true;
+                        }
+                    } else if let Some(v) = kv.strip_prefix("next_tid=") {
+                        if let Ok(n) = v.parse::<u64>() {
+                            self.reservoir.set_next_thought_id_at_least(n);
+                        }
+                    } else if let Some(v) = kv.strip_prefix("next_bid=") {
+                        if let Ok(n) = v.parse::<u64>() {
+                            self.hot_ring.set_next_broadcast_id_at_least(n);
+                        }
+                    } else if let Some(v) = kv.strip_prefix("next_eid=") {
+                        if let Ok(n) = v.parse::<u64>() {
+                            if n > self.next_event_id {
+                                self.next_event_id = n;
+                            }
+                        }
+                    }
+                }
+                if !version_ok {
+                    stats.skipped_corrupt += 1;
+                    return Ok(stats);
+                }
+                continue;
+            }
+
+            if let Some(claim) = parse_kit1_claim_line(trimmed) {
+                recovered.push(claim);
+                stats.loaded_claims += 1;
+            } else {
+                stats.skipped_corrupt += 1;
+            }
+        }
+
+        // Insert into indexed archive and seed hot_ring with the last 32 claims.
+        let total = recovered.len();
+        let hot_start = total.saturating_sub(ACTIVE_BROADCAST_CAPACITY);
+        for (idx, claim) in recovered.into_iter().enumerate() {
+            self.reservoir
+                .set_next_thought_id_at_least(claim.thought_id.saturating_add(1));
+            self.hot_ring
+                .set_next_broadcast_id_at_least(claim.broadcast_id.saturating_add(1));
+            if idx >= hot_start {
+                self.hot_ring.restore_slot(
+                    0,
+                    claim.thought_id,
+                    claim.topic_hash,
+                    claim.claim_hash,
+                    claim.revision_id,
+                    claim.broadcast_id,
+                    claim.expressed_us,
+                );
+            }
+            self.archive.insert(claim);
+        }
+
+        Ok(stats)
+    }
+}
+
+fn parse_kit1_claim_line(line: &str) -> Option<ArchivedClaim> {
+    let last_tab = line.rfind('\t')?;
+    let payload = &line[..last_tab];
+    let csum_hex = &line[last_tab + 1..];
+    let expected_csum = u64::from_str_radix(csum_hex, 16).ok()?;
+    if fnv1a64(payload.as_bytes()) != expected_csum {
+        return None;
+    }
+
+    let cols: Vec<&str> = payload.split('\t').collect();
+    if cols.len() != 12 || cols[0] != "CLAIM" {
+        return None;
+    }
+    let thought_id = cols[1].parse::<u64>().ok()?;
+    let topic_hash = u64::from_str_radix(cols[2], 16).ok()?;
+    let claim_hash = u64::from_str_radix(cols[3], 16).ok()?;
+    let revision_id = cols[4].parse::<u32>().ok()?;
+    let broadcast_id = cols[5].parse::<u64>().ok()?;
+    let expressed_us = cols[6].parse::<u64>().ok()?;
+    let salience_bits = u32::from_str_radix(cols[7], 16).ok()?;
+    let salience = f32::from_bits(salience_bits);
+    if !salience.is_finite() {
+        return None;
+    }
+    let lead_stem_len = cols[8].parse::<usize>().ok()?;
+    let (lead_stem_hashes, decoded_len) = decode_u64_slice_hex(cols[9], MAX_LEAD_STEMS)?;
+    if decoded_len != lead_stem_len {
+        return None;
+    }
+    let lead_bytes = decode_hex_u8(cols[10])?;
+    let full_bytes = decode_hex_u8(cols[11])?;
+    let lead_vec = dequantize_vec384_i8(&lead_bytes)?;
+    let full_vec = dequantize_vec384_i8(&full_bytes)?;
+
+    Some(ArchivedClaim {
+        thought_id,
+        topic_hash,
+        claim_hash,
+        revision_id,
+        broadcast_id,
+        expressed_us,
+        salience,
+        fingerprint: ClaimFingerprint {
+            claim_hash,
+            topic_hash,
+            lead_vec,
+            full_vec,
+            lead_stem_hashes,
+            lead_stem_len,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1165,25 +1690,29 @@ mod tests {
         let msg_b2 = "Erdinç, bu iki soruyu düşündükçe: Deterministik mi, olasılıksal mı? Dekoherans tamamen deterministik bir süreçtir, olasılıksal görünüm lokal gözlemden gelir.";
 
         // A1 allowed
-        let (d_a1, fp_a1) = guard.evaluate_proactive_outreach(1_000, 1, 1, msg_a1, "ev1", Some("dekoherans"), 0.85, false);
+        let e1 = guard.allocate_event_id();
+        let (d_a1, fp_a1) = guard.evaluate_proactive_outreach(1_000, e1, 10, 1, msg_a1, "ev1", Some("dekoherans"), 0.85, false);
         assert!(d_a1.is_allowed(), "A1 must be allowed: {:?}", d_a1);
         if let BroadcastGateDecision::Allow { thought_id, revision_id } = d_a1 {
-            guard.record_broadcast(1_000, 1, 1, thought_id, revision_id, fp_a1);
+            assert!(guard.record_verified_broadcast(1_000, e1, 10, 1, thought_id, revision_id, fp_a1, true).is_some());
         }
 
         // B1 allowed (same topic "dekoherans", different claim!)
-        let (d_b1, fp_b1) = guard.evaluate_proactive_outreach(2_000, 2, 1, msg_b1, "ev2", Some("dekoherans"), 0.85, false);
+        let e2 = guard.allocate_event_id();
+        let (d_b1, fp_b1) = guard.evaluate_proactive_outreach(2_000, e2, 20, 1, msg_b1, "ev2", Some("dekoherans"), 0.85, false);
         assert!(d_b1.is_allowed(), "B1 must be allowed (different claim on same topic): {:?}", d_b1);
         if let BroadcastGateDecision::Allow { thought_id, revision_id } = d_b1 {
-            guard.record_broadcast(2_000, 2, 1, thought_id, revision_id, fp_b1);
+            assert!(guard.record_verified_broadcast(2_000, e2, 20, 1, thought_id, revision_id, fp_b1, true).is_some());
         }
 
         // A2 blocked (A->B->A' ping-pong!)
-        let (d_a2, _) = guard.evaluate_proactive_outreach(3_000, 3, 1, msg_a2, "ev3", Some("dekoherans"), 0.85, false);
+        let e3 = guard.allocate_event_id();
+        let (d_a2, _) = guard.evaluate_proactive_outreach(3_000, e3, 30, 1, msg_a2, "ev3", Some("dekoherans"), 0.85, false);
         assert!(!d_a2.is_allowed(), "A2 ping-pong MUST be blocked: {:?}", d_a2);
 
         // B2 blocked (A->B->A'->B' ping-pong!)
-        let (d_b2, _) = guard.evaluate_proactive_outreach(4_000, 4, 1, msg_b2, "ev4", Some("dekoherans"), 0.85, false);
+        let e4 = guard.allocate_event_id();
+        let (d_b2, _) = guard.evaluate_proactive_outreach(4_000, e4, 40, 1, msg_b2, "ev4", Some("dekoherans"), 0.85, false);
         assert!(!d_b2.is_allowed(), "B2 ping-pong MUST be blocked: {:?}", d_b2);
     }
 
@@ -1194,13 +1723,15 @@ mod tests {
         let claim_1 = "Önce deterministik bir mekanizma öneriyorum: sabit kurallar ve kesin durum geçişleriyle hatayı sıfırlayabiliriz.";
         let claim_2 = "Yeni gözlemler olasılıksal yaklaşımın daha iyi olduğunu gösteriyor: belirsizlik altında entropi ve softmax dağılımı çok daha esnek.";
 
-        let (d1, fp1) = guard.evaluate_proactive_outreach(10_000, 10, 1, claim_1, "ev1", topic, 0.80, false);
+        let e1 = guard.allocate_event_id();
+        let (d1, fp1) = guard.evaluate_proactive_outreach(10_000, e1, 10, 1, claim_1, "ev1", topic, 0.80, false);
         assert!(d1.is_allowed());
         if let BroadcastGateDecision::Allow { thought_id, revision_id } = d1 {
-            guard.record_broadcast(10_000, 10, 1, thought_id, revision_id, fp1);
+            guard.record_verified_broadcast(10_000, e1, 10, 1, thought_id, revision_id, fp1, true);
         }
 
-        let (d2, _) = guard.evaluate_proactive_outreach(11_000, 11, 1, claim_2, "ev2", topic, 0.82, false);
+        let e2 = guard.allocate_event_id();
+        let (d2, _) = guard.evaluate_proactive_outreach(11_000, e2, 11, 1, claim_2, "ev2", topic, 0.82, false);
         assert!(
             d2.is_allowed(),
             "Different claim on the same topic must NEVER be suppressed: {:?}",
@@ -1213,15 +1744,17 @@ mod tests {
         let mut guard = InnerThoughtGuard::new();
         let utt = "BIST 100 endeksi 610 günlük ortalamanın üzerinde kapanış yaptı ve hacim dengeli seyrediyor.";
 
-        let (d1, fp1) = guard.evaluate_proactive_outreach(1_000, 1, 1, utt, "evidence_v1", Some("bist"), 0.80, false);
+        let e1 = guard.allocate_event_id();
+        let (d1, fp1) = guard.evaluate_proactive_outreach(1_000, e1, 10, 1, utt, "evidence_v1", Some("bist"), 0.80, false);
         let (tid, rev1) = match d1 {
             BroadcastGateDecision::Allow { thought_id, revision_id } => (thought_id, revision_id),
             other => panic!("expected allow, got {:?}", other),
         };
-        guard.record_broadcast(1_000, 1, 1, tid, rev1, fp1);
+        guard.record_verified_broadcast(1_000, e1, 10, 1, tid, rev1, fp1, true);
 
         // Evidence hash changes slightly, confidence shifts by only 0.04 (< 0.15) -> NO meaningful revision -> stays quiet!
-        let (d2, _) = guard.evaluate_proactive_outreach(2_000, 2, 1, utt, "evidence_v2_minor_tick", Some("bist"), 0.84, false);
+        let e2 = guard.allocate_event_id();
+        let (d2, _) = guard.evaluate_proactive_outreach(2_000, e2, 20, 1, utt, "evidence_v2_minor_tick", Some("bist"), 0.84, false);
         assert!(
             !d2.is_allowed(),
             "Evidence change without meaningful revision must stay quiet: {:?}",
@@ -1229,7 +1762,8 @@ mod tests {
         );
 
         // Confidence shifts meaningfully (|0.80 - 0.55| = 0.25 >= 0.15) -> revision_id increments -> allowed immediately!
-        let (d3, _) = guard.evaluate_proactive_outreach(3_000, 3, 1, utt, "evidence_v3_major_shift", Some("bist"), 0.55, false);
+        let e3 = guard.allocate_event_id();
+        let (d3, _) = guard.evaluate_proactive_outreach(3_000, e3, 30, 1, utt, "evidence_v3_major_shift", Some("bist"), 0.55, false);
         assert!(
             d3.is_allowed(),
             "Meaningful confidence revision must reopen immediately with 0 delay: {:?}",
@@ -1241,14 +1775,14 @@ mod tests {
     fn test_archived_thought_beyond_32_does_not_resurface() {
         let mut guard = InnerThoughtGuard::new();
         let target_utt = "Kuantum dekoherans mekanizması süperpozisyonun çevreyle etkileşerek klasik durumlara ayrışmasını açıklar.";
-        let (d0, fp0) = guard.evaluate_proactive_outreach(1_000, 1, 1, target_utt, "ev0", Some("kuantum"), 0.85, false);
+        let e0 = guard.allocate_event_id();
+        let (d0, fp0) = guard.evaluate_proactive_outreach(1_000, e0, 10, 1, target_utt, "ev0", Some("kuantum"), 0.85, false);
         let (tid0, rev0) = match d0 {
             BroadcastGateDecision::Allow { thought_id, revision_id } => (thought_id, revision_id),
             other => panic!("expected allow: {:?}", other),
         };
-        guard.record_broadcast(1_000, 1, 1, tid0, rev0, fp0);
+        guard.record_verified_broadcast(1_000, e0, 10, 1, tid0, rev0, fp0, true);
 
-        // Push 40 genuinely distinct broadcasts so target_utt is completely evicted from ActiveBroadcastRing<32>.
         let vocab = [
             "astronomi", "jeoloji", "biyoloji", "kimya", "ekonomi", "hukuk", "mimarlik", "muzik",
             "edebiyat", "tarih", "cografya", "felsefe", "sosyoloji", "psikoloji", "botanik", "zooloji",
@@ -1258,6 +1792,7 @@ mod tests {
         ];
         for (idx, word) in vocab.iter().enumerate() {
             let k = idx as u64 + 2;
+            let ek = guard.allocate_event_id();
             let distinct = format!(
                 "{word} k{k}a{a} m{b}n{c} p{d}r{k} v{a}w{b}",
                 word = word,
@@ -1270,7 +1805,8 @@ mod tests {
             let topic_str = format!("t_{word}_{k}");
             let (dk, fpk) = guard.evaluate_proactive_outreach(
                 k * 1_000,
-                k,
+                ek,
+                k * 10,
                 1,
                 &distinct,
                 &distinct,
@@ -1280,7 +1816,7 @@ mod tests {
             );
             assert!(dk.is_allowed(), "distinct broadcast {} must be allowed: {:?}", k, dk);
             if let BroadcastGateDecision::Allow { thought_id, revision_id } = dk {
-                guard.record_broadcast(k * 1_000, k, 1, thought_id, revision_id, fpk);
+                guard.record_verified_broadcast(k * 1_000, ek, k * 10, 1, thought_id, revision_id, fpk, true);
             }
         }
         assert_eq!(guard.hot_ring.len(), ACTIVE_BROADCAST_CAPACITY);
@@ -1289,10 +1825,11 @@ mod tests {
             "target_utt must be evicted from hot 32-slot ring"
         );
 
-        // Now try to resurface target_utt after 40 broadcasts -> MUST still be caught by indexed ExpressedClaimArchive!
+        let e_last = guard.allocate_event_id();
         let (d_resurface, _) = guard.evaluate_proactive_outreach(
             50_000,
-            99,
+            e_last,
+            999,
             1,
             target_utt,
             "ev99",
@@ -1308,28 +1845,167 @@ mod tests {
     }
 
     #[test]
-    fn test_summon_generation_and_event_idempotency() {
+    fn test_distinct_five_ids_event_dedup_and_retry() {
         let mut guard = InnerThoughtGuard::new();
-        assert!(guard.event_idem.mark_if_new(101));
-        assert!(!guard.event_idem.mark_if_new(101));
-        assert!(guard.event_idem.mark_if_new(102));
+        // Allocate distinct EventId and verify EventIdempotencyRing dedup.
+        let ev1 = guard.allocate_event_id();
+        assert!(guard.accept_event(ev1));
+        assert!(!guard.accept_event(ev1), "Duplicate EventId must be rejected");
+        assert_eq!(guard.duplicate_events_dropped, 1);
 
+        // Distinct SummonId (700) and GenerationId (5) linked to ev1 (EventId != SummonId).
         let utt = "NVMe güç yönetimi düzeltmesi sonrası disk hatası sıfırlandı.";
-        let (d1, fp1) = guard.evaluate_proactive_outreach(1_000, 77, 5, utt, "ev", Some("nvme"), 0.9, false);
-        assert!(d1.is_allowed());
-        if let BroadcastGateDecision::Allow { thought_id, revision_id } = d1 {
-            guard.record_broadcast(1_000, 77, 5, thought_id, revision_id, fp1);
-        }
+        let (d1, fp1) = guard.evaluate_proactive_outreach(1_000, ev1, 700, 5, utt, "ev", Some("nvme"), 0.9, false);
+        let (tid1, rev1) = match d1 {
+            BroadcastGateDecision::Allow { thought_id, revision_id } => (thought_id, revision_id),
+            other => panic!("expected allow, got {:?}", other),
+        };
+        let bid1 = guard
+            .record_verified_broadcast(1_000, ev1, 700, 5, tid1, rev1, fp1, true)
+            .expect("delivered broadcast must yield BroadcastId");
 
-        // Exact same (summon_id=77, generation_id=5) must be blocked as duplicate summon.
-        let (d2, _) = guard.evaluate_proactive_outreach(2_000, 77, 5, "Tamamen farklı metin bile olsa", "ev2", Some("other"), 0.9, false);
+        // Verify all 5 IDs are strictly tracked and distinct in the thought & ring.
+        let rec = guard.reservoir.get(tid1).expect("thought must exist");
+        assert_eq!(rec.origin_event_id, ev1);
+        assert_eq!(rec.thought_id, tid1);
+        assert_eq!(rec.last_broadcast_id, bid1);
+        assert_ne!(ev1, 700, "EventId must remain distinct from SummonId");
+
+        // Exact same (summon_id=700, generation_id=5) must be blocked as duplicate summon.
+        let (d2, _) = guard.evaluate_proactive_outreach(2_000, ev1, 700, 5, "Tamamen farklı metin bile olsa", "ev2", Some("other"), 0.9, false);
         assert_eq!(d2, BroadcastGateDecision::BlockedDuplicateSummon);
     }
 
     #[test]
+    fn test_failed_broadcast_not_archived_and_retry_succeeds() {
+        let mut guard = InnerThoughtGuard::new();
+        let ev1 = guard.allocate_event_id();
+        let utt = "Otonom izleme: kritik eşik uyarısı ilk teslimatta soket hatası nedeniyle iletilemedi.";
+
+        // Attempt 1 (summon 50): allowed by gate, but actual room delivery FAILS (delivered = false).
+        let (d1, fp1) = guard.evaluate_proactive_outreach(1_000, ev1, 50, 1, utt, "ev_alert", Some("alert"), 0.92, false);
+        let (tid1, rev1) = match d1 {
+            BroadcastGateDecision::Allow { thought_id, revision_id } => (thought_id, revision_id),
+            other => panic!("expected allow: {:?}", other),
+        };
+        let res1 = guard.record_verified_broadcast(1_000, ev1, 50, 1, tid1, rev1, fp1, false);
+        assert!(res1.is_none(), "Failed delivery must NOT yield a BroadcastId");
+        assert_eq!(guard.archive.len(), 0, "Failed delivery must NOT populate ExpressedClaimArchive");
+        assert_eq!(guard.hot_ring.len(), 0, "Failed delivery must NOT populate ActiveBroadcastRing");
+        assert_eq!(guard.failed_broadcasts_unarchived, 1);
+        assert_eq!(
+            guard.reservoir.get(tid1).unwrap().status,
+            ThoughtStatus::Candidate,
+            "Thought must remain Candidate (not Expressed) after failed delivery"
+        );
+
+        // Retry with same origin EventId (ev1) and fresh SummonId (51) -> MUST be allowed!
+        let (d2, fp2) = guard.evaluate_proactive_outreach(2_000, ev1, 51, 1, utt, "ev_alert", Some("alert"), 0.92, false);
+        let (tid2, rev2) = match d2 {
+            BroadcastGateDecision::Allow { thought_id, revision_id } => (thought_id, revision_id),
+            other => panic!("retry after failed delivery must be allowed, got {:?}", other),
+        };
+        let bid = guard
+            .record_verified_broadcast(2_000, ev1, 51, 1, tid2, rev2, fp2, true)
+            .expect("verified delivery must succeed");
+        assert_eq!(bid, 1);
+        assert_eq!(guard.archive.len(), 1);
+        assert_eq!(guard.reservoir.get(tid2).unwrap().status, ThoughtStatus::Expressed);
+
+        // Subsequent duplicate attempt (summon 52) MUST now be blocked!
+        let (d3, _) = guard.evaluate_proactive_outreach(3_000, ev1, 52, 1, utt, "ev_alert", Some("alert"), 0.92, false);
+        assert!(!d3.is_allowed(), "Duplicate after verified delivery must be blocked");
+    }
+
+    #[test]
+    fn test_sidecar_restart_persistence_blocks_repeat_and_preserves_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "kartol_kit1_restart_{}_{}",
+            std::process::id(),
+            SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("inner_thought_archive.kit1");
+
+        // Session 1: express a claim and persist atomically.
+        let mut g1 = InnerThoughtGuard::new();
+        let e1 = g1.allocate_event_id();
+        let utt_a = "Erdinç, senin 'durumların üst üste binmesini engelleyen mekanizma' tanımın beni gerçekten düşündürüyor — kuantum dekoherans ile örtüşüyor.";
+        let (d1, fp1) = g1.evaluate_proactive_outreach(10_000, e1, 100, 1, utt_a, "ev1", Some("dekoherans"), 0.88, false);
+        if let BroadcastGateDecision::Allow { thought_id, revision_id } = d1 {
+            g1.record_verified_broadcast(10_000, e1, 100, 1, thought_id, revision_id, fp1, true);
+        }
+        let saved = g1.save_archive_sidecar_atomic(&sidecar).expect("save must succeed");
+        assert_eq!(saved.saved_claims, 1);
+
+        // Session 2 (cold restart): brand new InnerThoughtGuard loads sidecar.
+        let mut g2 = InnerThoughtGuard::new();
+        let loaded = g2.load_archive_sidecar(&sidecar).expect("load must succeed");
+        assert_eq!(loaded.loaded_claims, 1);
+        assert_eq!(loaded.skipped_corrupt, 0);
+        assert!(g2.next_event_id() > e1, "Monotonic EventId must survive restart");
+        assert!(g2.reservoir.next_thought_id() > 1, "Monotonic ThoughtId must survive restart");
+        assert!(g2.hot_ring.next_broadcast_id() > 1, "Monotonic BroadcastId must survive restart");
+
+        // Paraphrased repeat of utt_a after restart MUST be blocked!
+        let e2 = g2.allocate_event_id();
+        let utt_a_repeat = "Erdinç, senin 'zamanı durumların üst üste binmesini engelleyen mekanizma' tanımın beni gerçekten düşündürüyor — kuantum dekoherans literatürüyle paralel.";
+        let (d_rep, _) = g2.evaluate_proactive_outreach(20_000, e2, 200, 1, utt_a_repeat, "ev2", Some("dekoherans"), 0.88, false);
+        assert!(!d_rep.is_allowed(), "Repeat after daemon restart MUST be blocked: {:?}", d_rep);
+
+        // Different claim on the SAME topic after restart MUST still be allowed!
+        let e3 = g2.allocate_event_id();
+        let utt_b = "Erdinç, sorularına dönersem: Deterministik mi, olasılıksal mı? Dekoherans kendisi deterministik bir süreçtir.";
+        let (d_diff, _) = g2.evaluate_proactive_outreach(30_000, e3, 201, 1, utt_b, "ev3", Some("dekoherans"), 0.88, false);
+        assert!(d_diff.is_allowed(), "Different claim on same topic after restart must be allowed: {:?}", d_diff);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sidecar_corrupt_truncated_orphan_tmp_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "kartol_kit1_corrupt_{}_{}",
+            std::process::id(),
+            SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("inner_thought_archive.kit1");
+
+        // Create an orphan .tmp file left behind by a simulated crash.
+        let orphan = dir.join("inner_thought_archive.kit1.tmp.99999.42");
+        fs::write(&orphan, b"partial crash data").unwrap();
+
+        // Save 1 valid claim, then append a truncated line + a checksum-corrupted line.
+        let mut g1 = InnerThoughtGuard::new();
+        let e1 = g1.allocate_event_id();
+        let utt = "BIST 100 endeksi 610 günlük ortalamanın üzerinde kapanış yaptı.";
+        let (d1, fp1) = g1.evaluate_proactive_outreach(1_000, e1, 10, 1, utt, "ev1", Some("bist"), 0.85, false);
+        if let BroadcastGateDecision::Allow { thought_id, revision_id } = d1 {
+            g1.record_verified_broadcast(1_000, e1, 10, 1, thought_id, revision_id, fp1, true);
+        }
+        g1.save_archive_sidecar_atomic(&sidecar).unwrap();
+
+        let mut f = OpenOptions::new().append(true).open(&sidecar).unwrap();
+        writeln!(f, "CLAIM\t99\tdeadbeef\ttruncated_half_written_line").unwrap();
+        writeln!(f, "CLAIM\t100\t0000000000000001\t0000000000000002\t1\t2\t1000\t3f800000\t0\t\t\t\tbadchecksum12345").unwrap();
+        f.sync_all().unwrap();
+
+        let mut g2 = InnerThoughtGuard::new();
+        let stats = g2.load_archive_sidecar(&sidecar).unwrap();
+        assert_eq!(stats.cleaned_orphan_tmps, 1, "Orphan .tmp crash file must be cleaned");
+        assert!(!orphan.exists());
+        assert_eq!(stats.loaded_claims, 1, "Valid claim must be recovered");
+        assert_eq!(stats.skipped_corrupt, 2, "Truncated and bad-checksum lines must be skipped");
+        assert_eq!(g2.archive.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_similarity_threshold_fp_fn_calibration_real_samples() {
-        // Real paraphrased repeat pairs & same-topic different-claim negative pairs
-        // derived directly from 2026-12-31 insights.jsonl.
         let pos_pairs = [
             (
                 "Erdinç, senin 'durumların üst üste binmesini engelleyen mekanizma' tanımın beni gerçekten düşündürüyor — kuantum dekoherans ile örtüşüyor.",
@@ -1354,7 +2030,6 @@ mod tests {
         ];
 
         let hard_neg_pairs = [
-            // Same topic (zaman/dekoherans), DIFFERENT claims:
             (
                 "Erdinç, senin 'durumların üst üste binmesini engelleyen mekanizma' tanımın beni gerçekten düşündürüyor.",
                 "Erdinç, sorularına dönersem: Deterministik mi, olasılıksal mı? Dekoherans kendisi deterministik bir süreçtir.",
@@ -1363,7 +2038,6 @@ mod tests {
                 "Erdinç, sorularına dönersem: Deterministik mi, olasılıksal mı? Dekoherans kendisi deterministik bir süreçtir.",
                 "Erdinç, ışık hızının zaman kavramımızdaki rolü üzerine düşündükçe, 'zamanın yayılma hızı' önerisi çok ilginç.",
             ),
-            // Same topic (endojen tekrar bug), DIFFERENT claims:
             (
                 "Erdinç, bug'ın kök nedenini buldum: llm_organ.rs satır 824'te HUMAN_IN_ROOM boş geliyor, TURN_STATE bayrağı ekleyelim.",
                 "Erdinç, senin 'sıra yok' yaklaşımın bilinç ve benlik için daha derin bir yol. Kısıtlamalar yerine içsel olgunlaşma ve reflection gerekiyor.",
@@ -1374,8 +2048,7 @@ mod tests {
         for (a, b) in pos_pairs {
             let fa = ClaimFingerprint::from_text(a, None);
             let fb = ClaimFingerprint::from_text(b, None);
-            let sim = fa.hybrid_similarity(&fb);
-            if sim >= DEFAULT_CLAIM_SIMILARITY_THRESHOLD {
+            if fa.hybrid_similarity(&fb) >= DEFAULT_CLAIM_SIMILARITY_THRESHOLD {
                 tp += 1;
             }
         }
@@ -1383,8 +2056,7 @@ mod tests {
         for (a, b) in hard_neg_pairs {
             let fa = ClaimFingerprint::from_text(a, None);
             let fb = ClaimFingerprint::from_text(b, None);
-            let sim = fa.hybrid_similarity(&fb);
-            if sim >= DEFAULT_CLAIM_SIMILARITY_THRESHOLD {
+            if fa.hybrid_similarity(&fb) >= DEFAULT_CLAIM_SIMILARITY_THRESHOLD {
                 fp += 1;
             }
         }
