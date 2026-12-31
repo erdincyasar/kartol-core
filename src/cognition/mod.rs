@@ -75,3 +75,12 @@ pub use social_appraisal::{
     SocialAppraisalEngine, SocialAppraisalOutcome, SocialEventClass, DEFAULT_SOCIAL_OMISSION_US,
     GW_SOCIAL_LEN, GW_SOCIAL_OFFSET,
 };
+pub mod inner_thought;
+pub use inner_thought::{
+    ActiveBroadcastRing, ArchivedClaim, BroadcastGateDecision, BroadcastSlot, ClaimFingerprint,
+    EventIdempotencyRing, ExpressedClaimArchive, InnerThoughtGuard, ThoughtRecord,
+    ThoughtReservoir, ThoughtStatus, ThoughtUpsertResult, ACTIVE_BROADCAST_CAPACITY,
+    CLAIM_VEC_DIM, DEFAULT_CLAIM_SIMILARITY_THRESHOLD, IDEMPOTENCY_RING_CAPACITY,
+    MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_PER_TOPIC, MAX_ARCHIVE_RECENCY_BAND,
+    MEANINGFUL_CONFIDENCE_DELTA, THOUGHT_RESERVOIR_CAPACITY,
+};

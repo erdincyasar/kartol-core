@@ -280,3 +280,18 @@ Verification (Step 4D): `python3 -m unittest tools.knowledge.test_knowledge` →
   - `EventQueue` (`src/bin/kartol-daemon.rs`): live `HumanUtterance` social (`SOCIAL_CHANNEL = 63`, valence-coded sub-neurons `48..62`) and Top-4 FlyHash sensory (`0..48`) spikes are pushed as `EventClass::Control` so they bypass the 50 ms `EventClass::Telemetry` coalescing window.
 - **Zero-heap `SocialAppraisalEngine` (`src/cognition/social_appraisal.rs`):** replaces unconditional `bus.dopamine += 0.25` and fixed `+0.75/+0.85` STDP/BTSP credit with orthogonal valence Social Prediction Error (`SPE = valence_obs - expected_valence`), timing surprise (delayed reply ≠ negative valence), and explicit social omission (ambient silence ≠ neglect). Drives phasic `DA/NE/ACh` and signed D1/D2 `ActionSelection::reinforce_context` while preserving Boundary 1 (`serotonin` isolated). Populates `gw_features[460..468]`.
 - **Verification (`tests/phase21_social_affect.rs`):** 3 independent gates — Gate 1 (excitability, synaptic propagation to associative cortex, 0 silence false positives), Gate 2 (distinct neuronal & neuromodulator signatures across 10 social scenarios), Gate 3 (Design B measurably beats Baseline and Ablation on next-turn `ActionSelection` and `GlobalWorkspaceV2`/`WorldModel` predictions).
+
+---
+
+## Phase 22 Step 1 — Structured Inner Thought Reservoir & Causal Broadcast Guard *(Implemented)*
+
+- **Motivation:** Single-slot `proactive_text_is_repetitive` (`Jaccard >= 0.55`) in `kartol-daemon.rs` was bypassed 100% by A/B topic ping-pong and lacked structured thought lifecycle or causal ID tracking.
+- **Hot-path / Cold-path separation (`src/cognition/inner_thought.rs`):**
+  - **Zero-heap hot-path (`Copy`, `10,032 B` total, `138.37 ns/op` in release):**
+    - `ThoughtReservoir<64>` (`7,184 B`): strictly separates `topic_hash` (grouping only; never suppresses), `thought_id` + `claim_hash` (distinct claims on the same topic allowed), `evidence_hash` (raw evidence churn alone does not force re-speech), and `revision_id` (increments only on claim shift, contradiction/refutation, or `|Δconfidence| >= 0.15`).
+    - `ActiveBroadcastRing<32>` (`2,328 B`) + `EventIdempotencyRing<64>` (`520 B`): causal tracking across `EventId → ThoughtId/revision_id → (SummonId, GenerationId) → BroadcastId`.
+  - **Cold-path outreach gate (never called inside the SNN hot-loop):**
+    - `ClaimFingerprint` (`3,352 B`): Turkish-folded 5-char stem 384D signed cosine (`lead` + `full`) + 64-bit lead SimHash + `O(32)` lead stem overlap (`0.55·cos384_lead + 0.30·cos384_full + 0.15·ov_lead >= 0.40`, calibrated on real `insights.jsonl`: `0.0% FP`, `83.3%` chronological recall vs `0.0%` baseline).
+    - `ExpressedClaimArchive`: topic/claim-indexed bounded retrieval (`O(1)` exact `claim_hash` + `O(<=16)` `topic_index` bucket + `O(<=32)` `recency_band`; capped at `MAX_ARCHIVE_ENTRIES = 2048`, measured `8.55 µs/op` at `N = 2048` — never scans the entire archive).
+- **Daemon integration (`src/bin/kartol-daemon.rs`):** Layered cleanly on top of `proactive_text_is_repetitive` without altering existing cognitive behaviors, `ActionCore` (4 channels), or `KRTLCHK6`. Direct human replies are never suppressed by proactive dedup and are archived upon broadcast so subsequent endogenous wake-ups do not echo them.
+- **Verification:** `cargo test --release --lib -- --test-threads=1` (`184/184` PASS, including 7 new deterministic Phase 1 tests), `cargo test --bin kartol-daemon` (`44/44` PASS), `0` warnings.

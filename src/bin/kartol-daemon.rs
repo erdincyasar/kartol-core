@@ -77,8 +77,9 @@ use kartol_core::sensory::{
 use kartol_core::cognition::visual_event_encoder::clear_inflight_if_matched;
 use kartol_core::cognition::visual_memory::CrossModalIdentityBinder;
 use kartol_core::cognition::{
-    ensure_visual_neuron_band, QuantizedVec384, RecallOutcome, SocialAppraisalEngine,
-    VisualEventEncoder, VisualLatentPredictor, VisualMemoryHnsw, VISUAL_ACTION_DIM, VISUAL_EMB_DIM,
+    ensure_visual_neuron_band, BroadcastGateDecision, ClaimFingerprint, InnerThoughtGuard,
+    QuantizedVec384, RecallOutcome, SocialAppraisalEngine, VisualEventEncoder,
+    VisualLatentPredictor, VisualMemoryHnsw, VISUAL_ACTION_DIM, VISUAL_EMB_DIM,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1650,6 +1651,9 @@ fn main() -> io::Result<()> {
     // starts with `None` — quiet window inactive until the next human msg.
     let mut last_human_msg_us: Option<u64> = None;
     let mut last_proactive_utterance = String::new();
+    // ADR v2 Phase 1: structured inner-thought reservoir + causal broadcast
+    // ring + cold-path indexed claim archive layered on top of existing guard.
+    let mut inner_thought_guard = InnerThoughtGuard::new();
     let social_quiet_us = cfg.social_quiet_secs.saturating_mul(1_000_000);
 
     let start = Instant::now();
@@ -2408,12 +2412,43 @@ fn main() -> io::Result<()> {
                     } else {
                         sanitize_room_utterance(&v.utterance)
                     };
+                    // ADR v2 Phase 1 (cold-path only): evaluate causal inner-thought
+                    // & indexed claim archive layered on top of existing repeat guard.
+                    let mut pending_broadcast_meta: Option<(u64, u32, ClaimFingerprint)> = None;
                     let outreach_permitted = if resp.is_human_initiated {
+                        // Direct human replies are NEVER suppressed by proactive dedup;
+                        // only protect against duplicate (summon_id, generation_id) broadcast.
                         broadcastable
+                            && !inner_thought_guard
+                                .hot_ring
+                                .has_summon_generation(resp.tag_id, resp.generation)
+                    } else if !broadcastable
+                        || v.intent.is_silent()
+                        || efference_utt.is_empty()
+                        || proactive_text_is_repetitive(&last_proactive_utterance, &efference_utt)
+                    {
+                        false
                     } else {
-                        broadcastable
-                            && !v.intent.is_silent()
-                            && !proactive_text_is_repetitive(&last_proactive_utterance, &efference_utt)
+                        let (decision, fp) = inner_thought_guard.evaluate_proactive_outreach(
+                            now_us,
+                            resp.tag_id,
+                            resp.generation,
+                            &efference_utt,
+                            &v.evidence_summary,
+                            None,
+                            v.confidence,
+                            matches!(v.verdict, VerdictKind::Refuted),
+                        );
+                        match decision {
+                            BroadcastGateDecision::Allow {
+                                thought_id,
+                                revision_id,
+                            } => {
+                                pending_broadcast_meta = Some((thought_id, revision_id, fp));
+                                true
+                            }
+                            _ => false,
+                        }
                     };
                     if v.utterance.trim().is_empty() || !outreach_permitted {
                         // Silent endogenous/stale/repetitive observation: log to
@@ -2443,6 +2478,45 @@ fn main() -> io::Result<()> {
                                     &evidence,
                                 );
                                 utterance_broadcasted = true;
+                                if let Some((tid, rev, fp)) = pending_broadcast_meta.take() {
+                                    inner_thought_guard.record_broadcast(
+                                        now_us,
+                                        resp.tag_id,
+                                        resp.generation,
+                                        tid,
+                                        rev,
+                                        fp,
+                                    );
+                                } else {
+                                    // Direct human reply: archive expressed claim so a
+                                    // subsequent endogenous wake-up does not echo it.
+                                    let fp = ClaimFingerprint::from_text(clean, None);
+                                    let ev_hash = kartol_core::cognition::inner_thought::fnv1a64(
+                                        v.evidence_summary.as_bytes(),
+                                    );
+                                    let up = inner_thought_guard.reservoir.upsert_thought(
+                                        now_us,
+                                        resp.tag_id,
+                                        fp.topic_hash,
+                                        fp.claim_hash,
+                                        ev_hash,
+                                        0.8,
+                                        0.5,
+                                        0.2,
+                                        v.confidence,
+                                        0,
+                                        0,
+                                        None,
+                                    );
+                                    inner_thought_guard.record_broadcast(
+                                        now_us,
+                                        resp.tag_id,
+                                        resp.generation,
+                                        up.thought_id,
+                                        up.revision_id,
+                                        fp,
+                                    );
+                                }
                                 if !resp.is_human_initiated {
                                     last_proactive_utterance.clear();
                                     last_proactive_utterance.push_str(clean);

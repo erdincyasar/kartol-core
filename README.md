@@ -224,3 +224,9 @@ Kartol now includes a hardware-independent biological visual perception and embo
 - **Core:** `KOBS/1` binary protocol (`--vision-sock`, privacy-locked OFF by default), `REGION_VISUAL` (`384..512`), `VisualLatentPredictor` (JEPA/iSTDP), `384D INT8` multi-prototype `VisualMemoryHnsw`, and `KVIS0001` atomic sidecar checkpoint (`KRTLCHK1..6` preserved).
 - **External `kartol-vision/` Workspace:** Pure-Rust Linux V4L2 (`YUYV`/`NV12`), Dorsal Time-Surface & V2 Proto-Objects, 4-stage 3D VIO parallax separation, selective Foveal encoder (`DINOv2 ViT-S/14` Linear-INT8 / `RepViT-M1.0`), Apache-2.0/MIT Expert Gateway + `Swap: 0B` `MemoryGuard`, Android SD845 adapter, and ESP32-S3 450 ms watchdog spinal cord.
 - **Acceptance Gate:** `python3 tools/eval/kcc_gate_3_vision.py --mock` (`12/12 PASS`).
+
+### Phase 22 Step 1 — Structured Inner Thought & Causal Broadcast Guard *(Implemented)*
+- **Module:** `src/cognition/inner_thought.rs` (wired into `src/bin/kartol-daemon.rs` cold-path outreach gate without altering `ActionCore` or `KRTLCHK6`).
+- **Hot-path (zero-heap, ~9.8 KiB, `138 ns/op`):** `ThoughtReservoir<64>` separating `topic_hash`, `thought_id`/`claim_hash`, `evidence_hash`, and meaningful `revision_id`, plus `ActiveBroadcastRing<32>` and `EventIdempotencyRing<64>`.
+- **Cold-path (indexed & bounded, `8.55 µs/op` at `N=2048`):** Turkish-stemmed 384D hybrid `ClaimFingerprint` + topic/claim-indexed `ExpressedClaimArchive` (prevents A/B ping-pong and post-32 resurfacing while allowing distinct claims on the same topic and immediate re-expression on meaningful revisions).
+- **Verification:** `184/184` release lib tests + `44/44` daemon tests (`0` warnings).
