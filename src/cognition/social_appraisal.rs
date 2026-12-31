@@ -89,11 +89,48 @@ impl Default for SocialAppraisalEngine {
 }
 
 impl SocialAppraisalEngine {
-    /// Lightweight, LLM-free valence cue extractor over Turkish & English conversational markers.
+    /// Lightweight, LLM-free, **zero-heap** heuristic valence cue extractor over Turkish & English
+    /// conversational markers (not full semantic NLU). Uses a fixed 512-byte stack buffer for
+    /// ASCII + Turkish case-folding and handles common negation phrases (`"doğru değil"`,
+    /// `"harika değil"`, `"yanlış değil"`, `"not good"`, etc.).
     /// Returns `0.0` for ordinary neutral utterances; positive in `(0, 0.8]` for clear
     /// confirmation/praise; negative in `[-0.8, 0)` for clear correction/rejection.
     pub fn extract_valence_cue(text: &str) -> f32 {
-        let lower = text.to_lowercase();
+        // Zero-heap UTF-8 lowercase fold into a fixed 512-byte stack buffer.
+        let mut buf = [0u8; 512];
+        let mut len = 0usize;
+        for ch in text.chars() {
+            let mapped = match ch {
+                'A'..='Z' => (ch as u8 + 32) as char,
+                'İ' => 'i',
+                'Ç' => 'ç',
+                'Ğ' => 'ğ',
+                'Ö' => 'ö',
+                'Ş' => 'ş',
+                'Ü' => 'ü',
+                other => other,
+            };
+            let mut enc = [0u8; 4];
+            let s = mapped.encode_utf8(&mut enc);
+            if len + s.len() > buf.len() {
+                break;
+            }
+            buf[len..len + s.len()].copy_from_slice(s.as_bytes());
+            len += s.len();
+        }
+        let lower = core::str::from_utf8(&buf[..len]).unwrap_or("");
+
+        // Negated-positive phrases count as negative and suppress the positive root;
+        // negated-negative phrases suppress the negative root (neutral/reassuring).
+        let negated_pos = [
+            "doğru değil", "harika değil", "güzel değil", "iyi değil", "başarılı değil",
+            "süper değil", "mükemmel değil", "not right", "not correct", "not good", "not great",
+        ];
+        let negated_neg = [
+            "yanlış değil", "hatalı değil", "kötü değil", "bozuk değil", "sorun değil",
+            "yanlış olduğunu söylemiyorum", "not wrong", "not bad", "not broken",
+        ];
+
         let pos_cues = [
             "harika", "süper", "mükemmel", "bravo", "teşekkür", "sağ ol", "aferin", "doğru",
             "evet doğru", "güzel oldu", "başarılı", "tam isabet", "beğendim", "great", "awesome",
@@ -127,20 +164,38 @@ impl SocialAppraisalEngine {
             false
         }
 
+        let mut neg_pos_hits = 0i32;
+        for phrase in negated_pos {
+            if matches_cue(lower, phrase, false) {
+                neg_pos_hits += 1;
+            }
+        }
+        let mut neg_neg_hits = 0i32;
+        for phrase in negated_neg {
+            if matches_cue(lower, phrase, false) {
+                neg_neg_hits += 1;
+            }
+        }
+
         let mut pos_hits = 0i32;
         for cue in pos_cues {
             let exact = matches!(cue, "nice");
-            if matches_cue(&lower, cue, exact) {
+            if matches_cue(lower, cue, exact) {
                 pos_hits += 1;
             }
         }
         let mut neg_hits = 0i32;
         for cue in neg_cues {
             let exact = matches!(cue, "dur" | "bad" | "stop");
-            if matches_cue(&lower, cue, exact) {
+            if matches_cue(lower, cue, exact) {
                 neg_hits += 1;
             }
         }
+
+        // Apply negation adjustments: a negated-positive flips a positive hit into negative;
+        // a negated-negative cancels a negative hit.
+        pos_hits = (pos_hits - neg_pos_hits).max(0);
+        neg_hits = (neg_hits - neg_neg_hits).max(0) + neg_pos_hits;
 
         if pos_hits == 0 && neg_hits == 0 {
             0.0

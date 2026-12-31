@@ -160,7 +160,7 @@ fn parse_args() -> Config {
         llm_api_key: None,
         llm_context_window: None,
         compaction_threshold_percent: None,
-        social_timeout_ms: 15_000,
+        social_timeout_ms: 30_000,
         curiosity_cooldown_secs: 45,
         social_quiet_secs: 120,
         sandbox_readonly: false,
@@ -372,6 +372,7 @@ fn should_arm_social_credit_timer(was_human_initiated: bool, utterance_broadcast
 /// Pure predicate: elapsed time is measured strictly from the broadcast
 /// timestamp (`emitted_t_us`), never from an earlier request-submit time.
 /// `saturating_sub` keeps this safe if `now_us` ever precedes `emitted_t_us`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn social_timeout_expired(emitted_t_us: u64, now_us: u64, timeout_us: u64) -> bool {
     now_us.saturating_sub(emitted_t_us) >= timeout_us
 }
@@ -1635,6 +1636,8 @@ fn main() -> io::Result<()> {
     let mut last_ctx_features = [0.0f32; 4];
     let mut last_surprise_z = 0.0f32;
     let social_timeout_us = cfg.social_timeout_ms.saturating_mul(1_000);
+    // Phase 21: single unified social expectation lifecycle (eliminates dual-timer conflict).
+    social_appraisal.omission_timeout_us = social_timeout_us;
     // Refractory cooldown for endogenous (curiosity-driven) LLM summons:
     // stack-only tracking (zero heap). `None` until the first endogenous
     // summon; human-initiated summons never stamp it.
@@ -2150,14 +2153,23 @@ fn main() -> io::Result<()> {
                                     &astro,
                                 ) as u64;
                             } else if soc_out.plasticity_credit < -0.05 {
-                                // Negative social prediction error strengthens D2 caution
-                                // without blind punishment or touching hardware serotonin.
+                                // Negative social prediction error applies signed LTD to the
+                                // specifically bound utterance trace (`tid`) AND strengthens D2
+                                // caution without touching hardware serotonin (Boundary 1).
+                                let _ = stc.apply_delayed_credit(
+                                    tid,
+                                    soc_out.plasticity_credit,
+                                    &stdp,
+                                    &mut slabs,
+                                    &mut action_sel,
+                                );
                                 action_sel.reinforce_context(
                                     last_ctx_features,
                                     ActionCore::N_SUMMON_LLM,
                                     soc_out.plasticity_credit,
                                     0.15,
                                 );
+                                dmn.boost_recent_correction(now_us, 30_000_000, 0.25);
                             }
                         }
 
@@ -2252,22 +2264,9 @@ fn main() -> io::Result<()> {
                 }
             }
         }
-        if !llm_busy {
-            if let Some((_, emitted_t)) = pending_vocal_tag {
-                if social_timeout_expired(emitted_t, now_us, social_timeout_us) {
-                    if let Some((tid, _)) = pending_vocal_tag.take() {
-                        let _ = stc.apply_delayed_credit(
-                            tid,
-                            -0.55,
-                            &stdp,
-                            &mut slabs,
-                            &mut action_sel,
-                        );
-                        dmn.boost_recent_correction(now_us, 30_000_000, 0.30);
-                    }
-                }
-            }
-        }
+        // Phase 21: legacy 15 s social_timeout_expired block removed; social omission
+        // is now governed by a single unified lifecycle in `social_appraisal.poll_omission`
+        // so delayed replies before `omission_timeout_us` are never prematurely penalized.
         if let Some(ref worker) = llm_worker {
             while let Some(resp) = worker.try_poll() {
                 llm_busy = false;
@@ -2892,17 +2891,30 @@ fn main() -> io::Result<()> {
 
             let social_prof = contingency.profile(SOCIAL_CHANNEL);
             let has_peer = room_server.as_ref().map(|r| r.peer_count() > 0).unwrap_or(false);
-            // Explicit social omission check (zero false alarms during ambient silence).
-            if let Some(om) = social_appraisal.poll_omission(now_us) {
-                bus.noradrenaline = (bus.noradrenaline + om.ne_delta).min(1.0);
-                bus.acetylcholine = (bus.acetylcholine + om.ach_delta).min(1.0);
-                workspace.submit(WorkspaceChannel::Social, om.social_salience);
-                action_sel.reinforce_context(
-                    last_ctx_features,
-                    ActionCore::N_SUMMON_LLM,
-                    om.plasticity_credit,
-                    0.12,
-                );
+            // Unified social expectation omission check (single authority; zero false alarms
+            // during ambient silence and never fires while LLM is busy or before `omission_timeout_us`).
+            if !llm_busy {
+                if let Some(om) = social_appraisal.poll_omission(now_us) {
+                    bus.noradrenaline = (bus.noradrenaline + om.ne_delta).min(1.0);
+                    bus.acetylcholine = (bus.acetylcholine + om.ach_delta).min(1.0);
+                    workspace.submit(WorkspaceChannel::Social, om.social_salience);
+                    if let Some((tid, _)) = pending_vocal_tag.take() {
+                        let _ = stc.apply_delayed_credit(
+                            tid,
+                            om.plasticity_credit,
+                            &stdp,
+                            &mut slabs,
+                            &mut action_sel,
+                        );
+                        dmn.boost_recent_correction(now_us, 30_000_000, 0.30);
+                    }
+                    action_sel.reinforce_context(
+                        last_ctx_features,
+                        ActionCore::N_SUMMON_LLM,
+                        om.plasticity_credit,
+                        0.12,
+                    );
+                }
             }
 
             // Event-driven epistemic curiosity (Phase 6 / Faz 3B): the old

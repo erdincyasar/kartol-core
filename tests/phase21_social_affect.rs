@@ -159,55 +159,155 @@ fn gate2_meaningful_distinct_social_patterns_across_10_scenarios() {
     bus.acetylcholine = (bus.acetylcholine + s8.ach_delta).min(1.0);
     assert_eq!(bus.serotonin, 0.0, "Boundary 1: social appraisal must never touch serotonin");
 
-    // Verify distinct FlyHash sensory patterns + non-zero gw_features[460..468].
+    // Verify distinct FlyHash sensory patterns + pairwise-distinct gw_features[460..468]
+    // across distinct social scenarios (not just non-zero).
     let top_pos = PopulationEncoder::project_to_snn_top_k(&pop.encode_ngram_flyhash("harika doğru"));
     let top_neg = PopulationEncoder::project_to_snn_top_k(&pop.encode_ngram_flyhash("hayır yanlış"));
     assert_ne!(top_pos, top_neg);
 
-    let mut gw_f = [0.0f32; GW_FEATURES];
-    eng.fill_gw_social_features(&ct.profile(SOCIAL_CHANNEL), 250_000_000, &mut gw_f);
-    assert!(gw_f[GW_SOCIAL_OFFSET..GW_SOCIAL_OFFSET + 8].iter().any(|&x| x.abs() > 1e-3));
+    // Negation-aware zero-heap heuristic cue checks.
+    assert!(SocialAppraisalEngine::extract_valence_cue("Doğru değil.") < 0.0);
+    assert!(SocialAppraisalEngine::extract_valence_cue("Harika değil.") < 0.0);
+    assert_eq!(SocialAppraisalEngine::extract_valence_cue("Yanlış olduğunu söylemiyorum."), 0.0);
+
+    // Pairwise L2 separation of gw_features[460..468] across Positive, Negative, DelayedNeutral, Omission.
+    let prof = ct.profile(SOCIAL_CHANNEL);
+    let snap_for = |setup: fn(&mut SocialAppraisalEngine)| -> [f32; 8] {
+        let mut e = SocialAppraisalEngine::default();
+        setup(&mut e);
+        let mut f = [0.0f32; GW_FEATURES];
+        e.fill_gw_social_features(&prof, 60_000_000, &mut f);
+        let mut out = [0.0f32; 8];
+        out.copy_from_slice(&f[GW_SOCIAL_OFFSET..GW_SOCIAL_OFFSET + 8]);
+        out
+    };
+    let gw_pos = snap_for(|e| { e.on_human_utterance("harika oldu, teşekkürler", 5_000_000, 0.8); });
+    let gw_neg = snap_for(|e| { e.on_human_utterance("hayır yanlış, katılmıyorum", 5_000_000, 0.8); });
+    let gw_del = snap_for(|e| {
+        e.on_kartol_probe(5_000_000);
+        e.on_human_utterance("tamam döndüm", 25_000_000, 0.8);
+    });
+    let gw_omi = snap_for(|e| {
+        e.on_kartol_probe(5_000_000);
+        let _ = e.poll_omission(40_000_000);
+    });
+    let snaps = [gw_pos, gw_neg, gw_del, gw_omi];
+    for i in 0..snaps.len() {
+        for j in (i + 1)..snaps.len() {
+            let l2: f32 = snaps[i].iter().zip(snaps[j].iter()).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+            assert!(
+                l2 > 0.05,
+                "gw_features[460..468] must be pairwise distinct (pair {i}-{j} L2={l2:.4})"
+            );
+        }
+    }
+}
+
+#[test]
+fn gate2b_unified_omission_lifecycle_never_penalizes_delayed_reply() {
+    // Unified 30 s omission lifecycle: at 15 s (old conflicting timer) ZERO omission fires;
+    // at 20 s a delayed reply is classified as DelayedNeutral with ZERO negative credit;
+    // only past 30 s with no reply does explicit Omission fire once.
+    let mut eng = SocialAppraisalEngine::default();
+    eng.omission_timeout_us = 30_000_000;
+    eng.on_kartol_probe(10_000_000);
+
+    // 15 s elapsed -> must NOT prematurely fire omission!
+    assert!(eng.poll_omission(25_000_000).is_none());
+
+    // 20 s elapsed -> delayed neutral reply arrives -> timing surprise only, zero negative valence/credit.
+    let delayed = eng.on_human_utterance("az sonra bakalım", 30_000_000, 0.8);
+    assert_eq!(delayed.class, Some(SocialEventClass::DelayedNeutral));
+    assert_eq!(delayed.valence_obs, 0.0);
+    assert!(delayed.timing_surprise > 0.25);
+    assert_eq!(delayed.plasticity_credit, 0.0);
+
+    // Second probe unanswered past 30 s -> explicit Omission fires once and disarms.
+    eng.on_kartol_probe(40_000_000);
+    assert!(eng.poll_omission(55_000_000).is_none());
+    let om = eng.poll_omission(71_000_000).expect("omission must fire after 30 s");
+    assert_eq!(om.class, Some(SocialEventClass::Omission));
+    assert!(om.plasticity_credit < 0.0);
+    assert!(eng.poll_omission(90_000_000).is_none(), "omission must disarm after firing");
 }
 
 #[test]
 fn gate3_cognitive_impact_design_b_beats_baseline_and_ablation() {
-    // Scenario 10: Learned social experience measurably shifts next-turn ActionSelection & WorldModel.
+    // Scenario 10: Learned social experience measurably shifts BOTH ActionSelection (D1/D2)
+    // AND WorldModel representation/prediction across all three arms (Baseline, Ablation, Design B).
     let ctx = [0.8, 0.5, 0.6, 0.9];
     let base_ev = [0.5, 0.5, 0.3, 0.6];
+    let prof = kartol_core::cognition::ContingencyProfile {
+        agency_score: 0.8,
+        vocal_contingency: 0.7,
+        ..Default::default()
+    };
 
-    // 1) Baseline (blind DA += 0.25 & fixed +0.75 credit even on negative/rejected feedback)
+    // 1) Baseline (blind DA += 0.25 & fixed +0.75 credit even on negative/rejected feedback;
+    //    no social appraisal features in gw_features[460..468])
     let mut act_baseline = ActionSelection::default();
-    for _ in 0..4 {
-        act_baseline.reinforce_context(ctx, ActionCore::N_SUMMON_LLM, 0.75, 0.15);
+    let mut wm_baseline = WorldModel::new(42);
+    let mut gw_baseline = GlobalWorkspaceV2::default();
+    let mut pred_baseline = [0.0f32; WM_EVENT_DIM];
+    for k in 0..20u64 {
+        if k < 4 {
+            act_baseline.reinforce_context(ctx, ActionCore::N_SUMMON_LLM, 0.75, 0.15);
+        }
+        let mut feats = [0.0f32; GW_FEATURES];
+        feats[448] = 1.0; // blind saturated DA regardless of valence
+        let _ = gw_baseline.submit_item(WorkspaceItem {
+            active: true,
+            source: WorkspaceSource::Sensory,
+            salience: 0.7,
+            novelty: 0.1,
+            prediction_error: 0.1,
+            confidence: 0.8,
+            timestamp_us: (k + 1) * 5_000_000,
+            features: feats,
+        });
+        let _ = gw_baseline.compete_and_broadcast(0.6);
+        let mut ev = [0.0f32; WM_EVENT_DIM];
+        for i in 0..WM_EVENT_DIM {
+            ev[i] = 0.5 * (gw_baseline.broadcast_state[2 * i] + gw_baseline.broadcast_state[2 * i + 1]);
+        }
+        if k > 0 {
+            let _ = wm_baseline.observe_next_and_update(&ev, 0.05);
+        }
+        pred_baseline = wm_baseline.step_and_predict(&ev, &[0.0f32; WM_ACTION_DIM]);
     }
     act_baseline.select_contextual(ctx, base_ev, 0.5);
     let baseline_summon_score = act_baseline.scores[ActionSelection::core_index(ActionCore::N_SUMMON_LLM)];
 
-    // 2) Ablation (SPE disabled -> zero contextual update)
+    // 2) Ablation (SPE disabled -> zero contextual update, zero social GW features)
     let mut act_ablation = ActionSelection::default();
+    let mut wm_ablation = WorldModel::new(42);
+    let mut pred_ablation = [0.0f32; WM_EVENT_DIM];
+    for k in 0..20u64 {
+        if k > 0 {
+            let _ = wm_ablation.observe_next_and_update(&[0.0f32; WM_EVENT_DIM], 0.05);
+        }
+        pred_ablation = wm_ablation.step_and_predict(&[0.0f32; WM_EVENT_DIM], &[0.0f32; WM_ACTION_DIM]);
+    }
     act_ablation.select_contextual(ctx, base_ev, 0.5);
     let ablation_summon_score = act_ablation.scores[ActionSelection::core_index(ActionCore::N_SUMMON_LLM)];
 
-    // 3) Design B (signed SPE from repeated negative/rejection + omission -> strengthens D2 caution)
+    // 3) Design B (signed SPE from repeated negative/rejection -> strengthens D2 caution
+    //    AND drives a genuinely informative WorldModel social prediction state)
     let mut eng = SocialAppraisalEngine::default();
     let mut act_design_b = ActionSelection::default();
     let mut gw_v2 = GlobalWorkspaceV2::default();
-    let mut wm = WorldModel::new(42);
+    let mut wm_design_b = WorldModel::new(42);
+    let mut design_b_last_ev = [0.0f32; WM_EVENT_DIM];
+    let mut pred_design_b = [0.0f32; WM_EVENT_DIM];
 
-    for k in 0..4u64 {
+    for k in 0..20u64 {
         let out = eng.on_human_utterance("hayır yanlış, dur", (k + 1) * 5_000_000, 0.8);
-        act_design_b.reinforce_context(ctx, ActionCore::N_SUMMON_LLM, out.plasticity_credit, 0.15);
+        if k < 4 {
+            act_design_b.reinforce_context(ctx, ActionCore::N_SUMMON_LLM, out.plasticity_credit, 0.15);
+        }
 
         let mut feats = [0.0f32; GW_FEATURES];
-        eng.fill_gw_social_features(
-            &kartol_core::cognition::ContingencyProfile {
-                agency_score: 0.8,
-                vocal_contingency: 0.7,
-                ..Default::default()
-            },
-            (k + 1) * 5_000_000,
-            &mut feats,
-        );
+        eng.fill_gw_social_features(&prof, (k + 1) * 5_000_000, &mut feats);
         let _ = gw_v2.submit_item(WorkspaceItem {
             active: true,
             source: WorkspaceSource::Sensory,
@@ -223,7 +323,11 @@ fn gate3_cognitive_impact_design_b_beats_baseline_and_ablation() {
         for i in 0..WM_EVENT_DIM {
             ev[i] = 0.5 * (gw_v2.broadcast_state[2 * i] + gw_v2.broadcast_state[2 * i + 1]);
         }
-        let _ = wm.step_and_predict(&ev, &[0.0f32; WM_ACTION_DIM]);
+        if k > 0 {
+            let _ = wm_design_b.observe_next_and_update(&ev, 0.05);
+        }
+        pred_design_b = wm_design_b.step_and_predict(&ev, &[0.0f32; WM_ACTION_DIM]);
+        design_b_last_ev = ev;
     }
 
     act_design_b.select_contextual(ctx, base_ev, 0.5);
@@ -232,5 +336,25 @@ fn gate3_cognitive_impact_design_b_beats_baseline_and_ablation() {
     assert!(
         design_b_summon_score < ablation_summon_score && ablation_summon_score < baseline_summon_score,
         "Design B ({design_b_summon_score:.3}) must lower summon score under repeated rejection vs Ablation ({ablation_summon_score:.3}) and Baseline ({baseline_summon_score:.3})"
+    );
+
+    // WorldModel 3-arm comparison on the social-affective slice (230..234 = gw_features[460..468]
+    // downsampled 2:1 into WM_EVENT_DIM): compare each arm's pre-update next-turn prediction
+    // against the actual next social state `design_b_last_ev[230..234]`.
+    let social_slice_l2 = |pred: &[f32; WM_EVENT_DIM], actual: &[f32; WM_EVENT_DIM]| -> f32 {
+        (230..234)
+            .map(|i| {
+                let d = pred[i] - actual[i];
+                d * d
+            })
+            .sum::<f32>()
+            .sqrt()
+    };
+    let err_design_b = social_slice_l2(&pred_design_b, &design_b_last_ev);
+    let err_baseline = social_slice_l2(&pred_baseline, &design_b_last_ev);
+    let err_ablation = social_slice_l2(&pred_ablation, &design_b_last_ev);
+    assert!(
+        err_design_b < err_baseline && err_design_b < err_ablation,
+        "Design B WorldModel social-slice error ({err_design_b:.4}) must beat Baseline ({err_baseline:.4}) and Ablation ({err_ablation:.4})"
     );
 }
