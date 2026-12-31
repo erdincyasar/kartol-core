@@ -2376,6 +2376,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn llm_worker_background_thread_syncs_thought_and_persists_sidecar() {
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!(
+            "kartol_p22_worker_e2e_{}_{}",
+            std::process::id(),
+            super::MEMORY_SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("kartol.chk.memory");
+
+        // Spawn a REAL LlmWorkerHandle background thread (no test callback shortcut).
+        let worker = LlmWorkerHandle::spawn(LlmConfig::default(), dir.clone());
+        worker.sync_structured_thought(42, 1, "CANDIDATE", "arka plan aday dusunce");
+        worker.sync_structured_thought(42, 2, "EXPRESSED", "arka plan ifade edilen dusunce");
+        assert!(
+            worker.save_memory_sync(&sidecar, Duration::from_secs(2)),
+            "Real background worker must drain pending_thoughts and ack atomic sidecar save"
+        );
+
+        let mut reloaded = LlmOrgan::new(LlmConfig::default());
+        reloaded
+            .load_memory_sidecar(&sidecar)
+            .expect("Sidecar saved by background worker must load cleanly");
+        let snap = reloaded.structured_thoughts_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].thought_id, 42);
+        assert_eq!(snap[0].revision_id, 2);
+        assert_eq!(snap[0].status, "EXPRESSED");
+        assert!(snap[0].summary.contains("arka plan ifade edilen dusunce"));
+
+        let mut prompt = String::new();
+        reloaded.append_inner_thoughts(&mut prompt);
+        assert!(prompt.contains("[tid=42 rev=2 status=EXPRESSED]"));
+
+        drop(worker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// With a human utterance present, `HUMAN_IN_ROOM=` must ride at the very
     /// top of the Stage A user content — before the trailing `EPISTEMIC_STATE=`
     /// blob — so the model fixes on the human's request instead of the silence
